@@ -259,15 +259,15 @@ async fn onboarding_queue_cut_welcome_that_outlived_a_deletion_records_nothing()
 /// both have their data deleted on request, and somebody else joins too. Then
 /// Discord delivers all of it, some of it twice.
 #[tokio::test]
-async fn onboarding_queue_requested_deletion_beside_a_full_queue() {
+async fn onboarding_queue_requested_deletion_beside_a_long_queue() {
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(90), async {
-        let queued: Vec<u64> = (1..=QUEUE_LIMIT).map(|n| MEMBER + n).collect();
+        let queued: Vec<u64> = (1..=BACKLOG).map(|n| MEMBER + n).collect();
         for (seq, member) in (2..).zip(&queued) {
             bench.store_join(seq, *member, JOINED_AT, RECEIPT_AT).await;
             bench.world().here.insert(*member, JOINED_AT);
         }
-        let (deleted, other) = (MEMBER, MEMBER + QUEUE_LIMIT + 1);
+        let (deleted, other) = (MEMBER, MEMBER + BACKLOG + 1);
         let request = request(&bench).await;
         delete(bench.db.pool().clone(), Path::Request, request).await;
         bench.world().here.insert(other, JOINED_AT);
@@ -278,14 +278,6 @@ async fn onboarding_queue_requested_deletion_beside_a_full_queue() {
             join(36, other, JOINED_AT),
             join(37, queued[0], JOINED_AT),
         ];
-        let (ws, runner) = bench.start().await;
-        ws.send(missed[0].clone()).await;
-        let reason = failure(runner).await;
-        assert!(reason.contains("queue capacity exceeded"), "{reason}");
-        // A slow machine sends the last ones only at the next start.
-        assert!(queued.starts_with(&bench.welcomed()));
-        drop(ws);
-
         for start in 0..2 {
             let (ws, runner) = bench.start().await;
             if start == 0 {

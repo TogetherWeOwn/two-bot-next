@@ -1,12 +1,15 @@
-// Build-time proof that the patched MLS++ bounds a Welcome's ratchet tree before
-// it allocates the nodes, and that a normal join through a Welcome still works.
+// Build-time proof that the patched MLS++ bounds a Welcome's ratchet tree and a
+// Commit's proposal list before it allocates them, and that a normal join through a
+// Welcome and a normal commit still work.
 // Run by the worker Dockerfile against the installed libmlspp; exits non-zero on failure.
 #include <hpke/random.h>
+#include <mls/messages.h>
 #include <mls/state.h>
 #include <mls/treekem.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <new>
 #include <utility>
 #include <vector>
@@ -117,6 +120,99 @@ void bounds_the_tree()
   expect(used < hostile * sizeof(OptionalNode) / 8, "hostile tree allocates before the refusal");
 }
 
+// Four leaves, all blank but the last, under a root and a left parent that hold these lists.
+bytes listed_tree(const std::vector<LeafIndex>& root, const std::vector<LeafIndex>& left, const bytes& leaf_hash = {})
+{
+  const auto leaf = [](const bytes& parent_hash) {
+    auto node = LeafNode{};
+    node.credential = Credential::basic({});
+    node.content = ParentHash{ parent_hash };
+    return OptionalNode{ Node{ node } };
+  };
+  auto nodes = std::vector<OptionalNode>(7);
+  nodes[1].node = Node{ ParentNode{ {}, {}, left } };
+  nodes[3].node = Node{ ParentNode{ {}, {}, root } };
+  nodes[6] = leaf({});
+  if (!leaf_hash.empty()) {
+    nodes[0] = leaf(leaf_hash);
+  }
+  return tls::marshal(nodes);
+}
+
+void bounds_the_unmerged_leaves()
+{
+  using Leaves = std::vector<LeafIndex>;
+  size_t used = 0;
+  // Parent-hash validation compares the two lists entry by entry. Each repeats leaf 0
+  // for half of a 256 KiB message. The left parent is valid, so that validation goes on
+  // to the root: leaf 0 holds the hash of that parent and its blank sibling, leaf 1.
+  auto blank = tls::ostream();
+  blank << uint8_t(1) << uint32_t(1) << uint8_t(0);
+  auto input = tls::ostream();
+  input << bytes{} << bytes{} << suite.digest().hash(bytes(blank.bytes()));
+  const auto repeated = Leaves(32000, LeafIndex{ 0 });
+  const auto hostile = listed_tree(repeated, repeated, suite.digest().hash(bytes(input.bytes())));
+  const auto start = std::clock();
+  auto message = refusal([&] {
+    auto tree = tls::get<TreeKEMPublicKey>(hostile, suite);
+    tree.set_hash_all();
+    (void)tree.parent_hash_valid();
+  }, used);
+  std::printf("repeated unmerged leaves: %zu bytes, %.0f ms CPU\n", hostile.size(),
+              1000.0 * double(std::clock() - start) / CLOCKS_PER_SEC);
+  expect(message.find("Malformed unmerged leaves") != std::string::npos, "repeated leaves are refused", message);
+  // The first list is well-formed. Then: unsorted, not below the left parent, past the
+  // tree, and past it by so much that the node index wraps around to leaf 0.
+  tls::get<TreeKEMPublicKey>(listed_tree({ LeafIndex{ 0 }, LeafIndex{ 1 }, LeafIndex{ 3 } }, { LeafIndex{ 1 } }), suite);
+  const auto malformed = std::vector<Leaves>{
+    { LeafIndex{ 1 }, LeafIndex{ 0 } }, { LeafIndex{ 2 } }, { LeafIndex{ 4 } }, { LeafIndex{ 0x80000000 } },
+  };
+  for (const auto& left : malformed) {
+    const auto data = listed_tree({}, left);
+    message = refusal([&] { tls::get<TreeKEMPublicKey>(data, suite); }, used);
+    expect(message.find("Malformed unmerged leaves") != std::string::npos, "malformed leaves are refused", message);
+  }
+}
+
+// A plaintext commit from member 0 of a group with an empty id, holding `count` empty
+// proposal references of two bytes each, with no path and empty signature and tags.
+bytes commit_message(size_t count)
+{
+  std::vector<uint8_t> data = {
+    0x00, 0x01, 0x00, 0x01,             // MLS 1.0, public message
+    0x00, 0, 0, 0, 0, 0, 0, 0, 0,       // group id, epoch
+    0x01, 0, 0, 0, 0, 0x00, 0x03,       // member sender, authenticated data, commit
+  };
+  put_varint(data, 2 * count);
+  for (size_t i = 0; i < count; i++) {
+    data.push_back(0x02);
+    data.push_back(0x00);
+  }
+  data.insert(data.end(), 4, 0);
+  return bytes(data);
+}
+
+void bounds_the_commit_proposals()
+{
+  constexpr size_t limit = 4096;
+  size_t used = 0;
+  // The largest message the worker's voice socket accepts is refused having allocated
+  // a small fraction of the proposal objects it declares.
+  constexpr size_t hostile = (256 * 1024 - 64) / 2;
+  auto data = commit_message(hostile);
+  auto message = refusal([&] { tls::get<MLSMessage>(data); }, used);
+  std::printf("hostile commit: %zu proposals of %zu bytes, decode allocated %zu bytes\n",
+              hostile, sizeof(ProposalOrRef), used);
+  expect(message.find("too many elements") != std::string::npos, "hostile commit is refused", message);
+  expect(used < hostile * sizeof(ProposalOrRef) / 8, "hostile commit allocates before the refusal");
+  // One over is refused, and a commit at the limit decodes to the same message.
+  data = commit_message(limit + 1);
+  message = refusal([&] { tls::get<MLSMessage>(data); }, used);
+  expect(message.find("too many elements") != std::string::npos, "over-limit commit is refused", message);
+  data = commit_message(limit);
+  expect(tls::marshal(tls::get<MLSMessage>(data)) == data, "at-limit commit decodes");
+}
+
 // A credential nested `depth` MultiCredentials deep around a basic one. A credential
 // is a type tag and its body. A MultiCredential body is one length-prefixed list of
 // bindings, and a binding is a cipher suite, a credential and two empty fields.
@@ -169,7 +265,7 @@ void refuses_all_but_basic_credentials()
   }
 }
 
-void normal_join_works()
+void normal_join_and_commit_work()
 {
   const bytes group_id = { 0, 1, 2, 3 };
   const bytes user_id = { 4, 5, 6, 7 };
@@ -198,6 +294,13 @@ void normal_join_works()
   auto joiner = State{ second.init, second.leaf, second.identity, second.package, welcome,
                        std::nullopt, {} };
   expect(creator_next == joiner, "a normal welcome with an inline tree joins");
+  // The other member applies a commit that carries a proposal and a path.
+  auto update = joiner.add_proposal(client().package);
+  auto [path_commit, unused, joiner_next] = joiner.commit(
+    random_bytes(suite.secret_size()), CommitOpts{ { update }, true, true, {} }, {});
+  (void)unused;
+  const auto received = tls::get<MLSMessage>(tls::marshal(path_commit));
+  expect(creator_next.handle(received) == joiner_next, "a normal commit with a path applies");
 }
 
 } // namespace
@@ -205,8 +308,10 @@ void normal_join_works()
 int main()
 {
   bounds_the_tree();
+  bounds_the_unmerged_leaves();
+  bounds_the_commit_proposals();
   refuses_all_but_basic_credentials();
-  normal_join_works();
+  normal_join_and_commit_work();
   std::puts("ratchet tree limit test passed");
   return 0;
 }

@@ -39,6 +39,12 @@ impl State {
     }
 
     fn answer(&mut self, request: &RestRequest) -> ScriptedResponse {
+        if request.path.ends_with("/callback") {
+            return ScriptedResponse::status(204);
+        }
+        if request.path.contains("/webhooks/") {
+            return ScriptedResponse::json(200, json!({"id": "99"}));
+        }
         if request.method == "DELETE" {
             let id: u64 = request.path.rsplit('/').next().unwrap().parse().unwrap();
             self.channel.retain(|message| message.0 != id);
@@ -288,4 +294,56 @@ async fn a_refusal_or_an_unclear_answer_is_not_tried_again() {
         world.end(&["rules", "chat"], 1).await;
     });
     futures_util::future::join_all(worlds).await;
+}
+
+#[tokio::test]
+async fn a_refusal_after_a_429_waits_for_new_chat() {
+    let worlds = [400, 403, 404].map(|status| async move {
+        let world = World::new([rate_limited(1.0), ScriptedResponse::status(status)]).await;
+        world.say_when_due().await;
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert_eq!(world.say().await, ActivityOutcome::Held);
+        assert_eq!(world.posts().len(), 2);
+        tokio::time::sleep(SETTLED).await;
+        assert_eq!(world.posts().len(), 2, "retried after {status}");
+        assert_eq!(world.say().await, ActivityOutcome::Reposted);
+        world.end(&["chat", "chat", "chat", "rules"], 3).await;
+    });
+    futures_util::future::join_all(worlds).await;
+}
+
+#[tokio::test]
+async fn a_second_429_on_new_chat_starts_a_fresh_five_second_wait() {
+    let world = World::new([rate_limited(1.0), rate_limited(1.0)]).await;
+    world.say_when_due().await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(world.say().await, ActivityOutcome::Held);
+    assert_eq!(world.posts().len(), 2);
+    world.wait_for(&["chat", "chat", "rules"]).await;
+    let posts = world.posts();
+    let pause = posts[2] - posts[1];
+    assert!(pause >= Duration::from_secs(5), "retried after {pause:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(world.audit().await, ["post_failed", "ok"]);
+    world.end(&["chat", "chat", "rules"], 3).await;
+}
+
+#[tokio::test]
+async fn a_sticky_recreated_after_a_429_waits_for_its_own_chat() {
+    use super::{option, slash, CommandOptionValue};
+
+    let world = World::new([rate_limited(1.0)]).await;
+    world.say_when_due().await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let remove = slash("sticky-remove", Some(CHANNEL), vec![]);
+    world.bot.on_interaction(&remove).await;
+    assert_eq!(world.texts(), ["chat"]);
+    let body = option("body", CommandOptionValue::String("new rules".into()));
+    let mut create = slash("sticky", Some(CHANNEL), vec![body]);
+    create.id = Id::new(8);
+    world.bot.on_interaction(&create).await;
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(world.texts(), ["chat"]);
+    assert_eq!(world.say().await, ActivityOutcome::Reposted);
+    world.end(&["chat", "chat", "new rules"], 2).await;
 }

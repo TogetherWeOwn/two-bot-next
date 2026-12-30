@@ -1762,6 +1762,17 @@ async fn a_repost_without_a_turn_is_made_once_when_the_lane_is_free() {
 async fn a_lane_that_stays_busy_is_asked_again_every_five_seconds() {
     fixture(|db| {
         Box::pin(async move {
+            sqlx::raw_sql(
+                "CREATE FUNCTION slow_release() RETURNS trigger AS $$
+                 BEGIN PERFORM pg_sleep(0.150); RETURN NEW; END; $$ LANGUAGE plpgsql;
+                 CREATE TRIGGER slow_release BEFORE UPDATE ON sticky_messages FOR EACH ROW
+                 WHEN (OLD.claim_token IS NOT NULL AND NEW.claim_token IS NULL
+                       AND NEW.last_message_id IS NOT DISTINCT FROM OLD.last_message_id)
+                 EXECUTE FUNCTION slow_release();",
+            )
+            .execute(db.pool())
+            .await
+            .expect("slow the claim release so overlapping waits are observable");
             let discord = Discord::start(FirstPost::Confirm, Cleanup::Deleted).await;
             let (quiet, other_call) = NoTurn::for_the_repost(&discord, db.pool()).await;
             let mut members = JoinSet::new();
@@ -1932,6 +1943,36 @@ async fn sleep_until_ms(at: i64) {
     tokio::time::sleep(Duration::from_millis(left.max(0) as u64)).await;
 }
 
+async fn wait_for_limit(pool: &PgPool) -> Option<i64> {
+    tokio::time::timeout(POST_WAIT, async {
+        loop {
+            let limit = limit_ends_at(pool).await;
+            if limit > now_millis_for_test() {
+                return limit;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .ok()
+}
+
+#[tokio::test]
+async fn a_missing_429_hold_is_reported_promptly() {
+    fixture(|db| {
+        Box::pin(async move {
+            let discord = Discord::start(FirstPost::Rejected, Cleanup::Deleted).await;
+            let runtime = discord.production_lane_runtime(db.pool());
+            assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Held);
+            let limit = tokio::time::timeout(2 * POST_WAIT, wait_for_limit(db.pool()))
+                .await
+                .expect("still polling after a refusal");
+            assert_eq!(limit, None);
+        })
+    })
+    .await;
+}
+
 async fn a_message_during_a_limit(before_its_end: Duration, expected: ActivityOutcome) {
     fixture(move |db| {
         Box::pin(async move {
@@ -1942,11 +1983,9 @@ async fn a_message_during_a_limit(before_its_end: Duration, expected: ActivityOu
             let idle = Arc::strong_count(&runtime);
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Reposted);
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Held);
-            let mut limit = 0;
-            while limit <= now_millis_for_test() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                limit = limit_ends_at(db.pool()).await;
-            }
+            let limit = wait_for_limit(db.pool())
+                .await
+                .expect("expected a 429 hold");
             assert_own_nonces(&discord, 2);
 
             sleep_until_ms(limit - before_its_end.as_millis() as i64).await;

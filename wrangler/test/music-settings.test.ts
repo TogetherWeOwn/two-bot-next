@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { GuildMusic, LEASE_MS, SETTINGS_ROUTE, type MusicEnv } from "../src/music/guild.ts";
+import { GuildMusic, LEASE_MS, RESUME_STALE_MS, SETTINGS_ROUTE, type MusicEnv } from "../src/music/guild.ts";
 import { MusicControl } from "../src/music/index.ts";
 import { PLAY_ROUTE, SESSION_ROUTE } from "../src/music/control.ts";
 import { forwardControl } from "../src/music-bridge.ts";
@@ -92,7 +92,7 @@ test("signed play admits one channel lease and passes only track metadata and th
   assert.equal(refused.status, 409);
   assert.equal(await refused.text(), "");
   assert.deepEqual(calls, [false, true, false, true, false].map((next) => [`${GUILD}:1`, {
-    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined, undefined]));
+    guild: GUILD, channel: channel_id, identity: 1, epoch: 1 }, member_id, recording_mbid, 1000, expires_at_ms, next, undefined, undefined, undefined]));
 });
 
 function playFixture(t: TestContext) {
@@ -100,9 +100,9 @@ function playFixture(t: TestContext) {
   const recording_mbid = "10000000-0000-4000-8000-000000000001";
   const member_id = "300000000000000001";
   let now = NOW * 1000;
-  let enqueueStatus = 204;
+  let enqueueStatus: number | "queue_full" = 204;
   let stopConfirmed = false;
-  const enqueue = t.mock.fn((_room: { identity: number; epoch: number }) => enqueueStatus);
+  const enqueue = t.mock.fn((_room: { identity: number; epoch: number }, ..._song: unknown[]) => enqueueStatus);
   const stop = t.mock.fn((_epoch: number) => stopConfirmed);
   const database = new DatabaseSync(":memory:");
   t.after(() => database.close());
@@ -124,13 +124,62 @@ function playFixture(t: TestContext) {
     const request = signed(body, { key, target: PLAY_ROUTE, time: Math.floor(now / 1000) });
     return forwardControl(request, control as unknown as Fetcher, "https://two-music.internal");
   };
-  return { first, second, third, play, enqueue, stop, env, metadata,
+  return { first, second, third, play, enqueue, stop, env, metadata, guild: () => music,
     restart: () => { music = build(); },
     advance: (ms: number) => { now += ms; },
-    setEnqueueStatus: (status: number) => { enqueueStatus = status; },
+    setEnqueueStatus: (status: number | "queue_full") => { enqueueStatus = status; },
     confirmStop: () => { stopConfirmed = true; },
   };
 }
+
+test("a play tells the player how many saved songs of its channel still have to come back, and for how long", async (t) => {
+  const { first, second, play, enqueue, guild, advance } = playFixture(t);
+  const told = async (channel: string) => (assert.equal((await play(channel)).status, 204), enqueue.mock.calls.at(-1)!.arguments[8]);
+  const replaced = async (epoch: number, opened_ms: number, queue: object) => {
+    await guild().saveResume(1, epoch, JSON.stringify({ opened_ms, queue }));
+    await guild().interruptResume(1, epoch);
+    await guild().release(1, epoch);
+  };
+  assert.equal(await told(first), undefined);
+  await guild().saveResume(1, 1, JSON.stringify({ opened_ms: 7, queue: { current: {}, upcoming: [{}] } }));
+  assert.equal(await told(first), undefined, "the save of a live player is not waiting");
+  await replaced(1, 7, { current: {}, upcoming: [{}, {}] });
+  const ms = RESUME_STALE_MS + 60_000;
+  assert.deepEqual(await told(first), { saves: [[7, 3]], ms });
+  assert.equal(await told(second), undefined);
+  advance(10_000);
+  assert.deepEqual(await told(first), { saves: [[7, 3]], ms: ms - 10_000 });
+  await replaced(2, 8, { current: null, upcoming: [{}] });
+  assert.deepEqual(await told(first), { saves: [[7, 3], [8, 1]], ms }, "a second player ended before the first save came back");
+  await replaced(3, 8, { current: {}, upcoming: [{}] });
+  assert.deepEqual(await told(first), { saves: [[7, 3], [8, 2]], ms }, "the third player had brought the second save back");
+});
+
+test("a saves table from an earlier revision gains its later column, and its saves still count", async (t) => {
+  const db = new DatabaseSync(":memory:"), channel = "200000000000000001";
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE resume (identity INTEGER NOT NULL, epoch INTEGER NOT NULL, channel TEXT NOT NULL, state TEXT,
+    saved INTEGER NOT NULL, interrupted INTEGER, ended INTEGER, due INTEGER, restored INTEGER, PRIMARY KEY (identity, epoch))`);
+  const now = Date.now(), waits = db.prepare("INSERT INTO resume VALUES (3, ?, ?, ?, ?, 1, ?, ?, NULL)");
+  for (const opened_ms of [7, 8]) waits.run(opened_ms, channel, JSON.stringify({ opened_ms }), now, now, now + 60_000);
+  const music = setup(t, { MUSIC_POOL_SIZE: "3" }, { shared: db });
+  const { identity, epoch } = await music.lease(GUILD, channel) as { identity: number; epoch: number };
+  await music.saveResume(identity, epoch, JSON.stringify({ opened_ms: 9 }), [7]);
+  await music.interruptResume(identity, epoch);
+  await music.release(identity, epoch);
+  const left = db.prepare("SELECT json_extract(state, '$.opened_ms') AS opened FROM resume WHERE due IS NOT NULL ORDER BY opened").all();
+  assert.deepEqual(left.map((row) => row.opened), [8, 9]);
+});
+
+test("a full queue is told apart from every other refusal, which stays an empty 409", async (t) => {
+  const { first, play, setEnqueueStatus } = playFixture(t);
+  setEnqueueStatus("queue_full");
+  const full = await play(first);
+  assert.deepEqual([full.status, await full.text()], [200, '{"kind":"queue_full"}']);
+  setEnqueueStatus(409);
+  const refused = await play(first);
+  assert.deepEqual([refused.status, await refused.text()], [409, ""]);
+});
 
 test("a live play asks NNTune first and answers only fixed kinds", async (t) => {
   const { first, play, enqueue, stop, metadata } = playFixture(t);
