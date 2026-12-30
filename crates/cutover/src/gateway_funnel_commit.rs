@@ -15,7 +15,8 @@ use two_bot_core::{
 
 use super::two_bots::{only_messages, Turn};
 use super::{
-    decode_error, insert_event, mark_gateway_started, milestone_event, GatewaySessionStore, Held, Row,
+    decode_error, insert_event, mark_gateway_started, milestone_event, GatewaySessionStore, Held,
+    Row,
 };
 use crate::db::{move_milestone_earlier, FunnelWrite};
 
