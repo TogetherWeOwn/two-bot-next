@@ -118,7 +118,7 @@ class Client:
         self.opener = no_redirect_opener()
 
     def stop_staging(self, url, version, revision):
-        timeout = min(50, self.deadline - time.monotonic())
+        timeout = 50 if self.deadline is None else min(50, self.deadline - time.monotonic())
         require(timeout > 0, "rollout_timeout")
         keys = ("PATH", "OWNERSHIP_CONTROL_TOKEN", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
                 "STAGING_USE_EXPIRES_AT", "STAGING_USE_RECEIPT")
@@ -127,7 +127,7 @@ class Client:
                    STAGING_STOP_TIMEOUT_MS=str(int(timeout * 1000)))
         script = Path(__file__).resolve().parents[1] / "wrangler/scripts/staging-use.mjs"
         try:
-            result = subprocess.run(["node", str(script), "stop"], env=env, timeout=timeout)
+            result = subprocess.run(["node", str(script), "stop"], env=env, timeout=timeout, check=False)
         except (OSError, subprocess.TimeoutExpired):
             raise GateError("staging_stop_unconfirmed") from None
         require(result.returncode == 0, "staging_stop_unconfirmed")

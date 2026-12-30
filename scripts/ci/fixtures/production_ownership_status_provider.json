@@ -4,12 +4,11 @@
     "GITHUB_REPOSITORY_ID": "1396224242",
     "GITHUB_SERVER_URL": "https://github.com",
     "GITHUB_EVENT_NAME": "workflow_dispatch",
-    "GITHUB_REF": "refs/heads/main",
-    "GITHUB_REF_PROTECTED": "true",
+    "GITHUB_REF": "refs/tags/production-20261228-180000",
     "GITHUB_RUN_ATTEMPT": "1",
     "GITHUB_SHA": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "GITHUB_WORKFLOW_SHA": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "GITHUB_WORKFLOW_REF": "TogetherWeOwn/two-bot-next/.github/workflows/production-ownership-status.yml@refs/heads/main"
+    "GITHUB_WORKFLOW_REF": "TogetherWeOwn/two-bot-next/.github/workflows/production-ownership-status.yml@refs/tags/production-20261228-180000"
   },
   "github_head": {
     "ref": "refs/heads/main",
@@ -34,8 +33,8 @@
     "total_count": 1,
     "branch_policies": [
       {
-        "name": "main",
-        "type": "branch"
+        "name": "production-*",
+        "type": "tag"
       }
     ]
   },
@@ -155,12 +154,27 @@
   "dispatch_cases": [
     {
       "event": {
-        "ref": "main"
+        "ref": "refs/tags/production-20261228-180000"
       }
     },
     {
+      "event": {
+        "ref": "main"
+      },
+      "refuse": "invalid_dispatch_payload"
+    },
+    {
       "env": {
-        "GITHUB_REF": "refs/tags/main"
+        "GITHUB_REF": "refs/heads/production-20261228-180000"
+      },
+      "event": {
+        "ref": "production-20261228-180000"
+      },
+      "refuse": "invalid_dispatch_context"
+    },
+    {
+      "env": {
+        "GITHUB_REF": "refs/heads/main"
       },
       "event": {
         "ref": "main"
@@ -169,7 +183,7 @@
     },
     {
       "event": {
-        "ref": "main",
+        "ref": "production-20261228-180000",
         "inputs": {
           "target": "wrong"
         }
@@ -178,7 +192,7 @@
     },
     {
       "event": {
-        "ref": "main"
+        "ref": "production-20261228-180000"
       },
       "main_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "refuse": "dispatch_is_not_current_main"

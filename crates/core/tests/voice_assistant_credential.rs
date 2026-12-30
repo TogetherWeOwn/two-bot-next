@@ -344,8 +344,7 @@ async fn build_pipeline_never_receives_credential_in_endpoint_or_body() {
 
 #[tokio::test]
 async fn gate_and_refusal_paths_never_log_credential_material() {
-    let capture = tracing_capture::global();
-    let offset = capture.text().len();
+    let mark = tracing_capture::global().mark();
 
     let config = bound_config();
     let rejected_endpoint = format!("https://{URL_USER}:{URL_PASS}@example.invalid/v1");
@@ -359,14 +358,13 @@ async fn gate_and_refusal_paths_never_log_credential_material() {
     let _ = build(&config, &transport).await;
     tracing::warn!("assistant credential log capture remains active");
 
-    let text = capture.text();
-    let slice = &text[offset..];
+    let text = mark.text();
     assert!(
-        slice.contains("assistant credential log capture remains active"),
+        text.contains("assistant credential log capture remains active"),
         "log capture must be live for this battery to mean anything"
     );
     assert_absent(
-        slice,
+        &text,
         &[
             CREDENTIAL,
             URL_USER,

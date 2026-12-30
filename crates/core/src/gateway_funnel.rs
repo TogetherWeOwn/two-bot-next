@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::analytics_family::AnalyticsCategory;
 use crate::{
-    EventType, FunnelEvent, FunnelStore, InviteSnapshotStore, InviteState, MemStore, RecordOutcome,
-    Snowflake,
+    parse_iso_millis, place_message, EventType, FunnelEvent, FunnelStore, InviteSnapshotStore,
+    InviteState, MemStore, MessageLadder, RecordOutcome, Snowflake, MESSAGE_RUNGS,
 };
 
 pub enum SnapshotWrite {
@@ -51,6 +51,9 @@ pub struct FunnelBatch {
 #[derive(Clone, Default)]
 pub struct GatewayFunnelBuffer {
     milestones: Arc<MemStore>,
+    /// The earliest messages this process knows of. The stored ones are the
+    /// same or earlier, so a message dropped here has no place there either.
+    ladders: Arc<Mutex<HashMap<(Snowflake, Snowflake), MessageLadder>>>,
     pending: Arc<Mutex<FunnelBatch>>,
     keys: Arc<Mutex<HashSet<String>>>,
     snapshots: Arc<Mutex<HashMap<Snowflake, HashMap<String, InviteState>>>>,
@@ -60,7 +63,16 @@ impl GatewayFunnelBuffer {
     pub fn from_milestones(events: Vec<FunnelEvent>) -> Self {
         let buffer = Self::default();
         for event in events {
-            buffer.milestones.record(event);
+            let rung = MESSAGE_RUNGS
+                .iter()
+                .position(|rung| *rung == event.event_type);
+            if let (Some(rung), Some(member)) = (rung, event.member_id) {
+                let mut ladders = buffer.ladders.lock().expect("message ladders");
+                let ladder = ladders.entry((event.guild_id, member)).or_default();
+                ladder[rung] = Some(event);
+            } else {
+                buffer.milestones.record(event);
+            }
         }
         buffer
     }
@@ -135,6 +147,19 @@ impl FunnelStore for GatewayFunnelBuffer {
     }
 
     fn record(&self, event: FunnelEvent) -> RecordOutcome {
+        if let (true, Some(member)) = (MESSAGE_RUNGS.contains(&event.event_type), event.member_id) {
+            let mut ladders = self.ladders.lock().expect("message ladders");
+            let ladder = ladders.entry((event.guild_id, member)).or_default();
+            let inserted = place_message(ladder, event.clone());
+            if inserted {
+                self.pending
+                    .lock()
+                    .expect("funnel buffer")
+                    .events
+                    .push(event);
+            }
+            return RecordOutcome { inserted };
+        }
         if !self
             .keys
             .lock()
@@ -143,8 +168,7 @@ impl FunnelStore for GatewayFunnelBuffer {
         {
             return RecordOutcome { inserted: false };
         }
-        if (crate::MESSAGE_RUNGS.contains(&event.event_type)
-            || event.event_type == EventType::FirstVoiceSession)
+        if event.event_type == EventType::FirstVoiceSession
             && !self.milestones.record(event.clone()).inserted
         {
             return RecordOutcome { inserted: false };
@@ -182,11 +206,34 @@ impl FunnelStore for GatewayFunnelBuffer {
         member_id: Snowflake,
         at: &str,
     ) -> Option<EventType> {
-        self.milestones.next_message_rung(guild_id, member_id, at)
+        let ladders = self.ladders.lock().expect("message ladders");
+        let Some(ladder) = ladders.get(&(guild_id, member_id)) else {
+            return Some(EventType::FirstMessage);
+        };
+        let sent = parse_iso_millis(at);
+        let held = ladder.each_ref().map(|held| {
+            held.as_ref()
+                .map(|held| parse_iso_millis(&held.occurred_at))
+        });
+        if held.contains(&Some(sent)) {
+            return None;
+        }
+        let rung = held
+            .iter()
+            .position(|held| held.is_none_or(|held| sent < held))?;
+        Some(MESSAGE_RUNGS[rung])
     }
 
     fn has_event(&self, guild_id: Snowflake, member_id: Snowflake, event_type: EventType) -> bool {
-        self.milestones.has_event(guild_id, member_id, event_type)
+        match MESSAGE_RUNGS.iter().position(|rung| *rung == event_type) {
+            Some(rung) => self
+                .ladders
+                .lock()
+                .expect("message ladders")
+                .get(&(guild_id, member_id))
+                .is_some_and(|ladder| ladder[rung].is_some()),
+            None => self.milestones.has_event(guild_id, member_id, event_type),
+        }
     }
 }
 
@@ -238,5 +285,45 @@ impl InviteSnapshotStore for GatewayFunnelBuffer {
             .expect("funnel buffer")
             .snapshots
             .push(SnapshotWrite::DeleteMissing(guild_id, live_codes.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_message_that_can_be_among_the_first_three_goes_to_storage() {
+        let at = |minute: u32| format!("2026-09-20T12:{minute:02}:00.000Z");
+        let stored = |minutes: [u32; 3]| {
+            let rows = MESSAGE_RUNGS.into_iter().zip(minutes);
+            GatewayFunnelBuffer::from_milestones(
+                rows.map(|(event_type, minute)| FunnelEvent {
+                    guild_id: 1,
+                    member_id: Some(2),
+                    event_type,
+                    occurred_at: at(minute),
+                    source: "gateway".to_owned(),
+                    metadata: None,
+                    dedupe_token: None,
+                })
+                .collect(),
+            )
+        };
+        let rung =
+            |buffer: &GatewayFunnelBuffer, minute| buffer.next_message_rung(1, 2, &at(minute));
+
+        // Three milestones are stored, but the third message is still missing.
+        let buffer = stored([10, 20, 40]);
+        assert_eq!(rung(&buffer, 30), Some(EventType::ThirdMessage));
+        assert_eq!(rung(&buffer, 5), Some(EventType::FirstMessage));
+        for repeated_or_later in [10, 20, 40, 50] {
+            assert_eq!(rung(&buffer, repeated_or_later), None);
+        }
+        assert_eq!(
+            buffer.next_message_rung(1, 3, &at(50)),
+            Some(EventType::FirstMessage),
+            "another member"
+        );
     }
 }

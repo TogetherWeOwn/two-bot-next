@@ -25,8 +25,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 import check_migration_rollback_safe as rollback_safe  # noqa: E402
-from check_migration_rollback_safe import LITERAL_RE, blank_lines, strip_sql_comments, unquote_literal  # noqa: E402
-from script_intake import decode_json  # noqa: E402
+from check_migration_rollback_safe import LITERAL_RE, strip_sql_comments, unquote_literal  # noqa: E402
+import script_intake as intake  # noqa: E402
 
 ROOT = SCRIPT_DIR.parent
 SQUAWK_VERSION = "2.69.0"
@@ -159,8 +159,8 @@ ALTER_RELATION_RE = re.compile(
     re.I | re.S,
 )
 DROP_OBJECT_RE = re.compile(
-    rf"\bDROP\s+(MATERIALIZED\s+VIEW|VIEW|TABLE|FUNCTION|PROCEDURE|TRIGGER|TYPE|INDEX|SCHEMA)\s+"
-    rf"(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(.*)",
+    r"\bDROP\s+(MATERIALIZED\s+VIEW|VIEW|TABLE|FUNCTION|PROCEDURE|TRIGGER|TYPE|INDEX|SCHEMA)\s+"
+    r"(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(.*)",
     re.I | re.S,
 )
 ALTER_TABLE_STMT_RE = re.compile(
@@ -891,7 +891,7 @@ def _quote_ident(text):
     return text if re.fullmatch(r"[a-z_][a-z0-9_$]*", text) else '"' + text.replace('"', '""') + '"'
 
 
-def eval_text(expr, variables, schema):
+def eval_text(expr: str, variables: dict[str, str], schema: str) -> str:
     """Evaluate a PL/pgSQL text expression. Every part that is not a known constant becomes UNKNOWN_TEXT."""
     expr = strip_outer_parens(expr)
     # How 0515 picks the schema. Test databases use another one, production always uses this branch.
@@ -899,7 +899,8 @@ def eval_text(expr, variables, schema):
         r"case current_schema\(\) when 'public' then ('[^']*') else [^']*'[^']*' end", normalize_expr(expr)
     )
     if by_schema:
-        return unquote_literal(by_schema.group(1)) if schema == "public" else UNKNOWN_TEXT
+        text = unquote_literal(by_schema.group(1))
+        return text if schema == "public" and text is not None else UNKNOWN_TEXT
     parts = _split_at(expr, mask_nested(expr), r"\|\|")
     if len(parts) > 1:
         return "".join(eval_text(part, variables, schema) for part in parts)
@@ -1013,7 +1014,7 @@ def do_block_body(stmt):
     literal = LITERAL_RE.search(stmt)
     around = (stmt[: literal.start()] + " " + stmt[literal.end() :]).lower().split() if literal else []
     body = unquote_literal(literal.group()) if literal else None
-    if body is None or around not in (["do"], ["do", "language", "plpgsql"]):
+    if literal is None or body is None or around not in (["do"], ["do", "language", "plpgsql"]):
         raise ValueError("it is not a plain PL/pgSQL block")
     return body, literal.start()
 
@@ -1034,9 +1035,9 @@ class PlpgsqlRun:
             if not name:
                 continue
             name = name.group().lower()
-            constant = default and name not in self.assigned and name not in self.variables
+            constant = name not in self.assigned and name not in self.variables
             self.variables[name] = (
-                eval_text(declaration[default.end() :], self.variables, state.schema) if constant else UNKNOWN_TEXT
+                eval_text(declaration[default.end() :], self.variables, state.schema) if default and constant else UNKNOWN_TEXT
             )
 
     def _collect_assigned(self, nodes):
@@ -1672,7 +1673,7 @@ class SchemaState:
             return False
         acl = ACL_RE.fullmatch(stmt)
         tail = " ".join((acl.group(7) or "").lower().split()) if acl else None
-        if tail not in ("", "with grant option", "cascade", "restrict"):
+        if acl is None or tail not in ("", "with grant option", "cascade", "restrict"):
             self.distrust(f"`{shorten(stmt)}` is not a form the linter follows", ("acl",), stmt)
             return False
         verb, option_for, privileges, kind, objects, grantees, _ = acl.groups()
@@ -1733,9 +1734,9 @@ class SchemaState:
             return True
         created = CREATE_OTHER_RE.match(stmt)
         altered = ALTER_OTHER_RE.match(stmt)
-        if not created and not altered:
-            return False
         match = created or altered
+        if match is None:
+            return False
         kind = match.group(1).lower()
         schema, name = split_qualified(match.group(2))
         key = (kind, schema or self.schema, name)
@@ -1848,6 +1849,7 @@ def _git(git_root, *args):
     try:
         return subprocess.run(
             ["git", "-C", str(git_root), *args],
+            check=False,
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,
         )
@@ -2321,6 +2323,7 @@ def resolve_squawk():
                 str(tmp_path),
                 url,
             ],
+            check=False,
             capture_output=True,
             text=True,
             timeout=DOWNLOAD_TIMEOUT_SECONDS,
@@ -2346,7 +2349,7 @@ def resolve_squawk():
     return str(cached)
 
 
-def _run_squawk_batch(squawk_bin, config, rel_files, root, *, assume_in_tx):
+def _run_squawk_batch(squawk_bin: str, config: Path, rel_files: list[str], root: Path, *, assume_in_tx: bool) -> list[str]:
     if not rel_files:
         return []
     cmd = [squawk_bin, "-c", str(config), "--reporter", "json"]
@@ -2356,6 +2359,7 @@ def _run_squawk_batch(squawk_bin, config, rel_files, root, *, assume_in_tx):
     try:
         result = subprocess.run(
             cmd,
+            check=False,
             capture_output=True,
             text=True,
             timeout=SQUAWK_TIMEOUT_SECONDS,
@@ -2372,20 +2376,22 @@ def _run_squawk_batch(squawk_bin, config, rel_files, root, *, assume_in_tx):
         return []
 
     try:
-        findings = decode_json(raw)
+        findings = intake.expect_list(intake.parse_json(raw), label="Squawk findings")
     except (ValueError, RecursionError) as exc:
         raise LintError(f"invalid squawk JSON output: {exc}") from exc
 
     problems = []
     root_prefix = str(root.resolve()) + os.sep
-    for item in findings:
-        file_path = item.get("file", "")
+    for index, value in enumerate(findings):
+        label = f"Squawk findings[{index}]"
+        item = intake.expect_object(value, label=label, error=LintError)
+        file_path = intake.require_str(item, "file", label=label, error=LintError)
         if file_path.startswith(root_prefix):
             file_path = file_path[len(root_prefix) :]
-        line = item.get("line", 0) + 1
-        rule = item.get("rule_name", "squawk")
-        msg = item.get("message", "").strip()
-        help_text = (item.get("help") or "").strip()
+        line = intake.require_int(item, "line", label=label, error=LintError) + 1
+        rule = intake.optional_str(item, "rule_name", label=label, error=LintError) or "squawk"
+        msg = intake.require_str(item, "message", label=label, error=LintError).strip()
+        help_text = (intake.optional_str(item, "help", label=label, error=LintError) or "").strip()
         suffix = f" ({help_text})" if help_text else ""
         problems.append(f"{file_path}:{line}: [{rule}] {msg}{suffix}")
     return problems

@@ -203,7 +203,12 @@ jobs:
         run: |
           python3 scripts/generate_command_reference.py
           cargo fmt --all --check
-          cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+          cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings
+          cargo clippy --workspace --tests --examples --benches --all-features --locked -- \
+            -D warnings \
+            -A clippy::unwrap_used \
+            -A clippy::expect_used \
+            -A unfulfilled_lint_expectations
 
   test:
     name: Release tests

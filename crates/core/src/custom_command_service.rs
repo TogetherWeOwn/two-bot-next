@@ -257,17 +257,15 @@ pub async fn set_enabled(
         request.at,
     )
     .await?;
-    let decision = adjudicate_toggle(
-        request.guild,
-        request.actor,
-        request.name,
-        Some(row),
-        request.enabled,
-    );
-    let audit = decision.audit.as_ref().expect("changed toggle audits");
-    store::audit(&mut *tx, audit, request.audit_id, request.at).await?;
+    let audit = AuditRecord::toggle(request.guild, request.actor, request.name, request.enabled);
+    store::audit(&mut *tx, &audit, request.audit_id, request.at).await?;
     tx.commit().await?;
-    Ok(decision)
+    Ok(ToggleDecision {
+        outcome: crate::custom_commands::ToggleOutcome::Changed,
+        enabled: request.enabled,
+        audit: Some(audit),
+        resync_registry: true,
+    })
 }
 
 /// One `/command-edit` request: the lowercased admin name, the patch, and
@@ -318,7 +316,9 @@ pub async fn edit(
         existing.as_ref(),
         request.patch,
     );
-    let (EditOutcome::Changed, Some(row)) = (decision.outcome, existing.as_ref()) else {
+    let (EditOutcome::Changed, Some(row), Some(audit)) =
+        (decision.outcome, existing.as_ref(), decision.audit.as_ref())
+    else {
         tx.rollback().await?;
         return Ok(decision);
     };
@@ -337,7 +337,6 @@ pub async fn edit(
         }
     }
     store::update_command_fields(&mut *tx, &merged, request.actor, request.at).await?;
-    let audit = decision.audit.as_ref().expect("changed edit audits");
     store::audit(&mut *tx, audit, request.audit_id, request.at).await?;
     tx.commit().await?;
     Ok(decision)
