@@ -4322,7 +4322,8 @@ Until then it tries again without further chat, also after a restart:
 | 5xx, a timeout or a broken connection | After a minute, because such an answer closes the lane that long. Then twice as long each time, up to an hour | `pending` |
 | 403 or another refusal | After a restart, or once the bot could delete another message in the channel | `rejected` |
 
-The reason names the message and the cause. A row with `ok` follows once the message is gone.
+The reason names the message and the cause. After a pending or rejected delete succeeds, the bot
+records `ok`. A successful first delete has no cleanup audit row.
 `SELECT * FROM sticky_old_messages` shows what is left. If a moderator deletes the message,
 the next try ends it.
 
