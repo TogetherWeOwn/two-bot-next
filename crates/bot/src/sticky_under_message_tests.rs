@@ -1440,7 +1440,7 @@ async fn busy_channels_end_with_the_sticky_last_and_nothing_in_memory() {
 
 #[derive(Default)]
 struct QueryGate {
-    /// Without those of the clean-up of old messages, which has nothing to do with a repost.
+    /// Count repost queries only. Exclude queries from the old-message cleanup task.
     queries: AtomicUsize,
     clean_up: OnceLock<tokio::task::Id>,
     stop_at: AtomicUsize,

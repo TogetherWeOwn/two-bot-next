@@ -94,6 +94,7 @@ async fn a_new_process_ends_the_lock_that_the_old_one_left() {
     })
     .await;
     old.abort();
+    assert!(old.await.unwrap_err().is_cancelled());
     drop(world.bot.dispatch_guard());
     assert_eq!(world.live(), [FIRST, post]);
     assert!(lock(world.pool()).await.unwrap().0);

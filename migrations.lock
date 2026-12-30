@@ -662,8 +662,8 @@
       "justification": "Replaces web_v1.rank_counts, rank_ladder and members in place so existing databases publish Prospect and Member only (#3581). No table, stored row, owner or grant changes, and it does nothing where the views do not exist yet."
     },
     "crates/cutover/migrations/0517_sticky_old_messages.sql": {
-      "sha256": "2c75e58b597fd10ad0c17f364bc4c54e7a8481679cd4afeaf33f88aad9c3b7a5",
-      "justification": "Creates empty sticky_old_messages with a per-guild due index and updated_at for rollback exports. It keeps each message of a replaced or removed sticky until Discord confirms that it is gone (#3657). Older builds ignore it. Grants it to the runtime role only, so the bot can use it before the role plan is applied again."
+      "sha256": "36ef624493d00ca6e2a329989e69813ca3f37c555518f06df7255d5185401a44",
+      "justification": "Creates empty sticky_old_messages with guild and due indexes and updated_at for rollback exports. It keeps each message of a replaced or removed sticky until Discord confirms that it is gone (#3657). Older builds ignore it. Grants it to the runtime role only, so the bot can use it before the role plan is applied again."
     },
     "crates/cutover/migrations/0518_scheduled_slot.sql": {
       "sha256": "8f981f7ea0117e07eb596e00a3c5cd9a9f68057ca5a0b92a77a285a6c71531f5",
