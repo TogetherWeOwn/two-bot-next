@@ -2618,33 +2618,21 @@ async fn hashes(db: &TestDatabase) -> i64 {
 /// timeout, and the rollback would stop. Counting does not depend on the machine.
 #[tokio::test]
 async fn many_removals_do_not_hash_every_member_again() {
-    check_hashes(1).await;
-}
-
-#[tokio::test]
-async fn removals_on_many_servers_hash_only_local_candidates() {
-    check_hashes(MANY).await;
-}
-
-async fn check_hashes(servers: i64) {
     let mut run = Rollback::new().await;
     let joined =
         "INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, idempotency_key)
-         SELECT $3, (300000000000000000 + n)::text,
-                ($1::text::bigint + CASE WHEN n <= 3 THEN 0 ELSE n % $4 END)::text, clock_timestamp(), 'test', $3 || n
+         SELECT $3, (300000000000000000 + n)::text, $1, clock_timestamp(), 'test', $3 || n
          FROM generate_series(1, $2::bigint) AS n";
     let fill = |sql: &'static str| sqlx::query(sql).bind(GUILD).bind(MANY);
     let live = run.live.pool().clone();
     fill(joined)
         .bind("member_join")
-        .bind(servers)
         .execute(&live)
         .await
         .unwrap();
     run.back_up().await;
     fill(joined)
         .bind("member_leave")
-        .bind(servers)
         .execute(&live)
         .await
         .unwrap();
@@ -2652,18 +2640,17 @@ async fn check_hashes(servers: i64) {
     // who did that have no rows, and an erased one has only the hash.
     for removals in [
         "INSERT INTO steam_member_erasure_fences (guild_id, member_key, erased_at)
-         SELECT guild, sha256(convert_to(guild || ':' || 400000000000000000 + n, 'UTF8')), clock_timestamp()
-         FROM (SELECT n, ($1::text::bigint + n % $3)::text AS guild
-               FROM generate_series(1, $2::bigint) AS n) AS spread",
+         SELECT $1, sha256(convert_to($1 || ':' || 400000000000000000 + n, 'UTF8')), clock_timestamp()
+         FROM generate_series(1, $2::bigint) AS n",
         "INSERT INTO member_erasure_audit (actor)
-         SELECT 'test' FROM generate_series(1, $2::bigint) WHERE $1 <> '' AND $3::bigint > 0",
+         SELECT 'test' FROM generate_series(1, $2::bigint) WHERE $1 <> ''",
         "INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor)
-         SELECT ($1::text::bigint + n % $3)::text, (500000000000000000 + n)::text, 'test' FROM generate_series(1, $2::bigint) AS n",
+         SELECT $1, (500000000000000000 + n)::text, 'test' FROM generate_series(1, $2::bigint) AS n",
         "INSERT INTO privacy_opt_outs
          SELECT guild_id, member_id, opted_out_at FROM privacy_opt_out_audit
-         WHERE $1 <> '' AND $2 > 0 AND $3::bigint > 0",
+         WHERE guild_id = $1 AND $2 > 0",
     ] {
-        fill(removals).bind(servers).execute(&live).await.unwrap();
+        fill(removals).execute(&live).await.unwrap();
     }
     let [erased, out, stays] = [1, 2, 3].map(|n| (300_000_000_000_000_000_i64 + n).to_string());
     erase(&run.live, &erased).await;
@@ -2692,4 +2679,67 @@ async fn check_hashes(servers: i64) {
         assert!(*hashes >= MANY, "nothing was counted: {step} {counted:?}");
         assert!(*hashes < MANY * MANY / 2, "too many: {step} {counted:?}");
     }
+}
+
+/// A global list of 6,000 candidates crossed with 2,000 servers made the first
+/// import spill 950 MB and hit the 15 s statement timeout. Only two IDs match.
+#[tokio::test]
+async fn removals_on_many_servers_hash_only_local_candidates() {
+    let mut run = Rollback::new().await;
+    let live = run.live.pool().clone();
+    sqlx::query(
+        "INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, idempotency_key)
+         SELECT 'member_join', (300000000000000000 + n)::text,
+                ($1::text::bigint + CASE WHEN n <= 2 THEN 0 ELSE n % 2000 END)::text,
+                clock_timestamp(), 'test', 'm' || n
+         FROM generate_series(1, 6000) AS n",
+    )
+    .bind(GUILD)
+    .execute(&live)
+    .await
+    .unwrap();
+    run.back_up().await;
+    erase(&run.live, "300000000000000001").await;
+    opt_out(&run.live, GUILD, "300000000000000002").await;
+    for sql in [
+        "WITH fences AS (
+             INSERT INTO steam_member_erasure_fences (guild_id, member_key, erased_at)
+             SELECT guild, sha256(convert_to(guild || ':' || 400000000000000000 + n, 'UTF8')),
+                    clock_timestamp() + n * interval '1 second'
+             FROM (SELECT n, ($1::text::bigint + n)::text AS guild
+                   FROM generate_series(1, 1999) AS n) AS spread RETURNING erased_at)
+         INSERT INTO member_erasure_audit (actor, erased_at)
+         SELECT 'test', erased_at + interval '1 ms' FROM fences",
+        "WITH receipts AS (
+             INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor)
+             SELECT ($1::text::bigint + n)::text, (500000000000000000 + n)::text, 'test'
+             FROM generate_series(1, 1999) AS n RETURNING *)
+         INSERT INTO privacy_opt_outs SELECT guild_id, member_id, opted_out_at FROM receipts",
+    ] {
+        sqlx::query(sql).bind(GUILD).execute(&live).await.unwrap();
+    }
+
+    count_hashes(&run.live).await;
+    count_hashes(&run.target).await;
+    let file = run.export().await;
+    let exported = hashes(&run.live).await;
+    assert!((6000..100_000).contains(&exported), "export: {exported}");
+    for expected in ["applied 8001 of 8001 rows", "applied 0 of 8001 rows"] {
+        let before = hashes(&run.target).await;
+        let output = run.program_import(&file).await;
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && said.contains(expected), "{said}");
+        let calls = hashes(&run.target).await - before;
+        assert!((6000..100_000).contains(&calls), "{expected}: {calls}");
+        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM member_erasure_audit),
+                    (SELECT count(*) FROM privacy_opt_outs),
+                    (SELECT count(*) FROM events WHERE member_id IN ('300000000000000001', '300000000000000002'))",
+        )
+        .fetch_one(run.target.pool())
+        .await
+        .unwrap();
+        assert_eq!(counts, (5998, 2000, 2000, 0));
+    }
+    run.close().await;
 }

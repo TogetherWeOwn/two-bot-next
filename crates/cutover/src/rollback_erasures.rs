@@ -1068,6 +1068,11 @@ async fn new_to_file(
     let mut guilds = Vec::new();
     let mut members = Vec::new();
     for row in rows {
+        // An audit receipt contains the operator and a nested fence, never the
+        // erased member. Its fence's server ID is not a global member candidate.
+        if row.table == "member_erasure_audit" {
+            continue;
+        }
         let guild = match row.row.get("guild_id") {
             Some(serde_json::Value::String(id)) if !indirect(&row.table) => Some(id.clone()),
             Some(serde_json::Value::Number(id)) if !indirect(&row.table) => Some(id.to_string()),
