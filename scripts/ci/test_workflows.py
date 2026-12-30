@@ -109,13 +109,14 @@ class ProductionStatusTests(unittest.TestCase):
             head["object"]["sha"] = case.get("main_sha", head["object"]["sha"])
             refusal = self.assertRaisesRegex(status.GateError, case["refuse"]) if "refuse" in case else nullcontext()
             with self.subTest(case=case), refusal:
-                status.verify_dispatch(env, case["event"], Mock(return_value=head))
+                status.verify_dispatch(env, case["event"], Mock(return_value=head), ref=status.PRODUCTION_TAG)
         settings, branches = (fixture[key] for key in ("github_production_environment", "github_branches"))
-        branches["branch_policies"][0].pop("type")
         status.environment_policy("true", Mock(side_effect=[settings, branches]))
-        branches["branch_policies"][0]["type"] = "tag"
-        with self.assertRaisesRegex(status.GateError, "production_environment_not_main_only"):
-            status.environment_policy("true", Mock(side_effect=[settings, branches]))
+        for policy in ({"name": "main", "type": "branch"}, {"name": "production-*", "type": "branch"},
+                       {"name": "production-*"}, {"name": "*", "type": "tag"}):
+            refused = Mock(side_effect=[settings, branches | {"branch_policies": [policy]}])
+            with self.subTest(policy=policy), self.assertRaisesRegex(status.GateError, "production_environment_not_tags_only"):
+                status.environment_policy("true", refused)
 
     def test_running_mode_comes_only_from_the_active_running_version(self):
         version = "11111111-1111-1111-1111-111111111111"
@@ -209,13 +210,13 @@ class WorkflowTests(unittest.TestCase):
                       and s.get("with", {}).get("ref") == "${{ inputs.source_sha }}")
         self.assertEqual(source["with"]["persist-credentials"], "false")
 
-    def test_production_deploys_one_at_a_time_from_main_only(self):
+    def test_production_deploys_one_at_a_time_from_a_production_tag_only(self):
         workflow = self.workflows["deploy-production.yml"]
         self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         self.assertEqual(workflow["concurrency"],
                          {"group": "two-bot-production", "cancel-in-progress": "false"})
-        for name in ("changes", "deploy"):
-            self.assertIn("github.ref == 'refs/heads/main'", workflow["jobs"][name]["if"], name)
+        for name in ("changes", "deploy", "rollback"):
+            self.assertIn("startsWith(github.ref, 'refs/tags/production-')", workflow["jobs"][name]["if"], name)
 
     def test_production_keeps_secrets_out_of_checkouts_and_shared_env(self):
         workflow = self.workflows["deploy-production.yml"]
@@ -285,7 +286,10 @@ class WorkflowRuleTests(unittest.TestCase):
         guard = self.workflows["deploy-music-production.yml"]["jobs"]["guard"]["steps"][0]["run"]
         floor = "42672a4ca8310d3bf000183af439db2499ac66b1"  # both halves of the saved queue: Worker #3365, player #3366
         older, newer = "d9347bda896f5139b7eb390fa7add2a5e20c8e09", "a" * 40
-        base, unread = "repos/o/r", None
+        base, unread, tagged = "repos/o/r", None, "c" * 40
+        main, pulls, tags = ({"type": kind, "name": name} for kind, name in (
+            ("branch", "main"), ("branch", "refs/pull/*/merge"), ("tag", "production-*")))
+        production_tag = "refs/tags/production-20261228-180000"
         # GitHub's answers by path. A path without one fails the way `gh api` does.
         stub = f"""#!{sys.executable}
 import json, os, sys
@@ -306,11 +310,12 @@ sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[s
                 jobs.append(job | {"run_attempt": 1, "check_run_url": f"https://api.github.com/{base}/check-runs/{number}"})
                 answers[f"{base}/check-runs/{number}"] = job | {"check_suite": {"id": 9}, "app": {"id": 15368}}
             answers[f"{base}/actions/runs/7/attempts/1/jobs?per_page=100&page=1"] = {"jobs": jobs}
-            for environment in ("staging", "production"):
+            answers[f"{base}/compare/{tagged}...main?per_page=1"] = {"status": "ahead"}
+            for environment, policies in (("staging", [main, pulls, tags]), ("production", [tags])):
                 answers[f"{base}/environments/{environment}"] = {
                     "protection_rules": [{"type": "required_reviewers", "reviewers": [{}]}],
                     "deployment_branch_policy": {"custom_branch_policies": True}}
-                answers[f"{base}/environments/{environment}/deployment-branch-policies"] = {"branch_policies": [{"name": "main"}]}
+                answers[f"{base}/environments/{environment}/deployment-branch-policies"] = {"branch_policies": policies}
             return answers
 
         deploys = ("release", "staging", "production")
@@ -324,23 +329,41 @@ sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[s
         )]
         # These upload no older player, and a drain must work whatever production serves.
         cases += [(action, older, unread, None) for action in ("drain", "catalogue-staging", "catalogue-production")]
-        for action, sha, answer, reason in cases:
-            with self.subTest(action=action, sha=sha, answer=answer), tempfile.TemporaryDirectory() as directory:
+        cases = [(*case, {}, {}) for case in cases]
+        # What touches production starts only from a production- tag on main; staging alone starts from main.
+        same = {"status": "identical"}
+        def settings(environment, *policies):
+            return {f"{base}/environments/{environment}/deployment-branch-policies": {"branch_policies": list(policies)}}
+        for action in ("release", "production", "drain", "catalogue-production"):
+            cases += [(action, floor, same, "production- tag only", {"GITHUB_REF": ref}, {})
+                      for ref in ("refs/heads/main", "refs/heads/production-x", "refs/tags/v2026.1228.0")]
+            cases += [(action, floor, same, "not on main", {}, {f"{base}/compare/{tagged}...main?per_page=1": {"status": "diverged"}}),
+                      (action, floor, same, "from production-* tags only", {}, settings("production", main)),
+                      (action, floor, same, "from production-* tags only", {}, settings("production", main, tags))]
+        cases += [("staging", floor, same, "protected main only", {"GITHUB_REF": production_tag}, {}),
+                  ("staging", floor, same, None, {}, settings("staging", main, pulls)),
+                  ("release", floor, same, "production-* tags for a release", {}, settings("staging", main, pulls)),
+                  ("staging", floor, same, "main, pull requests and production-* tags only", {},
+                   settings("staging", main, {"type": "branch", "name": "*"}))]
+        for action, sha, answer, reason, changed, answers in cases:
+            with self.subTest(action=action, sha=sha, answer=answer, changed=changed, answers=answers), tempfile.TemporaryDirectory() as directory:
                 temp = Path(directory)
                 (temp / "gh").write_text(stub)
                 (temp / "gh").chmod(0o755)
                 (temp / "output").touch()
                 compared = f"{base}/compare/{floor}...{sha}?per_page=1"
-                env = {"PATH": f"{temp}:/usr/bin:/bin", "GITHUB_REPOSITORY": "o/r", "GITHUB_REF": "refs/heads/main",
+                env = {"PATH": f"{temp}:/usr/bin:/bin", "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": tagged,
+                       "GITHUB_REF": "refs/heads/main" if action in ("staging", "catalogue-staging") else production_tag,
                        "GITHUB_REF_PROTECTED": "true", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(temp / "output"),
                        "SHA": sha, "ACTION": action, "STAGING_INTERACTIONS": "false", "ASKED": str(temp / "asked"),
-                       "ANSWERS": json.dumps(green(sha) | {compared: answer})}
+                       "ANSWERS": json.dumps(green(sha) | {compared: answer} | answers)} | changed
                 run = subprocess.run([sys.executable, "-c", guard], env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(run.returncode, 1 if reason else 0, run.stdout + run.stderr)
                 # Every later job checks out this output, so a refusal must leave it unset.
                 self.assertEqual(f"sha={sha}\n" in (temp / "output").read_text(), not reason)
                 self.assertIn(reason or "", run.stdout)
-                self.assertEqual(compared in (temp / "asked").read_text(), action in deploys)
+                if not changed and not answers:
+                    self.assertEqual(compared in (temp / "asked").read_text(), action in deploys)
 
     def test_music_deploys_never_run_install_scripts(self):
         for name in ("deploy-music-production.yml", "deploy-music-staging.yml", "music-staging-b3-probe.yml"):

@@ -1,4 +1,5 @@
 //! Outbound Twitch Helix client: app-token cache plus subscription reconcile.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //!
 //! The pure decision core lives in [`crate::twitch_eventsub`] (webhook
 //! verification, `CallbackUrl`, `create_subscription_body`,
@@ -509,25 +510,22 @@ impl<T: HelixTransport> HelixClient<T> {
     /// the cache is empty or within [`TOKEN_REFRESH_SKEW_MS`] of expiry.
     pub async fn app_token(&mut self) -> Result<Secret<String>, HelixError> {
         let now = (self.clock)();
-        let fresh = self
+        if let Some(token) = self
             .token
             .as_ref()
-            .is_some_and(|token| !token.needs_refresh(now));
-        if !fresh {
-            self.refresh_token().await?;
+            .filter(|token| !token.needs_refresh(now))
+        {
+            return Ok(Secret::new(token.token.expose().to_owned()));
         }
-        Ok(Secret::new(
-            self.token
-                .as_ref()
-                .expect("refresh stores a token")
-                .token
-                .expose()
-                .to_owned(),
-        ))
+        self.fetch_fresh_token().await
     }
 
     /// Force a token refresh regardless of cache state (used after a 401).
     pub async fn refresh_token(&mut self) -> Result<(), HelixError> {
+        self.fetch_fresh_token().await.map(|_| ())
+    }
+
+    async fn fetch_fresh_token(&mut self) -> Result<Secret<String>, HelixError> {
         let body = token_request_body(&self.creds);
         let response = self
             .transport
@@ -549,8 +547,10 @@ impl<T: HelixTransport> HelixClient<T> {
         crate::duplicate_keys::reject_duplicate_keys(&response.body)
             .map_err(|_| HelixError::BadResponse("body contains a duplicate JSON object key"))?;
         let now = (self.clock)();
-        self.token = Some(parse_token_response(&document, now)?);
-        Ok(())
+        let parsed = parse_token_response(&document, now)?;
+        let token = Secret::new(parsed.token.expose().to_owned());
+        self.token = Some(parsed);
+        Ok(token)
     }
 
     /// Send one authed call, refreshing once and retrying on 401.
@@ -574,14 +574,7 @@ impl<T: HelixTransport> HelixClient<T> {
         }
         let mut response = self.transport.send(request.clone()).await?;
         if response.status == StatusCode::UNAUTHORIZED {
-            self.refresh_token().await?;
-            let retry_token = self
-                .token
-                .as_ref()
-                .expect("refresh stores a token")
-                .token
-                .expose()
-                .to_owned();
+            let retry_token = self.fetch_fresh_token().await?;
             let mut retry = request;
             retry
                 .headers
@@ -592,7 +585,7 @@ impl<T: HelixTransport> HelixClient<T> {
             ));
             retry.headers.push((
                 "authorization".to_owned(),
-                Secret::new(format!("Bearer {retry_token}")),
+                Secret::new(format!("Bearer {}", retry_token.expose())),
             ));
             response = self.transport.send(retry).await?;
         }

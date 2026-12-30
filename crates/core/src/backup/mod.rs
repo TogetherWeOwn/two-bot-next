@@ -25,6 +25,10 @@ pub mod retention;
 pub mod s3;
 
 #[cfg(feature = "db")]
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3619, #3486, and #3451 edit this module; audited 0 outside-data panics"
+)]
 pub mod dump;
 
 pub use dump_file::{DumpTable, DUMP_TABLES, DUMP_VERSION};

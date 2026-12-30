@@ -87,6 +87,11 @@ const _: () = assert!(
 );
 const LANE_RETRY: Duration = Duration::from_millis(50);
 
+/// How long one read or role change of a choice waits for the send lane from its first
+/// refusal. Outlasts an unanswered callback's 5 s wire timeout plus the 2.5 s unconfirmed
+/// reply wait while still giving up before a 60 s lease expires.
+const CHOICE_LANE_WAIT: Duration = Duration::from_secs(10);
+
 /// Picker funnel rows that may have committed before the reply reached Discord.
 #[derive(Debug)]
 pub(crate) struct CommittedPickerRows {
@@ -107,10 +112,6 @@ impl LaneWait {
             budget,
             deadline: None,
         }
-    }
-
-    fn none() -> Self {
-        Self::up_to(Duration::ZERO)
     }
 
     fn reset(&mut self) {
@@ -637,20 +638,19 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         received: tokio::time::Instant,
     ) -> bool {
-        // Include executor scheduling/HTTP in one receive-relative deadline,
-        // leaving margin below Discord's three-second limit. Never retry defer.
-        matches!(
-            tokio::time::timeout_at(
-                received + Duration::from_millis(2500),
-                self.executor.answer_interaction(
-                    interaction.id.get(),
-                    &interaction.token,
-                    &defer_ephemeral(),
-                ),
+        // Start an attempt only before the 2.5 s receipt cutoff, retrying only
+        // pre-wire lane refusals. Once sent, let the executor's moderation
+        // timeout finish it instead of cutting it off on the wire with the lane
+        // still held; never retry an attempt that may have reached Discord.
+        self.executor
+            .answer_interaction_since_receipt(
+                interaction.id.get(),
+                &interaction.token,
+                &defer_ephemeral(),
+                received,
             )
-            .await,
-            Ok(Ok(()))
-        )
+            .await
+            .is_ok()
     }
 
     /// Tell a member that the bot did not use this choice.
@@ -1328,8 +1328,9 @@ impl OnboardingRuntime {
     }
 
     async fn start_member_roles(&self, member_id: u64) -> Result<Vec<String>, &'static str> {
+        let mut lane_wait = LaneWait::up_to(CHOICE_LANE_WAIT);
         match self
-            .current_recipient(self.guild_id, member_id, None, &mut LaneWait::none())
+            .current_recipient(self.guild_id, member_id, None, &mut lane_wait)
             .await
         {
             Ok(FreshRecipient::Eligible { roles, .. }) => Ok(roles),
@@ -1465,10 +1466,7 @@ impl OnboardingRuntime {
         let guild = config.guild_id.to_string();
         let member = member_id.to_string();
         if handler == ComponentHandler::SessionPicker {
-            let access = MemberAccess::load(&self.executor, config.guild_id, member_id)
-                .await
-                .map_err(|_| RuntimeError::Member)?
-                .ok_or(RuntimeError::Member)?;
+            let access = self.choosing_member(member_id).await?;
             let channels: HashSet<_> = keys
                 .iter()
                 .filter_map(|key| session_pick_by_key(key, &config.session_picks))
@@ -1476,11 +1474,7 @@ impl OnboardingRuntime {
                 .collect();
             let mut visible = HashSet::new();
             for channel in channels {
-                if access
-                    .permits(&self.executor, channel, false)
-                    .await
-                    .map_err(|_| RuntimeError::Member)?
-                {
+                if self.choice_can_see(&access, channel).await? {
                     visible.insert(channel.to_owned());
                 }
             }
@@ -1529,11 +1523,7 @@ impl OnboardingRuntime {
         let roles = if config.gates.dry_run {
             vec![]
         } else {
-            MemberAccess::load(&self.executor, config.guild_id, member_id)
-                .await
-                .map_err(|_| RuntimeError::Member)?
-                .ok_or(RuntimeError::Member)?
-                .role_ids
+            self.choosing_member(member_id).await?.role_ids
         };
         if is_start_control(interaction) {
             if let Err(content) = self.start_member_roles(member_id).await {
@@ -1565,8 +1555,7 @@ impl OnboardingRuntime {
         let mut applied: Vec<(&str, bool)> = Vec::with_capacity(writes.len());
         for (index, (role, add)) in writes.iter().enumerate() {
             if self
-                .executor
-                .set_member_role(&guild, &member, role, *add, "member selected games")
+                .set_chosen_role(&guild, &member, role, *add)
                 .await
                 .is_err()
             {
@@ -1593,10 +1582,7 @@ impl OnboardingRuntime {
                 finished: keys.is_empty() && !config.gates.dry_run,
             });
         }
-        let access = MemberAccess::load(&self.executor, config.guild_id, member_id)
-            .await
-            .map_err(|_| RuntimeError::Member)?
-            .ok_or(RuntimeError::Member)?;
+        let access = self.choosing_member(member_id).await?;
         let mut visible = HashSet::new();
         let channels: HashSet<_> = keys
             .iter()
@@ -1608,11 +1594,7 @@ impl OnboardingRuntime {
             })
             .collect();
         for channel in channels {
-            if access
-                .permits(&self.executor, channel, false)
-                .await
-                .map_err(|_| RuntimeError::Member)?
-            {
+            if self.choice_can_see(&access, channel).await? {
                 visible.insert(channel.to_owned());
             }
         }
@@ -1648,6 +1630,53 @@ impl OnboardingRuntime {
             reply,
             finished: true,
         })
+    }
+
+    async fn choosing_member(&self, member_id: u64) -> Result<MemberAccess, RuntimeError> {
+        MemberAccess::load_by(
+            &self.executor,
+            self.guild_id,
+            member_id,
+            Some(CHOICE_LANE_WAIT),
+        )
+        .await
+        .map_err(|_| RuntimeError::Member)?
+        .ok_or(RuntimeError::Member)
+    }
+
+    async fn choice_can_see(
+        &self,
+        access: &MemberAccess,
+        channel: &str,
+    ) -> Result<bool, RuntimeError> {
+        access
+            .permits_by(&self.executor, channel, false, Some(CHOICE_LANE_WAIT))
+            .await
+            .map_err(|_| RuntimeError::Member)
+    }
+
+    /// One role write. Only an attempt that the busy send lane refused is repeated: it
+    /// never reached Discord.
+    async fn set_chosen_role(
+        &self,
+        guild: &str,
+        member: &str,
+        role: &str,
+        add: bool,
+    ) -> Result<(), DiscordError> {
+        let mut lane_wait = LaneWait::up_to(CHOICE_LANE_WAIT);
+        loop {
+            match self
+                .executor
+                .set_member_role(guild, member, role, add, "member selected games")
+                .await
+            {
+                Err(error) if error.is_admission_blocked() && lane_wait.may_retry() => {
+                    tokio::time::sleep(LANE_RETRY).await;
+                }
+                written => return written,
+            }
+        }
     }
 
     /// Preview proposed game-role changes without applying them.
