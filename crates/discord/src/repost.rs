@@ -227,7 +227,8 @@ pub async fn finish_sticky_cleanup(
            DELETE FROM sticky_old_messages WHERE channel_id = $1 AND message_id = $2
            RETURNING state
          ), again AS (
-           UPDATE sticky_old_messages SET state = 'pending', next_attempt_at = clock_timestamp()
+           UPDATE sticky_old_messages SET state = 'pending', updated_at = clock_timestamp(),
+               next_attempt_at = clock_timestamp()
             WHERE channel_id = $1 AND message_id <> $2 AND state = 'refused'
          )
          SELECT EXISTS (SELECT FROM gone WHERE state <> 'new')",
