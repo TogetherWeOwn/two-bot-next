@@ -819,11 +819,13 @@ fn known_members(plan: &[TablePlan]) -> String {
     ids.join(" UNION ALL ")
 }
 
-/// Hash distinct (server, member) pairs before joining removals. Only candidates
-/// without a server need to be tried against every server with removals.
+/// Deduplicate before storing candidates or expanding IDs without a server.
+/// The UNION also combines an inherited pair with a direct match before hashing.
 fn members_of(removals: &str, ids: &str) -> String {
     format!(
-        "(WITH ids(guild_id, member) AS MATERIALIZED ({ids}),
+        "(WITH ids AS MATERIALIZED (
+                   SELECT DISTINCT guild_id, member FROM ({ids}) AS candidates(guild_id, member)
+                   WHERE member IS NOT NULL),
                guilds AS (SELECT DISTINCT guild_id FROM {removals}),
                pairs AS (
                    SELECT guild_id, member FROM ids JOIN guilds USING (guild_id)
@@ -833,7 +835,7 @@ fn members_of(removals: &str, ids: &str) -> String {
                hashed AS MATERIALIZED (
                    SELECT guild_id, member,
                        sha256(convert_to(guild_id || ':' || member, 'UTF8')) AS member_key
-                   FROM pairs WHERE member IS NOT NULL)
+                   FROM pairs)
           SELECT * FROM hashed) AS known
          JOIN {removals} ON {removals}.guild_id = known.guild_id
              AND {removals}.member_key = known.member_key"
