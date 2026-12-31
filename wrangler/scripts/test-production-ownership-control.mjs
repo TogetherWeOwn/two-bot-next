@@ -76,6 +76,23 @@ test('status waits out 503 deployment_mismatch then succeeds', async () => {
   assert.deepEqual(f.waits, [10000, 10000]);
 });
 
+test('status waits out a read that failed while the object was replaced', async () => {
+  const f = fixture([http(503), http(503, 'operation_failed'), ok(80)]);
+  const result = await f.invoke({ action: 'status', expectedDeploymentId: 'new-deployment' });
+  assert.equal(result.deploymentId, 'new-deployment');
+  assert.deepEqual(f.calls, ['GET', 'GET', 'GET']);
+  assert.deepEqual(f.waits, [10000, 10000]);
+});
+
+test('status reports a lasting operation failure with attempts and elapsed time', async () => {
+  const broken = http(503, 'operation_failed');
+  const f = fixture([broken, broken, broken]);
+  const message = await failure(f.invoke({ action: 'status', expectedDeploymentId: 'new-deployment', statusAttempts: 3 }));
+  assert.match(message, /\(HTTP 503\) reason=operation_failed attempts=3 /);
+  assert.deepEqual(f.calls, ['GET', 'GET', 'GET']);
+  assert.deepEqual(f.waits, [10000, 10000]);
+});
+
 test('status waits out a 200 naming the old deployment then succeeds', async () => {
   const old = { status: 200, body: { deploymentId: 'old-deployment', owner: owner(80, 'old-deployment'), running: false } };
   const f = fixture([old, ok(80)]);

@@ -17,6 +17,10 @@ pub struct Envelope<'a> {
 
 impl Envelope<'_> {
     fn mac(&self, key: &[u8; 32], direction: Direction) -> Hmac<Sha256> {
+        #[expect(
+            clippy::expect_used,
+            reason = "HMAC-SHA256 accepts keys of any length; InvalidLength is unreachable"
+        )]
         let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a 32-byte key");
         mac.update(b"two-music-control-v1");
         mac.update(&[direction as u8]);

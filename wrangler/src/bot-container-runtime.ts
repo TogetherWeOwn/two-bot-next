@@ -218,6 +218,10 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
 
   async destroy(): Promise<void> {
     await this.runtime.destroy();
+    await this.recordStopped();
+  }
+
+  protected async recordStopped(): Promise<void> {
     this.onStop();
     await this.setState("stopped").catch(() => undefined);
   }

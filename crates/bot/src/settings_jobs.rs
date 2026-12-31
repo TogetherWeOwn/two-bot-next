@@ -80,6 +80,13 @@ pub fn job(database_url: &str) -> Job {
     job_on(database_url, None)
 }
 
+/// Run the real poll without installing a process-wide reader for other tests.
+#[cfg(test)]
+pub(crate) fn isolated_tick(pool: PgPool) -> (jobs::JobFuture, LiveSettings) {
+    let (poll, reader) = Poll::with_pool(pool);
+    (Box::pin(async move { poll.tick().await }), reader)
+}
+
 /// Cadence overrides are compiled only into tests, never the deployed binary.
 fn cadence() -> Duration {
     #[cfg(test)]

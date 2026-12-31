@@ -54,6 +54,10 @@ pub(crate) struct UserSlots(Arc<Mutex<HashMap<u64, usize>>>);
 impl UserSlots {
     /// Claim a slot for `user`, or `None` when they already hold the cap.
     pub(crate) fn acquire(&self, user: u64) -> Option<UserSlot> {
+        #[expect(
+            clippy::expect_used,
+            reason = "user slot critical section performs only infallible HashMap entry and integer increment"
+        )]
         let mut counts = self.0.lock().expect("user slot counts");
         let held = counts.entry(user).or_default();
         if *held >= PER_USER_IN_FLIGHT {

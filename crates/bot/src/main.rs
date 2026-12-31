@@ -20,6 +20,10 @@ mod backup_cli_pool_open_tests;
 #[cfg(test)]
 mod backup_stable_error_codes_acceptance_tests;
 mod command_analytics;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3451, #3650, and #3722 edit this module; audited 0 outside-data panics"
+)]
 mod command_runtime;
 #[cfg(test)]
 mod command_runtime_tests;
@@ -49,8 +53,16 @@ mod event_social;
 mod eventsub_delivery;
 mod eventsub_http;
 mod eventsub_reconcile;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3501 and #3650 edit this module; audited 0 outside-data panics"
+)]
 mod feed_jobs;
 mod game_night;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3500, #3664, and #3667 edit this module; audited 0 outside-data panics"
+)]
 mod gateway;
 mod gateway_capture;
 mod gateway_lifecycle_capture;
@@ -61,6 +73,7 @@ mod guild_event_tools;
 mod gateway_backoff;
 mod gateway_commands;
 mod gateway_failure;
+mod gateway_intake;
 mod gateway_metrics;
 mod gateway_replay;
 mod gateway_restart;
@@ -73,6 +86,10 @@ mod hotpath_settings_test_support;
 mod interaction_admission;
 #[cfg(test)]
 mod interaction_composition_tests;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3451 and #3650 edit this module; audited 0 outside-data panics"
+)]
 mod internal_action_http;
 pub use internal_action_http::live_snapshot::LiveSnapshotEndpoint;
 mod event_store_metrics;
@@ -96,7 +113,12 @@ mod live_feed;
 mod logging;
 mod member_cli;
 mod member_count;
+mod member_list;
 mod member_runtime;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3664 edits this module; audited 0 outside-data panics"
+)]
 mod membership;
 mod metrics_http;
 mod moderation_cli;
@@ -136,7 +158,12 @@ mod retention_error_chain_acceptance_tests;
 mod retention_jobs;
 #[cfg(test)]
 mod retention_runtime_tests;
+mod retention_unqueued;
 mod roster_watch;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
+)]
 mod schedule_runtime;
 mod scheduled_jobs;
 mod scheduled_sticky;
@@ -157,6 +184,10 @@ mod staging_music_fixture_reconcile;
 mod steam_jobs;
 #[cfg(test)]
 mod ticket_component_admission_acceptance_tests;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
+)]
 mod ticket_runtime;
 #[cfg(test)]
 #[path = "../../core/tests/support/tracing_capture.rs"]
@@ -508,14 +539,30 @@ async fn run(cli_args: &[String], row_staging: bool) {
     let receiver = match receiver_config {
         Some(mut receiver_config) => {
             let token = internal_receiver_prerequisites(&config, receiver_config.web_jobs_guild())
-                .expect("validated receiver prerequisites");
-            let pool = store
-                .as_ref()
-                .expect("required receiver store")
-                .pool()
-                .clone();
+                .unwrap_or_else(|_| {
+                    tracing::error!(
+                        error_class = "receiver_prerequisites_invalid",
+                        "internal-action startup refused"
+                    );
+                    std::process::exit(1);
+                });
+            let Some(db) = store.as_ref() else {
+                tracing::error!(
+                    error_class = "receiver_store_missing",
+                    "internal-action startup refused"
+                );
+                std::process::exit(1);
+            };
+            let pool = db.pool().clone();
             let snapshot = receiver_config.take_live_snapshot_key().map(|key| {
-                let guild = twilight_model::id::Id::new(config.guild_id.expect("validated guild"));
+                let Some(guild_id) = config.guild_id.and_then(std::num::NonZeroU64::new) else {
+                    tracing::error!(
+                        error_class = "receiver_prerequisites_invalid",
+                        "internal-action startup refused"
+                    );
+                    std::process::exit(1);
+                };
+                let guild = twilight_model::id::Id::from(guild_id);
                 let (live, _) = two_bot::live_gateway::LiveGateway::for_guild(guild, pool.clone());
                 let owner = Arc::new(RwLock::new(live));
                 let snapshot = LiveSnapshotEndpoint::new(
@@ -657,7 +704,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
     let mut latch_rx = shutdown.subscribe();
     let latch_observer = tokio::spawn(async move {
         let _ = latch_rx.wait_for(|latched| *latched).await;
-        *latch_mark_task.lock().expect("latch mark") = Some(Instant::now());
+        *lock_latch_mark(&latch_mark_task) = Some(Instant::now());
     });
     let worker_supervisors: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -693,7 +740,15 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         )
                     })?;
                     let gateway_db = open_checkpoint_pool
-                        .expect("configured gateway has a checkpoint pool result")
+                        .ok_or_else(|| {
+                            step_failure(
+                                FailureClass::GatewayPoolConnectFailed,
+                                "gateway_pool_connect",
+                                sqlx::Error::InvalidArgument(
+                                    "checkpoint pool missing for configured gateway".into(),
+                                ),
+                            )
+                        })?
                         .await
                         .unwrap_or_else(|_| {
                             Err(sqlx::Error::InvalidArgument(
@@ -717,6 +772,9 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         gateway_url.as_deref(),
                     ))
                     .with_refresh_pool(pool.clone());
+                    if let Some(capture) = &capture {
+                        capture.follow(store.clone());
+                    }
                     let load_checkpoint = async {
                         logging::time_startup(
                             "checkpoint_boot_state",
@@ -894,20 +952,14 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     )
                     .map(|feed| feed.start(worker_shutdown.subscribe()));
                     let feeds_site = live_feed.is_some();
-                    worker_supervisors_task
-                        .lock()
-                        .expect("worker supervisors")
-                        .extend(live_feed);
+                    lock_worker_supervisors(&worker_supervisors_task).extend(live_feed);
                     let (raid, raid_supervisor) = raid_runtime::start_from_env(
                         pool.clone(),
                         raid_executor.clone(),
                         guild_id,
                         worker_shutdown.subscribe(),
                     );
-                    worker_supervisors_task
-                        .lock()
-                        .expect("worker supervisors")
-                        .push(raid_supervisor);
+                    lock_worker_supervisors(&worker_supervisors_task).push(raid_supervisor);
                     let (join_chain, risk_supervisor) = join_risk_runtime::chain_from_env(
                         pool.clone(),
                         raid_executor.clone(),
@@ -917,10 +969,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     );
                     pipeline.set_join_observer(join_chain);
                     if let Some(supervisor) = risk_supervisor {
-                        worker_supervisors_task
-                            .lock()
-                            .expect("worker supervisors")
-                            .push(supervisor);
+                        lock_worker_supervisors(&worker_supervisors_task).push(supervisor);
                     }
                     if let Some((containment, supervisor)) = containment_runtime::start_from_env(
                         pool.clone(),
@@ -928,10 +977,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         guild_id,
                         worker_shutdown.subscribe(),
                     ) {
-                        worker_supervisors_task
-                            .lock()
-                            .expect("worker supervisors")
-                            .push(supervisor);
+                        lock_worker_supervisors(&worker_supervisors_task).push(supervisor);
                         pipeline.set_audit_entry_observer(containment);
                     }
                     let vars: std::collections::HashMap<String, String> =
@@ -1012,7 +1058,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     let capture_flag = std::env::var("TWO_EVENT_STORE_CHANNEL_ACTIVITY").ok();
                     let (channel_activity, capture_worker) =
                         two_bot::channel_activity::Capture::start(
-                            db.pool().clone(),
+                            store.clone(),
                             guild_id,
                             capture_flag.as_deref(),
                         )
@@ -1123,12 +1169,14 @@ async fn run(cli_args: &[String], row_staging: bool) {
         Some(tokio::spawn(task.instrument(gateway_span)))
     } else {
         *gateway.write().await = GatewayState::Unconfigured;
-        info!(
-            msg = "gateway_parked",
-            missing = gateway_prerequisites(&config).unwrap_err(),
-            status = ?ComponentStatus::Down,
-            "gateway prerequisites missing; gateway parked, /readyz reports down"
-        );
+        if let Err(missing) = gateway_prerequisites(&config) {
+            info!(
+                msg = "gateway_parked",
+                missing,
+                status = ?ComponentStatus::Down,
+                "gateway prerequisites missing; gateway parked, /readyz reports down"
+            );
+        }
         None
     };
 
@@ -1151,15 +1199,11 @@ async fn run(cli_args: &[String], row_staging: bool) {
     };
     activity_drained.send_replace(true);
     latch_observer.abort();
-    let elapsed = latch_mark
-        .lock()
-        .expect("latch mark")
+    let elapsed = lock_latch_mark(&latch_mark)
         .map(|latched_at| latched_at.elapsed())
         .unwrap_or_default();
     eventsub_reconcile::join(reconcile_task, reconcile_join_budget(elapsed)).await;
-    let supervisors = worker_supervisors
-        .lock()
-        .expect("worker supervisors")
+    let supervisors = lock_worker_supervisors(&worker_supervisors)
         .drain(..)
         .collect::<Vec<_>>();
     join_worker_supervisors(supervisors, &latch_mark).await;
@@ -1408,6 +1452,26 @@ fn reconcile_join_budget(elapsed_since_latch: Duration) -> Duration {
         .min(eventsub_reconcile::SHUTDOWN_DRAIN)
 }
 
+fn lock_latch_mark(
+    latch_mark: &std::sync::Mutex<Option<Instant>>,
+) -> std::sync::MutexGuard<'_, Option<Instant>> {
+    #[expect(
+        clippy::expect_used,
+        reason = "shutdown latch mark critical sections perform only Option<Instant> reads and writes"
+    )]
+    latch_mark.lock().expect("latch mark")
+}
+
+fn lock_worker_supervisors(
+    supervisors: &std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+) -> std::sync::MutexGuard<'_, Vec<tokio::task::JoinHandle<()>>> {
+    #[expect(
+        clippy::expect_used,
+        reason = "worker supervisor list critical sections perform only Vec push, extend and drain"
+    )]
+    supervisors.lock().expect("worker supervisors")
+}
+
 /// Join-or-abort retained worker-supervisor handles within what is left of
 /// the service shutdown deadline, after [`eventsub_reconcile::join`]. The
 /// elapsed time is re-read before each supervisor so the joins share one
@@ -1419,9 +1483,7 @@ async fn join_worker_supervisors(
     latch_mark: &std::sync::Mutex<Option<Instant>>,
 ) {
     for mut supervisor in supervisors {
-        let elapsed = latch_mark
-            .lock()
-            .expect("latch mark")
+        let elapsed = lock_latch_mark(latch_mark)
             .map(|latched_at| latched_at.elapsed())
             .unwrap_or_default();
         let budget = shutdown::deadline().saturating_sub(elapsed);

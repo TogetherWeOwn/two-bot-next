@@ -346,7 +346,13 @@ impl GiveawayRuntime {
             return Ok("Giveaway is unknown, already closed, or mid-draw.".into());
         };
         match self.draw_under_claim(&row, &claim, Some(actor)).await {
-            Ok(report) if report.kind == DrawKind::Raced => Ok("Giveaway drawn.".into()),
+            Ok(report) if report.kind == DrawKind::Raced => {
+                let row = store::get_giveaway(&self.pool, guild, id).await?;
+                if row.is_some_and(|row| matches!(row.status.as_str(), "open" | "paused")) {
+                    return Ok("Giveaway was not drawn; try again.".into());
+                }
+                Ok("Giveaway drawn.".into())
+            }
             Ok(report) if report.announced => Ok("Giveaway drawn.".into()),
             Ok(_) => {
                 let status = store::get_giveaway(&self.pool, guild, id)
@@ -421,7 +427,7 @@ impl GiveawayRuntime {
             }
         };
         let entries = store::list_entries(&self.pool, guild, id).await?;
-        let eligible = match self
+        let mut eligible = match self
             .eligible_entrants(guild, &requirements, &entries, now)
             .await
         {
@@ -434,39 +440,54 @@ impl GiveawayRuntime {
         let Ok(seed) = giveaway::draw_seed(&row.draw_nonce, i64::from(draw_no)) else {
             return Ok("Giveaway draw data is damaged; an operator must inspect it.".into());
         };
-        let (winners, reroll_kind) = match &target {
-            None => (
-                giveaway::draw(&eligible, &seed, row.winners_count.max(0) as usize),
-                giveaway::REROLL_KIND_FULL.to_owned(),
-            ),
-            Some(target) => {
-                let keep = giveaway::single_reroll_keep(&eligible, &latest_winners, target);
-                let pool = giveaway::single_reroll_pool(&eligible, &keep);
-                let replacement = giveaway::draw(&pool, &seed, 1);
-                (
-                    giveaway::single_reroll_winners(&latest_winners, target, &replacement),
-                    giveaway::reroll_kind_single(target),
-                )
+        let draw = loop {
+            let (winners, reroll_kind) = match &target {
+                None => (
+                    giveaway::draw(&eligible, &seed, row.winners_count.max(0) as usize),
+                    giveaway::REROLL_KIND_FULL.to_owned(),
+                ),
+                Some(target) => {
+                    let keep = giveaway::single_reroll_keep(&eligible, &latest_winners, target);
+                    let pool = giveaway::single_reroll_pool(&eligible, &keep);
+                    let replacement = giveaway::draw(&pool, &seed, 1);
+                    (
+                        giveaway::single_reroll_winners(&latest_winners, target, &replacement),
+                        giveaway::reroll_kind_single(target),
+                    )
+                }
+            };
+            let input = NewDraw {
+                guild_id: guild.to_owned(),
+                giveaway_id: id.to_owned(),
+                draw_no,
+                drawn_at: now,
+                eligible_count: eligible.len() as i32,
+                eligible_hash: giveaway::eligible_hash(&eligible),
+                seed: seed.clone(),
+                winner_ids: serde_json::to_value(&winners)
+                    .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?,
+                reroll_kind: Some(reroll_kind),
+            };
+            match store::insert_reroll_draw(&self.pool, &input).await {
+                Ok(draw) => break draw,
+                Err(sqlx::Error::RowNotFound) => {
+                    // Only a full reroll can discard a missing winner. Reuse
+                    // the Discord checks and retry only with a smaller pool.
+                    if target.is_none() {
+                        let remaining = store::list_entries(&self.pool, guild, id).await?;
+                        let before = eligible.len();
+                        eligible.retain(|id| remaining.iter().any(|entry| entry.user_id == *id));
+                        if eligible.len() < before {
+                            continue;
+                        }
+                    }
+                    return Ok("Giveaway entries changed. Check the winners and try again.".into());
+                }
+                Err(error) if is_unique_violation(&error) => {
+                    return Ok("Giveaway reroll collided; try again.".into());
+                }
+                Err(error) => return Err(error),
             }
-        };
-        let input = NewDraw {
-            guild_id: guild.to_owned(),
-            giveaway_id: id.to_owned(),
-            draw_no,
-            drawn_at: now,
-            eligible_count: eligible.len() as i32,
-            eligible_hash: giveaway::eligible_hash(&eligible),
-            seed,
-            winner_ids: serde_json::to_value(&winners)
-                .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?,
-            reroll_kind: Some(reroll_kind),
-        };
-        let draw = match store::insert_reroll_draw(&self.pool, &input).await {
-            Ok(draw) => draw,
-            Err(error) if is_unique_violation(&error) => {
-                return Ok("Giveaway reroll collided; try again.".into());
-            }
-            Err(error) => return Err(error),
         };
         if let Err(error) =
             store::audit_reroll(&self.pool, guild, id, draw_no, Some(actor), now).await

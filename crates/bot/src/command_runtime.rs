@@ -69,7 +69,7 @@ use twilight_model::{
         application_command::CommandOptionValue, Interaction, InteractionData, InteractionType,
     },
     channel::message::{Message, MessageFlags},
-    gateway::{payload::incoming::GuildCreate, GatewayReaction},
+    gateway::payload::incoming::GuildCreate,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
 };
 use two_bot::voice_rooms::voice_claims_custom_id;
@@ -205,6 +205,10 @@ pub(crate) const LANE_BUSY: usize = 4;
 pub(crate) const LANE_REACTIONS: usize = 5;
 pub(crate) const LANE_TEXT_COMMANDS: usize = 6;
 
+/// Restriction replies to other guilds in flight at once. They use no lane, so
+/// another guild cannot fill one or add to this guild's drop counters.
+const OTHER_GUILD_REPLIES: usize = 2;
+
 const _: () = assert!(
     PER_USER_IN_FLIGHT < DISPATCH_LIMITS[LANE_REACTIONS],
     "per-member reaction budget must leave room for other members"
@@ -220,6 +224,7 @@ struct DispatchTasks {
     stopped: bool,
     help: help_ingress::HelpTasks,
     lanes: [Vec<tokio::task::AbortHandle>; DISPATCH_LIMITS.len()],
+    other_guild_replies: Vec<tokio::task::AbortHandle>,
     sticky_waits: HashMap<u64, StickyWait>,
     sticky_tasks: Vec<tokio::task::AbortHandle>,
     /// Per-lane drops (test-visible mirror of the global
@@ -353,6 +358,9 @@ impl Drop for CommandDispatchGuard {
             handle.abort();
         }
         tasks.sticky_waits.clear();
+        for handle in tasks.other_guild_replies.drain(..) {
+            handle.abort();
+        }
         for lane in &mut tasks.lanes {
             for handle in lane.drain(..) {
                 handle.abort();
@@ -408,7 +416,7 @@ pub struct CommandRuntime {
     user_slots: UserSlots,
     /// Role-menu reactions waiting for a member slot, a lane slot or an earlier
     /// action on the same role. Locked before `tasks`, never after.
-    reactions: Mutex<ReactionQueue>,
+    reactions: tokio::sync::Mutex<ReactionQueue>,
     /// Shared self-role surface; production boot stays parked pending acceptance.
     self_roles: Option<Arc<SelfRoleService>>,
     leveling: LevelingRuntime,
@@ -536,7 +544,7 @@ impl CommandRuntime {
             preview_deployment: OnceLock::new(),
             tasks: Mutex::new(DispatchTasks::default()),
             user_slots: UserSlots::default(),
-            reactions: Mutex::default(),
+            reactions: tokio::sync::Mutex::default(),
             self_roles,
             leveling,
             guild_id,
@@ -975,6 +983,62 @@ impl CommandRuntime {
         self.dispatch_event(event, None, Some((received, observed_at)))
     }
 
+    /// Answer a moderation command invoked in a guild this bot does not serve
+    /// with the router's restriction reply, without a member slot, a lane, a
+    /// handler or a stored row. Every other event is ignored, and so is a
+    /// command that arrives while all reply slots are in use.
+    pub(crate) fn refuse_in_another_guild(self: &Arc<Self>, event: &Event, received: Instant) {
+        let Event::InteractionCreate(event) = event else {
+            return;
+        };
+        let interaction = &event.0;
+        let elsewhere = interaction
+            .guild_id
+            .is_some_and(|guild| guild.get() != self.guild_id);
+        let application = self.application_id.load(Ordering::Relaxed);
+        if !elsewhere || interaction.application_id.get() != application {
+            return;
+        }
+        let identities = self.executor.command_identities();
+        let Some(command) = identities.resolve_interaction(interaction) else {
+            return;
+        };
+        let RoutedInteraction::Slash { outcome, .. } =
+            route_interaction(&self.interactions.router, &command, None)
+        else {
+            return;
+        };
+        let restricted = SlashOutcome::Refuse {
+            refusal: RouterRefusal::GuildRestricted,
+        };
+        if outcome != restricted {
+            return;
+        }
+        let Some(response) = response_for_slash(&outcome) else {
+            return;
+        };
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        let replies = &mut tasks.other_guild_replies;
+        replies.retain(|reply| !reply.is_finished());
+        if replies.len() >= OTHER_GUILD_REPLIES || tasks.stopped {
+            return;
+        }
+        let executor = self.executor.clone();
+        let (id, token) = (interaction.id.get(), interaction.token.clone());
+        let reply = tokio::spawn(async move {
+            let sent = executor
+                .answer_interaction_since_receipt(id, &token, &response, received)
+                .await;
+            if let Err(error) = sent {
+                warn!(
+                    reason = discord_class(&error),
+                    "restriction reply to another guild failed"
+                );
+            }
+        });
+        tasks.other_guild_replies.push(reply.abort_handle());
+    }
+
     #[cfg(test)]
     pub(crate) fn dispatch_remaining(self: &Arc<Self>, event: &Event) {
         self.dispatch_received(event, true, Instant::now(), &two_bot_core::now_iso());
@@ -1223,6 +1287,15 @@ impl CommandRuntime {
         let mut tasks = self.tasks.lock().expect("command task scope");
         tasks.lanes[lane].retain(|handle| !handle.is_finished());
         tasks.lanes[lane].len()
+    }
+
+    /// Test-only count of unfinished commands and replies.
+    #[cfg(test)]
+    pub(crate) fn work_in_flight(&self) -> usize {
+        let tasks = self.tasks.lock().expect("command task scope");
+        let running = tasks.lanes.iter().flatten();
+        let running = running.chain(&tasks.other_guild_replies);
+        running.filter(|handle| !handle.is_finished()).count()
     }
 
     #[cfg(test)]
@@ -1512,8 +1585,6 @@ impl CommandRuntime {
                     self.admit_interaction(interaction, receipt, ack)
                 }
             }
-            Event::ReactionAdd(reaction) => self.dispatch_self_role_reaction(&reaction.0, false),
-            Event::ReactionRemove(reaction) => self.dispatch_self_role_reaction(&reaction.0, true),
             Event::BanRemove(ban) if ban.guild_id.get() == self.guild_id => {
                 let Some(member) = self.member.clone() else {
                     return false;
@@ -1581,23 +1652,42 @@ impl CommandRuntime {
     /// A reaction that cannot start yet waits in the [`ReactionQueue`], because
     /// no busy reply exists on this path. One refused at the queue's limits is counted and log-sampled like a
     /// saturated lane.
-    fn dispatch_self_role_reaction(
+    pub(crate) async fn dispatch_self_role_reaction(
         self: &Arc<Self>,
-        reaction: &GatewayReaction,
-        remove: bool,
-    ) -> bool {
+        event: &Event,
+        session: &str,
+        sequence: u64,
+    ) -> Result<bool, sqlx::Error> {
+        let (reaction, remove) = match event {
+            Event::ReactionAdd(reaction) => (&reaction.0, false),
+            Event::ReactionRemove(reaction) => (&reaction.0, true),
+            _ => return Ok(false),
+        };
         if !self.interactions.router.gates().self_roles {
-            return true;
+            return Ok(true);
         }
         let Some(service) = &self.self_roles else {
-            return true;
+            return Ok(true);
         };
-        let Some(input) = service.reaction_input(reaction, remove) else {
-            return true;
+        let Some(input) = service.reaction_input(reaction, remove, session, sequence) else {
+            return Ok(true);
         };
         let user = reaction.user_id.get();
-        let mut queue = self.reactions.lock().expect("reaction queue");
-        let dropped = queue.push(Reaction { user, input });
+        let mut reaction = Reaction { user, input };
+        let mut queue = self.reactions.lock().await;
+        let dropped = match queue.replacement(&reaction) {
+            Err(()) => Some(reaction),
+            Ok(replaced) => {
+                if !service
+                    .enqueue_reaction(&mut reaction.input, replaced)
+                    .await
+                    .map_err(|_| sqlx::Error::Protocol("role reaction admission failed".into()))?
+                {
+                    return Ok(true);
+                }
+                queue.push(reaction)
+            }
+        };
         if dropped.is_some() {
             self.tasks.lock().expect("command task scope").record_drop(
                 &[LANE_REACTIONS],
@@ -1610,7 +1700,7 @@ impl CommandRuntime {
             queue.retrying = true;
             tokio::spawn(Arc::clone(self).retry_reactions());
         }
-        dropped.is_none()
+        Ok(dropped.is_none())
     }
 
     /// Start every waiting reaction that may run now. A stopped runtime starts
@@ -1644,7 +1734,7 @@ impl CommandRuntime {
     async fn retry_reactions(self: Arc<Self>) {
         loop {
             tokio::time::sleep(RETRY_EVERY).await;
-            let mut queue = self.reactions.lock().expect("reaction queue");
+            let mut queue = self.reactions.lock().await;
             self.start_reactions(&mut queue);
             if queue.is_empty() {
                 queue.retrying = false;

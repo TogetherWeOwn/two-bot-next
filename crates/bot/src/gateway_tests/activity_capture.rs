@@ -1,14 +1,17 @@
 //! Real websocket acceptance for the poll collectors beside the other captures,
 //! and for the two flushes a poll vote can wait for when no ordinary dispatch
 //! commits after it: the session-clear flush and the five-second timer. Also
-//! what a store error during either flush counts, keeps and lets a new runner retry.
+//! what a store error during either flush, or in the gap marker before a dispatch,
+//! counts, keeps and lets a new runner retry, and writers that run after an erasure.
 use super::*;
 use crate::gateway::{DispatchCapture, ShardState};
 use std::collections::BTreeMap;
 use std::time::Instant;
 use twilight_model::id::Id;
+use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_testsupport::TestDatabase;
 
+const GUILD: &str = "200000000000002222";
 const MEMBER: &str = "77";
 const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -24,9 +27,26 @@ fn frame(sequence: u64, kind: &str, mut data: Value) -> Message {
     Message::text(json!({"op":0,"s":sequence,"t":kind,"d":data}).to_string())
 }
 
+/// A leave from the server of these tests.
+fn leave(sequence: u64) -> Value {
+    let mut leave = super::leave(sequence);
+    leave["d"]["guild_id"] = json!(GUILD);
+    leave
+}
+
 fn vote(sequence: u64, answer: u64) -> Message {
     let data = json!({"channel_id":"4","message_id":"17","user_id":MEMBER,"answer_id":answer});
     frame(sequence, "MESSAGE_POLL_VOTE_ADD", data)
+}
+
+fn message(sequence: u64, id: u64, member: &str) -> Message {
+    let data = json!({
+        "id":id.to_string(),"channel_id":"4","type":0,"content":"sentinel-body",
+        "author":{"id":member,"username":"sentinel-name","discriminator":"0"},
+        "timestamp": two_bot_core::now_iso().replace('Z', "+00:00"),
+        "edited_timestamp":null,"tts":false,"mention_everyone":false,"mentions":[],
+        "mention_roles":[],"attachments":[],"embeds":[],"pinned":false});
+    frame(sequence, "MESSAGE_CREATE", data)
 }
 
 /// The gateway with every collector on. Its peer answers an IDENTIFY with READY,
@@ -36,32 +56,45 @@ struct Fixture {
     db: TestDatabase,
     store: GatewaySessionStore,
     auth: mpsc::Receiver<Value>,
-    release: Option<tokio::sync::oneshot::Sender<()>>,
+    script: Vec<Message>,
+    frames: Option<mpsc::Sender<Vec<Message>>>,
     peer: JoinHandle<()>,
     runner: JoinHandle<Result<(), sqlx::Error>>,
+    writer: Option<JoinHandle<()>>,
 }
 
 impl Fixture {
     async fn start(script: Vec<Message>) -> Self {
-        Self::open(database().await, script).await
+        Self::start_with(script, |_| build_pipeline(vec![], None)).await
     }
 
     /// A new runner in this process, so the global counters carry over.
     async fn restart(self, script: Vec<Message>) -> Self {
         assert!(self.runner.is_finished(), "one runner at a time");
         self.peer.abort();
-        Self::open(self.db, script).await
+        Self::open(self.db, script, |_| build_pipeline(vec![], None)).await
     }
 
-    async fn open(db: TestDatabase, script: Vec<Message>) -> Self {
+    async fn start_with(
+        script: Vec<Message>,
+        pipeline: impl FnOnce(&PgPool) -> crate::gateway::GatewayPipeline,
+    ) -> Self {
+        Self::open(database().await, script, pipeline).await
+    }
+
+    async fn open(
+        db: TestDatabase,
+        script: Vec<Message>,
+        pipeline: impl FnOnce(&PgPool) -> crate::gateway::GatewayPipeline,
+    ) -> Self {
         ensure_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
         let url = format!("ws://{}", listener.local_addr().expect("address"));
         let (sender, auth) = mpsc::channel(4);
-        let (release, released) = tokio::sync::oneshot::channel();
+        let (frames, parts) = mpsc::channel::<Vec<Message>>(1);
         let ready = Message::text(ready(&url, "sentinel-session").to_string());
         let peer = tokio::spawn(async move {
-            let mut script = Some((released, script));
+            let mut parts = Some(parts);
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.expect("accept");
                 let (_, mut ws) = ServerBuilder::new()
@@ -80,13 +113,14 @@ impl Fixture {
                     }
                     let identify = packet["op"] == 2;
                     sender.send(packet).await.expect("auth capture");
-                    if let Some((released, script)) = script.take() {
+                    if let Some(mut parts) = parts.take() {
                         if identify {
                             ws.send(ready.clone()).await.expect("ready");
                         }
-                        released.await.expect("release");
-                        for frame in script {
-                            ws.send(frame).await.expect("scripted frame");
+                        while let Some(part) = parts.recv().await {
+                            for frame in part {
+                                ws.send(frame).await.expect("scripted frame");
+                            }
                         }
                     }
                 }
@@ -104,12 +138,13 @@ impl Fixture {
         state.capture_guild = Some(Id::new(guild));
         state.lifecycle_guild = Some(Id::new(guild));
         state.guild_dispatch_capture = DispatchCapture::all(guild);
-        state.channel_activity =
-            two_bot::channel_activity::Capture::start(db.pool().clone(), guild, Some("1"))
-                .map(|(capture, _writer)| capture);
+        let (capture, writer) =
+            two_bot::channel_activity::Capture::start(store.clone(), guild, Some("1")).unzip();
+        state.channel_activity = capture;
+        let pipeline = Arc::new(pipeline(db.pool()));
         let runner = tokio::spawn(run_shard(
             shard,
-            Arc::new(build_pipeline(vec![], None)),
+            pipeline,
             state,
             store.clone(),
             None,
@@ -123,9 +158,11 @@ impl Fixture {
             db,
             store,
             auth,
-            release: Some(release),
+            script,
+            frames: Some(frames),
             peer,
             runner,
+            writer,
         }
     }
 
@@ -145,8 +182,9 @@ impl Fixture {
     }
 
     fn deliver(&mut self) {
-        let release = self.release.take().expect("one delivery");
-        release.send(()).expect("peer waits");
+        let frames = self.frames.take().expect("one delivery");
+        let script = std::mem::take(&mut self.script);
+        frames.try_send(script).expect("peer waits");
     }
 
     /// Every stored row without its nulls, by event type and then insertion.
@@ -257,42 +295,49 @@ async fn a_poll_message_keeps_one_row_in_each_capture() {
 }
 
 /// Discord ends the session while votes still wait for a checkpoint. A trigger
-/// records what each deletion of the session row could see, because the
-/// reconnect can delete the row again and hide a wrong first order.
+/// records what each clearing of the session row could see, because the
+/// reconnect can clear the row again and hide a wrong first order.
 async fn clear_stores_votes_first(end: Message) {
     let mut fixture = Fixture::start(vec![vote(2, 1), vote(3, 2), end]).await;
     sqlx::raw_sql(
-        "CREATE TABLE session_deletions (id bigserial, answers bigint[], seq bigint);
-         CREATE FUNCTION record_session_deletion() RETURNS trigger LANGUAGE plpgsql AS $$
+        "CREATE TABLE session_ends (id bigserial, answers bigint[], seq bigint);
+         CREATE FUNCTION record_session_end() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
-             INSERT INTO session_deletions (answers, seq)
+             IF TG_OP = 'UPDATE' AND NEW.resume_url <> '' THEN
+                 RETURN NEW;
+             END IF;
+             INSERT INTO session_ends (answers, seq)
              SELECT coalesce(array_agg(dispatch_answer_id::bigint ORDER BY id), '{}'), OLD.seq
              FROM event_store WHERE event_type = 'MESSAGE_POLL_VOTE_ADD';
-             RETURN OLD;
+             RETURN CASE TG_OP WHEN 'UPDATE' THEN NEW ELSE OLD END;
          END $$;
-         CREATE TRIGGER record_session_deletion BEFORE DELETE ON gateway_sessions
-             FOR EACH ROW EXECUTE FUNCTION record_session_deletion();",
+         CREATE TRIGGER record_session_end BEFORE UPDATE OR DELETE ON gateway_sessions
+             FOR EACH ROW EXECUTE FUNCTION record_session_end();",
     )
     .execute(fixture.db.pool())
     .await
-    .expect("deletion trigger");
+    .expect("trigger");
     fixture.identified().await;
     fixture.deliver();
     fixture.identified().await;
 
     let deadline = Instant::now() + DEADLINE;
     let first: (Vec<i64>, i64) = loop {
-        let seen = sqlx::query_as("SELECT answers, seq FROM session_deletions ORDER BY id LIMIT 1")
+        let seen = sqlx::query_as("SELECT answers, seq FROM session_ends ORDER BY id LIMIT 1")
             .fetch_optional(fixture.db.pool())
             .await
-            .expect("deletions");
+            .expect("ends");
         if let Some(seen) = seen {
             break seen;
         }
-        assert!(Instant::now() < deadline, "the session row was not deleted");
+        assert!(Instant::now() < deadline, "the session row was not cleared");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert_eq!(first, (vec![1, 2], 3), "votes and cursor at first deletion");
+    assert_eq!(
+        first,
+        (vec![1, 2], 3),
+        "votes and cursor at the first clearing"
+    );
     fixture.sequence_is(None).await;
     assert!(!fixture.runner.is_finished());
     fixture.close().await;
@@ -331,6 +376,87 @@ async fn a_vote_before_a_presence_update_waits_for_the_timer() {
     fixture.close().await;
 }
 
+/// Levels, community facts and the rows about messages do not wait for the checkpoint. A
+/// message that arrives after its author was erased must not bring any of them back.
+#[tokio::test]
+async fn a_message_after_an_erasure_leaves_no_row_about_its_author() {
+    const ERASED: &str = "200000000000000007";
+    const OTHER: &str = "200000000000000008";
+    let mut fixture = Fixture::start_with(vec![], |pool| {
+        let executor = two_bot_discord::ActionExecutor::with_proxy(
+            TOKEN.into(),
+            Some("http://127.0.0.1:1".into()),
+        );
+        let leveling = two_bot_discord::LevelingRuntime::new(
+            pool.clone(),
+            Arc::new(executor.expect("test executor")),
+            GUILD.parse().expect("guild"),
+            two_bot_core::OnboardingGates {
+                mode: two_bot_core::OnboardingMode::Legacy,
+                dry_run: true,
+            },
+        );
+        let pipeline = build_pipeline(vec![], Some(leveling));
+        pipeline
+            .enable_community_facts(pool.clone())
+            .expect("facts");
+        pipeline
+    })
+    .await;
+    fixture.identified().await;
+    let frames = fixture.frames.take().expect("peer waits");
+    let before = vec![message(2, 17, ERASED), message(3, 18, OTHER)];
+    frames.send(before).await.expect("peer waits");
+    fixture.rows_at_least(2).await;
+    let deadline = Instant::now() + DEADLINE;
+    while fixture.sequence().await != Some(3) {
+        assert!(Instant::now() < deadline, "the first messages were saved");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let pool = fixture.db.pool().clone();
+    let about = |member: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let tables = erase_member(&pool, GUILD, member, ErasureMode::DryRun)
+                .await
+                .expect("dry run");
+            let named = tables.into_iter().filter(|table| table.rows > 0);
+            named.map(|table| table.table).collect::<Vec<_>>()
+        }
+    };
+    let kept = about(OTHER).await;
+    for table in [
+        "event_store",
+        "community_facts",
+        "xp_awards",
+        "member_levels",
+    ] {
+        assert!(kept.iter().any(|kept| kept == table), "{table}: {kept:?}");
+    }
+    assert_eq!(about(ERASED).await, kept);
+    let mode = ErasureMode::Execute { actor: "test" };
+    erase_member(&pool, GUILD, ERASED, mode)
+        .await
+        .expect("erasure");
+    assert_eq!(about(ERASED).await, Vec::<String>::new());
+
+    let late = vec![message(4, 19, ERASED)];
+    frames.send(late).await.expect("peer waits");
+    let ended = tokio::time::timeout(DEADLINE, &mut fixture.runner).await;
+    ended
+        .expect("the bot stops")
+        .expect("runner")
+        .expect_err("the save was refused");
+    let writer = fixture.writer.take().expect("writer");
+    let ended = tokio::time::timeout(DEADLINE, writer).await;
+    ended.expect("the writer ends").expect("writer");
+    assert_eq!(about(ERASED).await, Vec::<String>::new());
+    assert_eq!(about(OTHER).await, kept);
+    fixture.peer.abort();
+    fixture.db.close().await.expect("close fixture");
+}
+
 /// `[pre_commit, commit]`
 fn checkpoint_failures() -> [u64; 2] {
     ["pre_commit", "commit"].map(|stage| {
@@ -340,20 +466,18 @@ fn checkpoint_failures() -> [u64; 2] {
     })
 }
 
-/// `end` picks the refused write: the timer when `None`, else the session clear
-/// or an ordinary dispatch. The store works again on return.
-async fn refused_votes(end: Option<Message>) -> Fixture {
-    let mut script = vec![vote(2, 1), vote(3, 2)];
-    script.extend(end);
+/// The store refuses the checkpoint writes that match `when`, which leaves the
+/// cursor at `kept`. It works again on return.
+async fn refused_write(script: Vec<Message>, when: &str, kept: u64) -> Fixture {
     let mut fixture = Fixture::start(script).await;
     fixture.identified().await;
     fixture.sequence_is(Some(1)).await;
-    sqlx::raw_sql(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION refuse_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'fixture checkpoint failure'; END $$;
          CREATE TRIGGER refuse_checkpoint BEFORE INSERT OR UPDATE ON gateway_sessions
-             FOR EACH ROW EXECUTE FUNCTION refuse_checkpoint();",
-    )
+             FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION refuse_checkpoint();",
+    )))
     .execute(fixture.db.pool())
     .await
     .expect("refusing trigger");
@@ -369,12 +493,21 @@ async fn refused_votes(end: Option<Message>) -> Fixture {
         "{error}"
     );
     assert_eq!(checkpoint_failures(), [pre_commit, commit + 1]);
-    assert_eq!(fixture.rows().await, Vec::<Value>::new());
-    assert_eq!(fixture.sequence().await, Some(1));
+    assert_eq!(fixture.sequence().await, Some(kept));
     sqlx::raw_sql("DROP TRIGGER refuse_checkpoint ON gateway_sessions")
         .execute(fixture.db.pool())
         .await
         .expect("store recovers");
+    fixture
+}
+
+/// `end` picks the refused write: the timer when `None`, else the session clear
+/// or an ordinary dispatch.
+async fn refused_votes(end: Option<Message>) -> Fixture {
+    let mut script = vec![vote(2, 1), vote(3, 2)];
+    script.extend(end);
+    let fixture = refused_write(script, "true", 1).await;
+    assert_eq!(fixture.rows().await, Vec::<Value>::new());
     fixture
 }
 
@@ -410,6 +543,30 @@ async fn a_refused_dispatch_with_votes_counts_once_and_replays() {
     }
     let dispatch = Message::text(leave(4).to_string());
     replay_stores_votes_once(refused_votes(Some(dispatch)).await).await;
+}
+
+/// The first leave commits a checkpoint without a gap. Sequence 3 never arrives,
+/// so the writer marks the gap on that checkpoint before it applies the next one.
+/// The RESUME starts before the gap.
+#[tokio::test]
+async fn a_refused_gap_marker_counts_once_and_replays() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let leaves = |sequences: [u64; 2]| {
+        sequences
+            .map(|sequence| Message::text(leave(sequence).to_string()))
+            .to_vec()
+    };
+    let marks_gap = "NEW.verified_checkpoint LIKE '% gap'";
+    let fixture = refused_write(leaves([2, 4]), marks_gap, 2).await;
+    let counted = checkpoint_failures();
+    let mut fixture = fixture.restart(leaves([3, 4])).await;
+    fixture.resumed_from(2).await;
+    fixture.deliver();
+    fixture.sequence_is(Some(4)).await;
+    assert_eq!(checkpoint_failures(), counted);
+    fixture.close().await;
 }
 
 /// The session is over at Discord, so the next RESUME is refused and the clear
