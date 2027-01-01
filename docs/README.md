@@ -25,6 +25,7 @@
 - [Readiness](container-readiness.md)
 - [Startup](startup-diagnostics.md)
 - [Backups](backup.md)
+- [Backup verification on September 30, 2026](backup-verification.md)
 - [Backfill](backfill-runbook.md)
 - [Deploy preflight](preflight.md)
 - [Deploy](production-deploy.md)

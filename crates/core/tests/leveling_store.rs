@@ -12,7 +12,7 @@
 //! cooldown, tie-breaks, ceiling behaviour, reward replacement, rank text).
 
 use two_bot_core::leveling::{
-    leaderboard_reply, rank_reply, total_xp_for_level, LevelRoleReward, VoiceSeedingRank,
+    leaderboard_reply, rank_reply, total_xp_for_level, LevelRoleReward, VoiceSeedingRank, XpSource,
     MAX_STORED_XP,
 };
 use two_bot_core::leveling_store as store;
@@ -65,6 +65,48 @@ async fn message_awards_enforce_durable_minute_cooldown(
         awards,
         vec![("message".to_owned(), 15), ("message".to_owned(), 15),]
     );
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+/// Discord sends a message again when the bot stopped before its checkpoint.
+#[tokio::test]
+async fn a_message_that_comes_back_says_which_level_it_reached(
+) -> Result<(), two_bot_core::LevelingStoreError> {
+    let fixture = database().await;
+    let pool = fixture.pool().clone();
+    let channel = Some("200000000000000001");
+    let seeded = store::award(&pool, GUILD, A, XpSource::Voice, 90, &at(-600), None).await?;
+    assert_eq!(seeded.total_xp, 90);
+    let first = store::award_message(&pool, GUILD, A, &at(0), channel, None, false).await?;
+    assert!(first.leveled_up);
+    // A seasonal loss is an `xp_awards` row too, and leaves the lifetime XP alone.
+    sqlx::query(
+        "INSERT INTO xp_awards (guild_id, member_id, source, xp, occurred_at, decision)
+         VALUES ($1, $2, 'decay', 40, $3::text::timestamptz, 'seasonal_decay')",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .bind(at(90))
+    .execute(&pool)
+    .await?;
+    let later = store::award_message(&pool, GUILD, A, &at(120), channel, None, false).await?;
+    assert_eq!((later.total_xp, later.leveled_up), (120, false));
+
+    let replay = store::award_message(&pool, GUILD, A, &at(0), channel, None, false).await?;
+    assert_eq!((replay.awarded, replay.total_xp), (0, 120));
+    assert_eq!((replay.previous_level, replay.level), (0, 1));
+    assert!(replay.leveled_up);
+
+    // Neither of these is the message that reached level 1.
+    let replay_later =
+        store::award_message(&pool, GUILD, A, &at(120), channel, None, false).await?;
+    assert!(!replay_later.leveled_up);
+    let elsewhere = Some("200000000000000002");
+    let another = store::award_message(&pool, GUILD, A, &at(0), elsewhere, None, false).await?;
+    assert!(!another.leveled_up);
+
+    assert_eq!(store::profile(&pool, GUILD, A).await?.xp, 120);
     fixture.close().await.expect("drop test database");
     Ok(())
 }

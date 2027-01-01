@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 
 import http.client
-import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -84,8 +83,11 @@ CONCLUSIONS = (None, "success", "failure", "neutral", "cancelled", "skipped",
 
 
 def _completed_record(record):
-    if ("status" in record and record["status"] != "completed"
-            or record.get("conclusion") not in CONCLUSIONS):
+    # GitHub can leave a finished job at "in_progress" for good. It sets a conclusion
+    # only once the job has ended, so such a record is complete.
+    status, conclusion = record.get("status", "completed"), record.get("conclusion")
+    ended = status == "completed" or status == "in_progress" and conclusion is not None
+    if not ended or conclusion not in CONCLUSIONS:
         _refuse_history()
 
 

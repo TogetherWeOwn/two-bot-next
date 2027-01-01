@@ -64,6 +64,7 @@ export const ALERT_OPTIONAL_INPUT_LABELS: Record<string, Record<string, readonly
   two_bot_retention_guild_purges_overdue: {},
   two_bot_retention_deletions_overdue: {},
   two_bot_retention_alert_unrecorded: {},
+  two_bot_retention_unqueued_servers: {},
   two_bot_configured_guild_absent: {},
   two_bot_retention_deletions_missed: {},
   two_bot_voice_dispatch_timeouts_total: {},

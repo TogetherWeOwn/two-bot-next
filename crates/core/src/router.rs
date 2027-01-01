@@ -804,7 +804,9 @@ impl InteractionRouter {
         guild_id: Option<u64>,
         actor_permissions: Option<u64>,
     ) -> bool {
-        let row = command_permission(name).expect("builtin command has a permission row");
+        let Some(row) = command_permission(name) else {
+            return false;
+        };
         if row.allows(actor_permissions) {
             return true;
         }
@@ -979,21 +981,15 @@ impl InteractionRouter {
         }
 
         impl RowGate {
-            fn refusal(self) -> Option<RouterRefusal> {
+            fn check(self, gates: &RouterGates) -> Result<(), RouterRefusal> {
                 match self {
-                    Self::Always => None,
-                    Self::Automations => Some(RouterRefusal::AutomationsDisabled),
-                    Self::Announcements => Some(RouterRefusal::AnnouncementsDisabled),
-                    Self::Scorecard => Some(RouterRefusal::ScorecardDisabled),
-                }
-            }
-
-            fn enabled(self, gates: &RouterGates) -> bool {
-                match self {
-                    Self::Always => true,
-                    Self::Automations => gates.automations,
-                    Self::Announcements => gates.announcements,
-                    Self::Scorecard => gates.scorecard,
+                    Self::Always => Ok(()),
+                    Self::Automations if gates.automations => Ok(()),
+                    Self::Automations => Err(RouterRefusal::AutomationsDisabled),
+                    Self::Announcements if gates.announcements => Ok(()),
+                    Self::Announcements => Err(RouterRefusal::AnnouncementsDisabled),
+                    Self::Scorecard if gates.scorecard => Ok(()),
+                    Self::Scorecard => Err(RouterRefusal::ScorecardDisabled),
                 }
             }
         }
@@ -1141,17 +1137,15 @@ impl InteractionRouter {
         }
         let pilot_enabled =
             self.lfg_pilot.is_some() && LFG_PILOT_ORGANIZER_COMMANDS.contains(&name);
-        if !(row.gate.enabled(&self.gates) || pilot_enabled) {
-            return Some(SlashOutcome::Refuse {
-                refusal: row.gate.refusal().expect("gated row has a refusal"),
-            });
+        if !pilot_enabled {
+            if let Err(refusal) = row.gate.check(&self.gates) {
+                return Some(SlashOutcome::Refuse { refusal });
+            }
         }
-        if !Self::permission_allowed(name, guild_id, actor_permissions) {
-            return Some(SlashOutcome::Refuse {
-                refusal: row
-                    .permission_refusal
-                    .expect("restricted command has a permission refusal"),
-            });
+        if let Some(refusal) = row.permission_refusal {
+            if !Self::permission_allowed(name, guild_id, actor_permissions) {
+                return Some(SlashOutcome::Refuse { refusal });
+            }
         }
         Some(SlashOutcome::Handled {
             handler: row.handler,

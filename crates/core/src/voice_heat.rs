@@ -23,8 +23,11 @@ pub struct HourBucket {
 /// bucketing pins without a database.
 #[must_use]
 pub fn truncate_to_hour(sample_at: OffsetDateTime) -> OffsetDateTime {
-    let hour = sample_at.unix_timestamp().div_euclid(3_600) * 3_600;
-    OffsetDateTime::from_unix_timestamp(hour).expect("hour truncation stays in range")
+    let hour = sample_at
+        .unix_timestamp()
+        .div_euclid(3_600)
+        .saturating_mul(3_600);
+    OffsetDateTime::from_unix_timestamp(hour).unwrap_or(sample_at)
 }
 
 /// In-memory hourly buckets, keyed by UTC hour start. At most 14 days of
@@ -62,7 +65,7 @@ impl Accumulator {
         if entry.slots & mask != 0 {
             return;
         }
-        self.revision = self.revision.checked_add(1).expect("revision exhausted");
+        self.revision = self.revision.wrapping_add(1);
         entry.revision = self.revision;
         entry.slots |= mask;
         entry.occupancy_sum = entry.occupancy_sum.saturating_add(total.max(0));
@@ -72,8 +75,7 @@ impl Accumulator {
                 .map_or(sample_at, |at| at.max(sample_at)),
         );
         if self.buckets.len() > MAX_BUFFERED_HOURS {
-            let oldest = *self.buckets.keys().next().expect("non-empty buffer");
-            self.buckets.remove(&oldest);
+            let _ = self.buckets.pop_first();
         }
     }
 
@@ -181,5 +183,20 @@ mod tests {
         assert_eq!(pending.len(), 1, "no synthetic row for the lost hour");
         assert_eq!(pending[0].hour_start, hour(10));
         assert_eq!((pending[0].samples, pending[0].occupancy_sum), (1, 0));
+    }
+
+    #[test]
+    fn extreme_timestamps_and_buffer_overflow_eviction_do_not_panic() {
+        let min_dt = OffsetDateTime::new_utc(time::Date::MIN, time::Time::MIDNIGHT);
+        let max_dt =
+            OffsetDateTime::new_utc(time::Date::MAX, time::Time::from_hms(23, 59, 59).unwrap());
+        let _ = truncate_to_hour(min_dt);
+        let _ = truncate_to_hour(max_dt);
+
+        let mut acc = Accumulator::default();
+        for h in 0..=(MAX_BUFFERED_HOURS as i64 + 5) {
+            acc.record(hour(h), 1);
+        }
+        assert_eq!(acc.len(), MAX_BUFFERED_HOURS);
     }
 }

@@ -214,9 +214,14 @@ async fn self_role_entrypoints_follow_live_replacement_removal_and_delete() {
         .expect("replacement source is live");
     assert_eq!(live_input.panel, live[0]);
     assert!(!service.stale_component(&new_press));
-    assert!(service.reaction_input(&old_reaction, false).is_none());
+    assert!(service
+        .reaction_input(&old_reaction, false, "fixture", 1)
+        .is_none());
     assert_eq!(
-        service.reaction_input(&new_reaction, false).unwrap().panel,
+        service
+            .reaction_input(&new_reaction, false, "fixture", 1)
+            .unwrap()
+            .panel,
         live[1]
     );
     assert_eq!(service.handle(&old_input).await, SelfRoleResult::Ignored);
@@ -230,7 +235,9 @@ async fn self_role_entrypoints_follow_live_replacement_removal_and_delete() {
     );
     assert!(service.component_input(&new_press).is_none());
     assert!(service.stale_component(&new_press));
-    assert!(service.reaction_input(&new_reaction, true).is_none());
+    assert!(service
+        .reaction_input(&new_reaction, true, "fixture", 1)
+        .is_none());
     assert_eq!(service.handle(&live_input).await, SelfRoleResult::Ignored);
     assert_eq!(
         service
@@ -250,6 +257,10 @@ async fn self_role_entrypoints_follow_live_replacement_removal_and_delete() {
     assert_eq!(service.component_input(&old_press).unwrap().panel, boot[0]);
     assert!(!service.stale_component(&old_press));
     assert!(service.stale_component(&new_press));
-    assert!(service.reaction_input(&old_reaction, false).is_some());
-    assert!(service.reaction_input(&new_reaction, false).is_none());
+    assert!(service
+        .reaction_input(&old_reaction, false, "fixture", 1)
+        .is_some());
+    assert!(service
+        .reaction_input(&new_reaction, false, "fixture", 1)
+        .is_none());
 }

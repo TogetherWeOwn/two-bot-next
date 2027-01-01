@@ -18,6 +18,8 @@ workspace = true
 [workspace.lints.clippy]
 print_stdout = "deny"
 dbg_macro = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
