@@ -77,6 +77,7 @@ pub(super) struct KnownMembership {
     join_source: Option<String>,
     left_at: Option<OffsetDateTime>,
     stay_proven: Option<bool>,
+    inactive_flagged_at: Option<OffsetDateTime>,
     pub(super) joined_later: bool,
     left_later: bool,
 }
@@ -157,7 +158,8 @@ impl GatewaySessionStore {
     async fn has_older_bot(&self, tx: &mut PgConnection) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM gateway_sessions
-                 WHERE guild_id = $1 AND shard_id > $2 AND shard_id % $3 = $2)",
+                 WHERE guild_id = $1 AND shard_id > $2 AND shard_id % $3 = $2
+                   AND resume_url <> '')",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)
@@ -174,7 +176,11 @@ impl GatewaySessionStore {
         join: &FunnelEvent,
         has_discord_time: bool,
     ) -> Result<bool, sqlx::Error> {
-        let skew_ms = if has_discord_time { 0 } else { RECEIPT_SKEW_MS };
+        let skew_ms = if has_discord_time {
+            JOIN_SKEW_MS
+        } else {
+            RECEIPT_SKEW_MS
+        };
         sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT FROM events AS stored
@@ -200,6 +206,8 @@ impl GatewaySessionStore {
     /// It has the time at which each bot got it, and with a quick return these overlap. So
     /// it is the same one if it ended the same stay. If a bot does not know when the stay
     /// began, a leave shortly before or after counts, unless the member joined in between.
+    /// Even within the join timestamp tolerance, a recorded return between the two
+    /// leaves identifies distinct stays.
     async fn other_bot_stored_leave(
         &self,
         tx: &mut PgConnection,
@@ -219,6 +227,14 @@ impl GatewaySessionStore {
                      WHEN began IS NOT NULL AND new_began IS NOT NULL
                      THEN began BETWEEN new_began - $6 * interval '1 millisecond'
                                     AND new_began + $6 * interval '1 millisecond'
+                         AND NOT EXISTS (
+                             SELECT FROM events
+                             WHERE guild_id = $1 AND member_id = $2
+                               AND event_type = 'member_join'
+                               AND occurred_at > LEAST(began, new_began)
+                               AND occurred_at <= GREATEST(began, new_began)
+                               AND occurred_at <= GREATEST(at, new_at)
+                               AND occurred_at > LEAST(at, new_at))
                      ELSE at BETWEEN new_at - $7 * interval '1 millisecond'
                                  AND new_at + $7 * interval '1 millisecond'
                          AND at >= COALESCE(new_began, at)
@@ -257,7 +273,8 @@ impl GatewaySessionStore {
             "INSERT INTO backfill_cursors AS note (family, cursor)
              SELECT $1, $2::text || ':' || $3::text WHERE EXISTS (
                  SELECT FROM gateway_sessions
-                 WHERE guild_id = $4 AND shard_id > $5 AND shard_id % $6 = $5)
+                 WHERE guild_id = $4 AND shard_id > $5 AND shard_id % $6 = $5
+                   AND resume_url <> '')
              ON CONFLICT (family) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = now()
              WHERE substr(note.cursor, strpos(note.cursor, ':') + 1) <> $3",
         )
@@ -296,7 +313,8 @@ impl GatewaySessionStore {
     }
 
     /// Read what is on record about the member of `event`, before that is stored. A leave
-    /// can have a later time than the return after it.
+    /// can have a later time than the return after it. Compare the stay starts directly
+    /// for ordering. The tolerance used to match duplicate events could hide a return.
     pub(super) async fn known_membership(
         &self,
         tx: &mut PgConnection,
@@ -304,23 +322,22 @@ impl GatewaySessionStore {
         left_stay_ms: Option<i64>,
     ) -> Result<Option<KnownMembership>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT member_id, joined_at, join_source, left_at, stay_proven,
+            "SELECT member_id, joined_at, join_source, left_at, stay_proven, inactive_flagged_at,
                     COALESCE(joined_at > COALESCE(
-                        to_timestamp($4::double precision / 1000) + $5 * interval '1 millisecond',
+                        to_timestamp($4::double precision / 1000),
                         $3::timestamptz), false) AS joined_later,
                     COALESCE(left_at > $3::timestamptz, false) AND NOT EXISTS (
                         SELECT FROM events
-                        WHERE $7 AND guild_id = $1 AND member_id = $2
+                        WHERE $6 AND guild_id = $1 AND member_id = $2
                           AND event_type = 'member_leave' AND occurred_at = members.left_at
-                          AND to_timestamp(substring(metadata FROM $6)::double precision / 1000)
-                              < $3::timestamptz - $5 * interval '1 millisecond') AS left_later
+                          AND to_timestamp(substring(metadata FROM $5)::double precision / 1000)
+                              < $3::timestamptz) AS left_later
              FROM members WHERE guild_id = $1 AND member_id = $2",
         )
         .bind(&self.guild_id)
         .bind(event.member_id.map(|id| id.to_string()))
         .bind(&event.occurred_at)
         .bind(left_stay_ms)
-        .bind(JOIN_SKEW_MS as f64)
         .bind(stay_pattern())
         .bind(event.event_type == EventType::MemberJoin)
         .fetch_optional(tx)
@@ -337,11 +354,13 @@ impl GatewaySessionStore {
         if !known.joined_later && !known.left_later {
             return Ok(());
         }
-        // The proof in a statement of its own, because a new time unsets it.
+        // Restore proof separately because updating joined_at can unset it. A delayed
+        // join for a stay that already ended must not establish proof again.
         sqlx::query(
             "UPDATE members SET left_at = $3,
                  joined_at = CASE WHEN $6 THEN $4 ELSE joined_at END,
-                 join_source = CASE WHEN $6 THEN $5 ELSE join_source END
+                 join_source = CASE WHEN $6 THEN $5 ELSE join_source END,
+                 inactive_flagged_at = $7
              WHERE guild_id = $1 AND member_id = $2",
         )
         .bind(&self.guild_id)
@@ -350,18 +369,15 @@ impl GatewaySessionStore {
         .bind(known.joined_at)
         .bind(&known.join_source)
         .bind(known.joined_later)
+        .bind(known.inactive_flagged_at)
         .execute(&mut **tx)
         .await?;
-        if known.joined_later {
-            sqlx::query(
-                "UPDATE members SET stay_proven = $3 WHERE guild_id = $1 AND member_id = $2",
-            )
+        sqlx::query("UPDATE members SET stay_proven = $3 WHERE guild_id = $1 AND member_id = $2")
             .bind(&self.guild_id)
             .bind(&known.member_id)
-            .bind(known.stay_proven)
+            .bind(known.stay_proven.filter(|_| known.joined_later))
             .execute(&mut **tx)
             .await?;
-        }
         Ok(())
     }
 }

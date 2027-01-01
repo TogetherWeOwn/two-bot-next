@@ -340,3 +340,68 @@ async fn one_bot_alone_compares_nothing() {
     assert_eq!(stored(db.pool(), GUILD).await.1, 2);
     db.close().await.expect("drop only the owned test database");
 }
+
+#[tokio::test]
+async fn delayed_membership_saves_preserve_the_current_stay() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let [mut old, mut new] = two_bots(pool, GUILD).await;
+    new.list(T - 100).await;
+    assert!(new.member(Join, T, T + 10, None).await.unwrap());
+    assert!(!old.member(Join, T + 400, T + 410, None).await.unwrap());
+    assert!(new.member(Leave, 0, T + 500, Some(T)).await.unwrap());
+    assert!(new.member(Join, T + 700, T + 710, None).await.unwrap());
+    assert!(new.member(Leave, 0, T + 800, Some(T + 700)).await.unwrap());
+    assert_eq!(stored(pool, GUILD).await, (2, 2, 4, None));
+
+    // Only the old bot saw the first stay. Its leave arrived after the rejoin.
+    let guild = GUILD + 1;
+    let [mut old, mut new] = two_bots(pool, guild).await;
+    new.list(T + 500).await;
+    new.member(Join, T + 700, T + 710, None).await.unwrap();
+    old.member(Leave, 0, T + 900, Some(T)).await.unwrap();
+    assert_eq!(stored(pool, guild).await, (1, 1, 2, Some(T + 700)));
+
+    let guild = GUILD + 2;
+    let [mut old, mut new] = two_bots(pool, guild).await;
+    new.list(T + 1_500).await;
+    new.member(Join, T + 2_000, T + 2_010, None).await.unwrap();
+    sqlx::query("UPDATE members SET inactive_flagged_at = now() WHERE guild_id = $1")
+        .bind(guild.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    old.member(Join, T, T + 10, None).await.unwrap();
+    let flagged: bool = sqlx::query_scalar(
+        "SELECT inactive_flagged_at IS NOT NULL FROM members WHERE guild_id = $1 AND member_id = $2",
+    ).bind(guild.to_string()).bind(MEMBER.to_string()).fetch_one(pool).await.unwrap();
+    assert!(flagged);
+    assert_eq!(stored(pool, guild).await.3, Some(T + 2_000));
+
+    let guild = GUILD + 3;
+    let [old, mut new] = two_bots(pool, guild).await;
+    old.store.clear().await.unwrap();
+    new.list(T).await;
+    for received in [T + 1_000, T + 2_000] {
+        assert!(new.member(Leave, 0, received, None).await.unwrap());
+    }
+    assert_eq!(stored(pool, guild).await.1, 2);
+
+    // The leave reached storage before the join from the same stay.
+    let guild = GUILD + 4;
+    let [mut old, mut new] = two_bots(pool, guild).await;
+    new.list(T + 100).await;
+    new.member(Leave, 0, T + 200, Some(T)).await.unwrap();
+    old.member(Join, T, T + 10, None).await.unwrap();
+    assert_eq!(stored(pool, guild).await, (1, 1, 2, None));
+    let proof: Option<bool> = sqlx::query_scalar(
+        "SELECT stay_proven FROM members WHERE guild_id = $1 AND member_id = $2",
+    )
+    .bind(guild.to_string())
+    .bind(MEMBER.to_string())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(proof, None);
+    db.close().await.expect("drop only the owned test database");
+}

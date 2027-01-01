@@ -127,8 +127,10 @@ If somebody starts a second bot by hand, it depends on Discord what happens:
 - Discord refuses, and the second bot begins a session of its own. Then both bots go on, and
   Discord can send a message to only one of them. Each saves the messages that it gets, and
   the bots answer a text command once. The older one also saves joins and leaves until the
-  newer one has the list of the server from Discord. What both get is stored once, with one
-  welcome or goodbye. After that only the bot that began its session last saves joins, leaves
+  newer one receives its first server list, plus five seconds for delayed events. The bots
+  compare joins and leaves to avoid duplicate welcomes and goodbyes. If a bot lacks the
+  start of a stay, a rapid return or a replay more than five seconds later can make the
+  leave ambiguous. After that overlap only the newest bot saves joins, leaves
   and anything else. If that bot ends, the other one goes on for two minutes.
   Its next message after that makes it exit with code 1. Its next start takes over the
   session of the bot that ended, and Discord sends again what that one missed.
