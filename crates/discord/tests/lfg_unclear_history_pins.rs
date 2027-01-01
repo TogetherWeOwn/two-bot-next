@@ -549,3 +549,39 @@ async fn deleted_message_during_recovery_closes_open_post() {
     assert!(!pending);
     f.finish().await;
 }
+
+/// A malformed 200 receipt on the initial recovery PATCH must not settle the edit;
+/// it arms durable repair so the next sweep retries and closes on Unknown Message.
+#[tokio::test]
+async fn malformed_recovery_edit_retries_and_closes_when_deleted() {
+    let f = Fixture::new().await;
+    let post = f.lose(CHANNEL, 0, 1_000, 0, FAR).await;
+    *f.discord.edit.lock().unwrap() = Some(ScriptedResponse::json(200, json!({})));
+    f.sweep(20).await;
+    assert_eq!(f.saved(&post).await, open(&post));
+    let pending: bool =
+        sqlx::query_scalar("SELECT close_refresh_pending FROM lfg_posts WHERE id = $1")
+            .bind(&post.id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert!(pending, "malformed 200 receipt must keep repair pending");
+
+    *f.discord.edit.lock().unwrap() = Some(ScriptedResponse::json(
+        404,
+        json!({"code": 10008, "message": "Unknown Message"}),
+    ));
+    f.sweep(21).await;
+    assert_eq!(
+        f.saved(&post).await,
+        (LfgStatus::Closed, Some(post.message.clone()))
+    );
+    let pending: bool =
+        sqlx::query_scalar("SELECT close_refresh_pending FROM lfg_posts WHERE id = $1")
+            .bind(&post.id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert!(!pending);
+    f.finish().await;
+}

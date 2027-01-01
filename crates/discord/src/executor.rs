@@ -3958,6 +3958,9 @@ impl ActionExecutor {
         };
         match self.call_once_raw_paced(req, &[200, 404]).await {
             Ok(mut res) if res.status == 200 => {
+                if let Err(error) = mutation_receipt_id(&res.body) {
+                    return CloseRefreshEdit::Retryable(error);
+                }
                 res.complete().await;
                 CloseRefreshEdit::Edited
             }

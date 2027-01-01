@@ -1139,7 +1139,12 @@ impl LfgInteractions {
                 );
                 Ok(())
             }
-            CloseRefreshEdit::Retryable(error) => Err(LfgError::Discord(error)),
+            CloseRefreshEdit::Retryable(error) => {
+                if post.status == LfgStatus::Open {
+                    store::arm_open_lfg_refresh(&self.pool, guild_id, id).await?;
+                }
+                Err(LfgError::Discord(error))
+            }
         }
     }
 

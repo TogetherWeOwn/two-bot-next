@@ -699,6 +699,30 @@ async fn arm_lfg_message_refresh(tx: &mut sqlx::PgConnection, id: &str) -> Resul
     Ok(())
 }
 
+/// Arm durable message repair for an open post whose initial recovery edit failed
+/// transiently. Call under the post's runtime lock.
+pub async fn arm_open_lfg_refresh(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    id: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("lfg:{guild_id}:{id}"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE lfg_posts SET close_refresh_pending = TRUE
+         WHERE guild_id = $1 AND id = $2 AND status = 'open' AND message_id IS NOT NULL",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Free the seats that people who have left the server still hold on an open
 /// post that has not started. Whoever signed up after that leave is back, so
 /// their seat stays. Call this under the post's runtime lock: a refresh that
