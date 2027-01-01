@@ -103,9 +103,10 @@ pub(super) fn only_messages(batch: &mut FunnelBatch) {
 }
 
 const OLDER_LEAVE: &str = "olderBotLeave";
+const BOTH_SAW_LEAVE: &str = "bothSawLeave";
 
-fn older_leave_marker() -> String {
-    format!(r#""{OLDER_LEAVE}":true"#)
+fn leave_marker(key: &str) -> String {
+    format!(r#""{key}":true"#)
 }
 
 fn stay_pattern() -> String {
@@ -185,7 +186,7 @@ impl GatewaySessionStore {
     /// Whether another bot stored this join already. It has the time that Discord gave. If
     /// Discord gave none, it has the time at which each bot got it. A known stay
     /// can end before a return even if the leave reaches us after the return.
-    /// Only this bot's own leave proves that ordering. The other bot may have
+    /// Only a leave this bot saw proves that ordering. The other bot may have
     /// already stored the entire stay before this bot saves its copy of the join.
     async fn other_bot_stored_join(
         &self,
@@ -211,7 +212,7 @@ impl GatewaySessionStore {
                          AND ((occurred_at > LEAST(stored.occurred_at, $3::timestamptz)
                                AND occurred_at < GREATEST(stored.occurred_at, $3::timestamptz))
                               OR (stored.occurred_at < $3::timestamptz
-                                  AND (strpos(metadata, $6) > 0) = $7
+                                  AND ((strpos(metadata, $6) > 0) = $7 OR strpos(metadata, $8) > 0)
                                   AND to_timestamp(substring(metadata FROM $5)::double precision / 1000)
                                       = stored.occurred_at))))",
         )
@@ -220,8 +221,9 @@ impl GatewaySessionStore {
         .bind(&join.occurred_at)
         .bind(skew_ms as f64)
         .bind(stay_pattern())
-        .bind(older_leave_marker())
+        .bind(leave_marker(OLDER_LEAVE))
         .bind(older)
+        .bind(leave_marker(BOTH_SAW_LEAVE))
         .fetch_one(tx)
         .await
     }
@@ -242,7 +244,7 @@ impl GatewaySessionStore {
         began_ms: Option<i64>,
         newest: bool,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar(
+        let matched: Option<(i64, Option<String>)> = sqlx::query_as(
             "WITH stored AS (
                  SELECT id AS leave_id, metadata, occurred_at AS at, $3::timestamptz AS new_at,
                         to_timestamp($4::double precision / 1000) AS new_began,
@@ -250,8 +252,7 @@ impl GatewaySessionStore {
                  FROM events
                  WHERE guild_id = $1 AND member_id = $2 AND event_type = 'member_leave'
              )
-             SELECT EXISTS (
-                 SELECT FROM stored WHERE CASE
+             SELECT leave_id, metadata FROM stored WHERE CASE
                      WHEN began IS NOT NULL AND new_began IS NOT NULL
                      THEN began BETWEEN new_began - $6 * interval '1 millisecond'
                                     AND new_began + $6 * interval '1 millisecond'
@@ -279,7 +280,7 @@ impl GatewaySessionStore {
                                AND event_type = 'member_join'
                                AND occurred_at > LEAST(at, new_at)
                                AND occurred_at < GREATEST(at, new_at))
-                 END)",
+                 END ORDER BY leave_id DESC LIMIT 1",
         )
         .bind(&self.guild_id)
         .bind(leave.member_id.map(|id| id.to_string()))
@@ -289,10 +290,31 @@ impl GatewaySessionStore {
         .bind(JOIN_SKEW_MS as f64)
         .bind(RECEIPT_SKEW_MS as f64)
         .bind(newest)
-        .bind(older_leave_marker())
+        .bind(leave_marker(OLDER_LEAVE))
         .bind(SESSION_MAX_AGE_MS as f64)
-        .fetch_one(tx)
-        .await
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((id, metadata)) = matched else {
+            return Ok(false);
+        };
+        // Even when the other bot already queued the goodbye, seeing the leave
+        // orders this bot's next join. Keep that fact with the original stay
+        // under the shard lock, in the same transaction as the checkpoint.
+        let Some(raw) = metadata else { return Ok(true) };
+        let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(true);
+        };
+        let saved_by_older = data[OLDER_LEAVE] == true;
+        if saved_by_older == newest && data[STAY_BEGAN].is_i64() && data[BOTH_SAW_LEAVE] != true {
+            data[BOTH_SAW_LEAVE] = true.into();
+            sqlx::query("UPDATE events SET metadata = $2 WHERE id = $1 AND metadata = $3")
+                .bind(id)
+                .bind(data.to_string())
+                .bind(raw)
+                .execute(tx)
+                .await?;
+        }
+        Ok(true)
     }
 
     fn list_note(&self) -> String {

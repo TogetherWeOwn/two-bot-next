@@ -469,3 +469,37 @@ async fn a_second_bot_can_receive_the_whole_stay_late() {
     }
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn each_bot_can_recognize_a_return_after_a_shared_leave() {
+    let Some(db) = database().await else { return };
+    for (guild, older_first) in [(GUILD, true), (GUILD + 1, false)] {
+        let [mut old, mut new] = two_bots(db.pool(), guild).await;
+        new.list(T - 100).await;
+        let (first, second) = if older_first {
+            (&mut old, &mut new)
+        } else {
+            (&mut new, &mut old)
+        };
+        for (bot, delay) in [(first, 0), (&mut *second, 1_500)] {
+            let queued = delay == 0;
+            assert_eq!(bot.member(Join, T, T + delay, None).await.unwrap(), queued);
+            assert_eq!(
+                bot.member(Leave, 0, T + delay + 1_200, Some(T))
+                    .await
+                    .unwrap(),
+                queued
+            );
+        }
+        assert_eq!(stored(db.pool(), guild).await, (1, 1, 2, None));
+        let back = T + 750;
+        assert!(second.member(Join, back, T + 2_800, None).await.unwrap());
+        assert_eq!(stored(db.pool(), guild).await, (2, 1, 3, Some(back)));
+        assert!(second
+            .member(Leave, 0, T + 3_000, Some(back))
+            .await
+            .unwrap());
+        assert_eq!(stored(db.pool(), guild).await, (2, 2, 4, None));
+    }
+    db.close().await.unwrap();
+}
