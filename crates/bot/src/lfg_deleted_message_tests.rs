@@ -271,6 +271,82 @@ async fn locked_lfg_posts_does_not_starve_message_lane() {
 }
 
 #[tokio::test]
+async fn deletion_waits_for_creation_and_signup_and_drains_after_disconnect() {
+    let db = database().await;
+    let pool = db.pool();
+    let bot = bot(pool, GUILD, InteractionRouter::new(gates(false, true)));
+    let guild = GUILD.to_string();
+    for n in 0..3 {
+        save(pool, GUILD, n).await.unwrap();
+    }
+    sqlx::query("UPDATE lfg_posts SET message_id = NULL WHERE id = 'lfg-0'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut creator = pool.begin().await.unwrap();
+    let mut signup = pool.begin().await.unwrap();
+    for (tx, key) in [
+        (&mut creator, format!("lfg-runtime:{guild}:lfg-0")),
+        (&mut signup, format!("lfg:{guild}:lfg-1")),
+    ] {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(key)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+    }
+    let deletion = |id: &str| {
+        parse_event(
+            "MESSAGE_DELETE",
+            json!({"id": id, "guild_id": guild, "channel_id": CHANNEL}),
+        )
+    };
+    let waiting = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype = 'advisory'
+                    AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+            ).fetch_one(pool).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("deletion reaches the lock");
+    };
+    assert!(admit(&bot, &deletion("5000")));
+    waiting().await;
+    lfg_store::save_lfg_message_id(pool, &guild, "lfg-0", "5000")
+        .await
+        .unwrap();
+    assert!(admit(&bot, &deletion("5001")));
+    creator.commit().await.unwrap();
+    waiting().await;
+    assert_eq!(open_posts(pool).await, ["lfg-1", "lfg-2"]);
+    assert!(admit(&bot, &deletion("5002")));
+    drop(bot.dispatch_guard());
+    assert!(!admit(&bot, &deletion("5002")));
+    signup.commit().await.unwrap();
+    wait_for_timeout(
+        || bot.lane_in_flight(LANE_LFG_DELETES) == 0,
+        "queued deletion after disconnect",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(open_posts(pool).await.is_empty());
+    assert_eq!(
+        lfg_store::close_deleted_lfg_posts(
+            pool,
+            &guild,
+            CHANNEL,
+            &["5000".to_owned(), "5001".to_owned()],
+            NOW
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn deleted_post_lookup_uses_partial_open_index_over_closed_history() {
     let db = database().await;
     let pool = db.pool();
@@ -298,14 +374,11 @@ async fn deleted_post_lookup_uses_partial_open_index_over_closed_history() {
 
     let rows: Vec<String> = sqlx::query_scalar(
         "EXPLAIN (FORMAT TEXT)
-         UPDATE lfg_posts
-         SET status = 'closed', closed_at = $1::timestamptz,
-             close_refresh_pending = FALSE, close_refresh_attempts = 0,
-             close_refresh_next_at = NULL
-         WHERE guild_id = $2 AND channel_id = $3 AND message_id = ANY($4)
-           AND message_id IS NOT NULL AND status = 'open'",
+         SELECT id FROM lfg_posts
+          WHERE guild_id = $1 AND channel_id = $2 AND status = 'open'
+            AND (message_id IS NULL OR message_id = ANY($3))
+          ORDER BY id",
     )
-    .bind(NOW)
     .bind(GUILD.to_string())
     .bind(CHANNEL)
     .bind(vec!["5000".to_owned()])

@@ -259,13 +259,6 @@ impl LfgDeleteQueue {
         }
         None
     }
-
-    fn clear(&mut self) {
-        self.order.clear();
-        self.by_channel.clear();
-        self.queued = 0;
-        self.active = false;
-    }
 }
 
 /// Restriction replies to other guilds in flight at once. They use no lane, so
@@ -425,8 +418,12 @@ impl Drop for CommandDispatchGuard {
         for handle in tasks.other_guild_replies.drain(..) {
             handle.abort();
         }
-        tasks.lfg_deletes.clear();
-        for lane in &mut tasks.lanes {
+        // Admitted deletes only settle database state. Let the bounded queue
+        // drain across a gateway reconnect after closing admission above.
+        for (index, lane) in tasks.lanes.iter_mut().enumerate() {
+            if index == LANE_LFG_DELETES {
+                continue;
+            }
             for handle in lane.drain(..) {
                 handle.abort();
             }
@@ -1765,10 +1762,6 @@ impl CommandRuntime {
         loop {
             let batch = {
                 let mut tasks = self.tasks.lock().expect("command task scope");
-                if tasks.stopped {
-                    tasks.lfg_deletes.clear();
-                    return;
-                }
                 match tasks.lfg_deletes.pop_batch(LFG_DELETE_BATCH_LIMIT) {
                     Some(batch) => batch,
                     None => {
