@@ -167,6 +167,25 @@ test("every case runs through a synthetic session, reaches only Discord, and lea
   for (const id of IDS) assert.ok(!JSON.stringify(receipts).includes(id), "receipts carry no IDs");
 });
 
+test("the probe checks Connect again before leasing a free player for a member start", async (t) => {
+  const run = staging(t);
+  let channels = 0;
+  run.faults.read = (path) => {
+    if (path === `/channels/${ROOM}` && ++channels === 2) {
+      run.overwrites.set(`${ROOM}:${MEMBER}`, { ...EXISTING, deny: String(1n << 20n) });
+    }
+    return undefined;
+  };
+  const answer = await run.probe("play", ROOM, MEMBER, "ab".repeat(16)) as { status: number; reads: { by: string; read: string }[] };
+  if (SERVED === "baseline") {
+    assert.equal(answer.status, 204, "the baseline checks only voice presence");
+    return;
+  }
+  assert.equal(answer.status, 403);
+  assert.deepEqual(answer.reads.filter(({ read }) => read === "channel").map(({ by }) => by), ["guild", "guild"]);
+  assert.deepEqual((await run.sessions([ROOM, OTHER], "ac".repeat(16))).rooms, [null, null]);
+});
+
 test("a refusal shows the member in the room and the permission reads; absence shows neither", async (t) => {
   const run = staging(t);
   const answers: Record<string, unknown>[] = [];

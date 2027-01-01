@@ -5,6 +5,7 @@ import { MUSIC_HOST } from "../src/music-bridge.ts";
 import { MusicBot } from "../src/music/bot.ts";
 import { sendCard, type CardUpdate } from "../src/music/card.ts";
 import emojis from "../src/music/emojis.json" with { type: "json" };
+import { discordAnswer } from "./fixtures/music-discord.ts";
 
 const GUILD = "100000000000000001";
 const A = "200000000000000001";
@@ -121,9 +122,8 @@ test("concurrent enqueues share a launch and require the member to still be in v
     return outcome.clone();
   } }) });
   t.mock.method(globalThis, "fetch", async (url: string) => {
-    assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
     if (replacement) values.set("session", { ...SESSION, epoch: 4 });
-    return Response.json({ user_id: member, channel_id: channel });
+    return discordAnswer(url, { guild: GUILD, voice: { [member]: channel } });
   });
   const recording = "10000000-0000-4000-8000-000000000001";
   const enqueue = (next = false) => instance.enqueue(room, member, recording, 1000, Date.now() + 40_000, next);
@@ -142,6 +142,28 @@ test("concurrent enqueues share a launch and require the member to still be in v
   replacement = true;
   assert.equal(await enqueue(true), 409);
   assert.equal(queued.length, 4, "neither a different channel nor a replaced lease reaches the queue");
+});
+
+test("a replacement during the final Discord reads blocks dispatch even if destroy leaves the player running", async (t) => {
+  const { instance, runtime, values } = bot(SESSION);
+  const member = "500000000000000001";
+  const pending: Promise<unknown>[] = [];
+  Object.assign(instance.ctx, { waitUntil: (work: Promise<unknown>) => pending.push(work) });
+  instance.destroy = async () => {};
+  const send = t.mock.fn(async () => new Response(null, { status: 410 }));
+  Object.assign(runtime, { getTcpPort: () => ({ fetch: send }) });
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (String(url).endsWith(`/channels/${A}`) && ++reads === 2) {
+      const save = new Request("https://music.internal/save", { method: "POST", body: JSON.stringify("replaced") });
+      assert.equal((await instance.checkpoint(3, KEY, save)).status, 204);
+      await Promise.all(pending);
+    }
+    return discordAnswer(url, { guild: GUILD, voice: { [member]: A } });
+  });
+  assert.equal(await instance.join(SESSION, member, Date.now() + 10_000), 409);
+  assert.equal((values.get("session") as typeof SESSION).phase, "retiring");
+  assert.equal(send.mock.callCount(), 0);
 });
 
 test("player controls never start the container or cross a replacement epoch during voice readback", async (t) => {

@@ -1,15 +1,22 @@
 # Production Worker deploy
 
-A merge to `main` changes nothing in production. Start a deploy of the head of
-`main` once its `Check` is green:
+A merge to `main` changes nothing in production. Once the `Check` of the head of
+`main` is green, tag that commit and start a deploy on the tag:
 
 ```sh
-gh workflow run deploy-production.yml --ref main
+tag=production-$(date -u +%Y%m%d-%H%M%S)
+gh api 'repos/{owner}/{repo}/git/refs' -f ref="refs/tags/$tag" -f sha="$(gh api 'repos/{owner}/{repo}/commits/main' --jq .sha)"
+gh workflow run deploy-production.yml --ref "$tag"
 ```
+
+The production environments give their secrets only to a run on a `production-*` tag, and
+only the release app and organization owners can make or move one. So a run on `main`,
+also an old one that starts late, gets none of them.
 
 Nothing else starts `.github/workflows/deploy-production.yml`. Before it migrates or
 deploys anything, `.github/scripts/release-gate.sh` stops the run when `main` has moved
-on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit.
+on or its `Check` has not passed. Tag the new head and start again then; a rerun keeps
+the old commit.
 There is no staging soak and no SHA input.
 
 Concurrency group `two-bot-production` never cancels an in-flight run
@@ -54,8 +61,8 @@ succeed. A failed plan stops `live_check`, so it blocks the deploy too.
 | `production-migrate-plan` | `TWO_BOT_PRODUCTION_PLAN_DATABASE_URL` (read-only `two_bot_migrator_ro`) | `TWO_BOT_PRODUCTION_HOST`, `TWO_BOT_PRODUCTION_DATABASE`, `TWO_BOT_PRODUCTION_BRANCH_ID` |
 | `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — (the target comes from the plan's verified manifest) |
 
-The `production` Environment's only protection is a main-only deployment
-branch policy — no required reviewers. `production-migrate-apply` has no
+The `production` Environment's only protection is a deployment policy that admits only
+`production-*` tags, as on both migration Environments — no required reviewers. `production-migrate-apply` has no
 approval step either; the apply job trusts the plan it just ran in the same
 workflow run.
 
@@ -87,7 +94,9 @@ before `deploy` ran, and re-verifies readiness on the restored build. The run
 still ends failed — the rollback restores service, it never certifies the
 failed build. No dispatch, input or reviewer is needed for this; the `rollback`
 job runs after `deploy` fails, times out or is cancelled, and does nothing when
-production still serves the pre-deploy version. If the rollback job itself
+production still serves the pre-deploy version. It also does nothing when `deploy`
+stopped before its `Deploy to production` step, so a manual change made meanwhile
+stays. If the rollback job itself
 fails, re-run it (it reads the snapshot its deploy attempt uploaded). It does not
 undo migrations. The release that adds migration `0514` therefore needs its
 [rollback checks](runbook.md#before-migration-0514-and-any-rollback-past-it) before that deploy.
@@ -98,19 +107,85 @@ a record that still fails warns instead of failing the job, so a GitHub outage
 never rolls back a healthy deploy.
 
 **Fix forward / redeploy.** There is no SHA or rollback input. To undo a bad
-change, merge a revert PR and start a deploy. To
+change, merge a revert PR, then tag `main` and start a deploy. To
 redeploy the current `main` (for example after a transient Cloudflare error),
-run `workflow_dispatch` on `deploy-production.yml` from `main`.
+make a new tag on it and start `deploy-production.yml` on that tag.
+
+## One bot at a time
+
+Production has one container. `scripts/production_deploy.py render` refuses any other
+number than `max_instances = 1`. A new version first
+[takes the ownership](runbook.md#persisted-ownership-control), then stops the old container,
+and starts the new one only when the old one is not running. An automatic rollback does the
+same. So a deploy never runs two bots side by side.
+
+If somebody starts a second bot by hand, it depends on Discord what happens:
+
+- Discord resumes the session for the second bot. Then only the bot that saved last can save
+  again. The other one fails its `/readyz` and exits with code 1 after 75 seconds, and that
+  repeats after each start. Discord sends again what that bot had not saved, so nothing is lost.
+- Discord refuses, and the second bot begins a session of its own. Then both bots go on, and
+  Discord can send a message to only one of them. Each saves the messages that it gets, and
+  the bots answer a text command once. The older one also saves joins and leaves until the
+  newer one receives its first server list, plus five seconds for delayed events. The bots
+  compare joins and leaves to avoid duplicate welcomes and goodbyes. If a bot lacks the
+  start of a stay, a rapid return or a replay more than five seconds later can make the
+  leave ambiguous. After that overlap only the newest bot saves joins, leaves
+  and anything else. If that bot ends, the other one goes on for two minutes.
+  Its next message after that makes it exit with code 1. Its next start takes over the
+  session of the bot that ended, and Discord sends again what that one missed.
+- If the older of two such bots ends before it has saved everything, start it again within
+  15 minutes. That start goes on with its own session, and Discord sends the rest again. To
+  see whether the newer bot still runs, a start can wait up to 15 seconds here.
+- If both end, the first start can take over the newer session. The older bot's unsaved
+  messages then arrive about a minute later, and only if both bots start again within the 15
+  minutes.
+
+While both go on, the older bot has its position in a second row of `gateway_sessions`, with a
+`shard_id` of 1000000 or a multiple. That row has the same columns as the other one. A running
+bot of this version removes it 15 minutes after the older bot saved last, or after the second bot
+started if that was later. If both bots end, or an older version runs, the row stays until this
+version runs again. An erasure, a restore and an import stop both bots. After an erasure no start
+uses that row, so messages that only the older bot had, and had not saved, are lost, also those of
+other members.
+
+A row of `backfill_cursors` whose `family` begins with `gateway-list:` says when the newest bot got
+the list, and in which session. It names no member. The next bot that is second replaces it.
+While two bots run, a leave in `events` has `stayBeganMs` in its `metadata`: when the member had
+joined, if the bot knows it. That tells one leave that both bots got from two leaves with a quick
+return in between. The older bot also marks its leaves with `olderBotLeave`, even when it knows
+the stay start. When both bots see a leave with a recorded stay start, the same row gets
+`bothSawLeave` so either bot can recognize a quick return. If Discord gave the bots different
+start times for that stay, `otherStayBeganMs` keeps the second observation on the matching
+join or leave row. Either bot can then recognize the return before the other saves its leave.
+The newest bot can then recognize a replay without a known start for up to 15 minutes,
+unless a recorded join separates the leaves. A return that neither bot recorded remains
+ambiguous.
+
+So bots from #3507 on keep the first three messages of a member in the order they were sent, also
+when two run at once.
+
+A bot from before #3507 keeps the first three that it gets, and never moves one to an earlier
+message. Next to any other bot it stores wrong second and third messages, and no bot corrects
+them later. `backfill-messages` could, but it
+[must not run on a server with tickets](backfill-runbook.md#3-dry-run-and-staged-delete-counts). So never start an
+older build by hand on the database that production uses. The ownership covers one Worker, not
+a bot that somebody starts elsewhere.
 
 ## TWO Music
 
 The Music Worker and its container deploy separately from the bot, through
 `deploy-music-production.yml` (actions: `release`, `staging`, `production`,
-`drain`, `catalogue-*`). Only a dispatch from `main` starts it:
+`drain`, `catalogue-*`). Whatever touches production starts on a `production-*` tag. The tag
+of the last deploy will do, because `sha` names the commit to release:
 
 ```sh
-gh workflow run deploy-music-production.yml --ref main -f action=release -f sha="$(git rev-parse origin/main)"
+tag=$(gh run list -w deploy-production.yml -s success -L 1 --json headBranch --jq '.[0].headBranch')
+gh workflow run deploy-music-production.yml --ref "$tag" -f action=release -f sha="$(git rev-parse origin/main)"
 ```
+
+`staging` and `catalogue-staging` start with `--ref main`. The `staging` Environment admits
+`production-*` tags as well, because `release` uploads there first.
 
 `release` uploads
 staging and then production in one run, which holds the workflow's queue
@@ -216,13 +291,26 @@ skips it.
 `Refusing music qualify: production does not serve one readable Discord app ID`
 means that this variable is missing, repeated, not a possible Discord ID, or
 stored as a secret, whose value Cloudflare never returns. `music.wrangler.toml`
-does not declare it, and a release removes a plain-text variable that the file
-does not declare. So these runs stay refused until a reviewed change adds the ID
-to `[env.production.vars]`. Get the ID from Discord, with the token that
-production uses. Do not take it from a token's name. If a secret with that name
+declares it under `[env.production.vars]`, because a release removes a plain-text
+variable that the file does not declare. The refusal ends with the first
+production release that carries the declaration. If a secret with that name
 exists, Wrangler warns and then replaces it.
 
-The check compares what production declares. It does not prove that production's
+That replacement removes the secret, so every later release needs the line.
+Without it, production builds no music cards and refuses their buttons. Keep the
+line in a revert, and merge a forward change instead of releasing a commit without it.
+If such a commit is already live, release a newer one that has the line. Do not store
+the ID as a secret by hand: that makes a live version without the commit tag, and
+`drain` then refuses until the next release.
+
+If production's token moves to another app, change the ID in the same reviewed
+release, in `music.wrangler.toml` and in `MUSIC_APPS` in
+`wrangler/test/observability-config.test.ts`.
+Get the ID from Discord, with the token that production uses. Do not take it from a
+token's name. That test refuses any other ID and an ID in any other section, but it
+cannot tell who owns the token. With a wrong ID, every music button answers HTTP 401.
+
+`qualify` compares what production declares. It does not prove that production's
 stored token belongs to that app, and it cannot see an upload made outside these
 workflows. It is not proof of an exit, and `promote` does not read it.
 

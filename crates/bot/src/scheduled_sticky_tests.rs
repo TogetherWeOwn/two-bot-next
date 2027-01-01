@@ -717,15 +717,12 @@ async fn an_old_sticky_that_could_not_be_deleted_goes_later() {
     world.discord.0.lock().unwrap().limited_deletes = 1;
     world.tick(now).await;
     assert_eq!(world.discord.texts(), [STICKY, EVENT, STICKY]);
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(15)).await;
-    tokio::time::resume();
     let gone = async {
         while world.discord.deleted().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    let gone = tokio::time::timeout(Duration::from_secs(10), gone).await;
+    let gone = tokio::time::timeout(Duration::from_secs(7), gone).await;
     gone.expect("the old sticky goes");
     assert_eq!(world.discord.deleted(), [OLD]);
     world.assert_sticky_is_last().await;

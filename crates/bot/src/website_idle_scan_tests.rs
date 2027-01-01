@@ -256,7 +256,7 @@ async fn job_read_logs_the_cause_on_timeout_or_failure_but_not_for_missing_acces
     }
     .instrument(tracing::info_span!("website_reads", capture_case = case))
     .await;
-    let log = capture.text_for_case(Some(case));
+    let log = capture.text_for_case(case);
     let warnings: Vec<_> = log
         .lines()
         .filter(|line| line.starts_with("WARN") && line.contains("cause="))
@@ -285,7 +285,7 @@ async fn rank_writes_after_a_mid_scan_cutoff_appear_in_rollback_delta() {
         cutoff
     };
     let (_, cutoff) = tokio::join!(tick(Kind::Rank, &db, &client, &lane), during_scan);
-    let delta = report(db.pool(), &cutoff).await.unwrap();
+    let delta = report(db.pool(), cutoff.as_str()).await.unwrap();
     let counts = [
         "rank_snapshots",
         "member_ranks",
@@ -309,7 +309,7 @@ async fn rank_writes_after_a_mid_scan_cutoff_appear_in_rollback_delta() {
     tick(Kind::Counter, &db, &client, &lane).await;
     for (since, expected) in [(cutoff, 2), (after, 0)] {
         let mut ranks = 0;
-        export_delta(db.pool(), &since, &mut |line| {
+        export_delta(db.pool(), since.as_str(), &mut |line| {
             if serde_json::from_str::<Value>(&line).unwrap()["table"] == "rank_snapshots" {
                 ranks += 1;
             }

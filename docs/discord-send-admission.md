@@ -110,9 +110,38 @@ until the durable hold allows it.
   tries until the delay that Discord asked for is over. If the delete fails, the bot tries
   it again later without further chat ([runbook](runbook.md#old-sticky-messages)).
 
+  The scheduler gets one reminder attempt per event start. Before it uses that attempt,
+  it takes the lane and gives it back unused. If the lane is busy, the scheduler checks
+  again on the next run, 15 seconds later. That could be too late for an event that starts
+  within 20 seconds, so for such an event the scheduler waits for a lookup or cooldown to
+  finish and checks the lane until the event starts. It never claims the reminder while it
+  waits. If the lane stays busy until then, the next event still gets its own check. Once
+  the reminder has the lane, it gives it back unused if the event has started or Discord's
+  newest event list no longer has it at that time. A read of that list gives its answer to
+  the reminder before it gives the lane back. A reply can [take the lane from such a
+  read](#replies-and-reads). The reminder then waits until that read has its answer or has
+  failed, six seconds at most. It does not keep the lane during that time.
+
+  A press on a lobby control tries for the lane until the press is 2.3 seconds old, or 2
+  seconds if at least eight others already hold lobby places. If the lane is still busy or
+  that time has already passed, Discord has received nothing, and the control does not run.
+  The bot then attempts at most one busy reply through the voice client, which does not use
+  the lane. It makes that attempt only if a busy place is available before the press is 2.5
+  seconds old, and records `lobby_late`. Otherwise it sends nothing and records
+  `lobby_unsent`. An attempt does not guarantee delivery, and the bot never retries it.
+  Any other failure of the callback is recorded as `lobby_delivery`. The control does not
+  run, and the bot neither tries again nor sends a busy reply. For example, if the
+  admission storage fails, the callback is not sent. If a callback gets the lane and its
+  outcome is unknown, Discord may already have it.
+
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An
   answer that is still in line after 5 seconds is not sent and gets the same audit row.
+
+  When a member chooses games or a session, each read and each role change tries again for
+  up to ten seconds. The choices of one member run one after another, in the order in which
+  the bot received them. The 90 seconds that a choice may take begin when the earlier one
+  has ended. A session change or a shutdown also ends a choice that still waits.
 
   The attempt row of a text command says how far it got:
 
@@ -295,6 +324,10 @@ the lease activates on its own once the migration lands. Fence the production
 0420 stamp legacy-held rows with the apply-time clock first — a legacy stamp of
 0 otherwise reads as older than the 60 s lease and the next admit reclaims a
 live sender.
+
+Automod tries a refused call again for up to 2.5 s before it counts a message and for
+up to 2.5 s before it deletes it. See
+[While the send lane is busy](automod-operator-guide.md#while-the-send-lane-is-busy).
 
 <a id="boot-window"></a>
 **Boot window.** During the first 120 s after an executor starts

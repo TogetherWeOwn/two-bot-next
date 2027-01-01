@@ -123,6 +123,25 @@ rules:
   `scripts/check_migration_rollback_safe.py` on new and changed migrations
   against `HEAD` at commit and against the PR base in CI.
 
+### LFG index rollout for migration 0520
+
+Before applying 0520 on a live database, build the index outside the migration
+transaction with [the concurrent index statement](../crates/cutover/migration-candidates/lfg_open_message_index.sql).
+Run it once in autocommit mode. Check the index before starting or resuming:
+
+```sql
+SELECT indisvalid, indisready, pg_get_indexdef(indexrelid)
+FROM pg_index WHERE indexrelid = to_regclass('public.idx_lfg_posts_open_message');
+```
+
+If both flags are true and the keys and predicate match the statement, skip
+the build. An interrupted build can leave an invalid index. Follow the recovery
+procedure below before retrying. Do not start 0520 during the build. With the
+index in place, 0520 skips the scan. Its inline fallback builds the index on
+fresh databases and would block writes through a scan on a populated database.
+
+### Migration patterns
+
 Write migrations that stay silent:
 
 - New required column: `ADD COLUMN x bigint DEFAULT 0`, backfill existing

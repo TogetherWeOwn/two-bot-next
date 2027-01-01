@@ -466,3 +466,27 @@ async fn a_removal_whose_answer_is_lost_still_deletes_the_sticky() {
     world.wait_for(&[]).await;
     world.end().await;
 }
+
+#[tokio::test]
+async fn cancelling_the_handler_does_not_drop_the_receipt() {
+    let mut world = World::new([]).await;
+    let relay = Relay::between(&mut world, SAVE, &[Lost], true).await;
+    let handler = chat(&world);
+    let current = nothing_is_deleted_in_the_outage(&world, &relay).await;
+    handler.abort();
+    assert!(handler.await.unwrap_err().is_cancelled());
+    relay.end_the_outage();
+    only(world, current).await;
+}
+
+#[tokio::test]
+async fn a_long_outage_releases_the_handler_but_keeps_the_receipt() {
+    let mut world = World::new([]).await;
+    let relay = Relay::between(&mut world, SAVE, &[Lost], true).await;
+    let handler = chat(&world);
+    let current = nothing_is_deleted_in_the_outage(&world, &relay).await;
+    assert_eq!(soon(handler).await.unwrap(), ActivityOutcome::Held);
+    assert_eq!(world.live(), [FIRST, current]);
+    relay.end_the_outage();
+    only(world, current).await;
+}

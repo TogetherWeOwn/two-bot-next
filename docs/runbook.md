@@ -2317,7 +2317,8 @@ with `pending_truncated` true. To see what is still waiting, a repository admin 
 python3 scripts/deletion_status.py production   # or staging
 ```
 
-It starts `deletion-status.yml` on `main`, which reads through the existing read-only plan login. Run logs and
+It starts `deletion-status.yml` on the newest `production-*` tag, or on `main` for staging, which reads through the existing
+read-only plan login. Without such a tag it answers `no_production_tag`; [make one](production-deploy.md) on `main`. Run logs and
 artifacts here are public, so the counts come back sealed to a key that exists only for that command. Keep the
 output private.
 
@@ -3249,7 +3250,7 @@ A server's return cancels its cleanup only once the bot has handled it. A build 
 
 #### 4. Roll forward and start history again
 
-1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [dispatch the production deploy](production-deploy.md#recovery) from `main`.
+1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [tag `main` and deploy it](production-deploy.md#recovery) again.
 2. Check that `/readyz` is ready and serves that build. Check that a `retention_run` line has followed, then take a new preflight. Go on only if `unresolved`, `undecided` and `overdue` are 0 and `ticket_channels_read` is still 0. History stays off until then. If a transcript is overdue, wait for the ticket cleanup, which runs at the start and then every hour.
 3. Only `backfill-metadata` may start again, and only from a reviewed commit on `main` where `grep -c protected_channel_id crates/cutover/src/backfill_history.rs` is not 0. Nobody runs an older build or checkout of it again. Leave those where they are, and note in the release record which ones exist.
 4. Run `gh workflow enable production-statbot-backfill.yml`. The workflow builds `backfill-metadata` from `main`.
@@ -3316,7 +3317,11 @@ activity keeps counting until the server owner decides.
 2. If the request is declined, tell the member the reason and that they can reply for another
    review or email legal@two.gg. Change nothing in the bot. Their activity keeps counting.
 3. If it is approved, opt the member out. This deletes their stored analytics and
-   stops new ones. Without `--actor` and `--execute` it only shows the state.
+   stops new ones. Without `--actor` and `--execute` it only shows the state. If that is
+   already `opted out`, run the second command all the same. It stores that the opt-out was
+   decided now, so that an import after a rollback does not end it. An older version of the
+   command does not store that. During a rollback, see
+   [Requests during a rollback](rollback-delta.md#requests-during-a-rollback).
 
    ```sh
    cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
@@ -3626,8 +3631,8 @@ there is no reviewed claim/apply step and no separate dispatch. See
 
 There is no SHA or rollback dispatch input and no manual "redeploy the
 approved revision" workflow for production: to undo a bad change, merge a
-revert PR and dispatch `deploy-production.yml` from `main`. The same dispatch
-redeploys the current head. A failed post-deploy readiness check rolls back the Worker
+revert PR, [tag `main` and start the deploy](production-deploy.md) on the tag. The same steps
+redeploy the current head. A failed post-deploy readiness check rolls back the Worker
 version and container image automatically in the `rollback` job
 ([production-deploy.md#recovery](production-deploy.md#recovery)); no dispatch,
 input or reviewer is needed for that.
@@ -3720,11 +3725,49 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   action ran but before its sequence was saved, that action can run twice.
 - **Session replaced:** events the bot had not read can be lost. After a restart,
   so can events it had read but not saved. This happens when Discord refuses
-  RESUME. The bot can also ask for a new session after an accepted RESUME
-  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)).
+  RESUME.
+- **New session after an accepted RESUME:** a restart does this to rebuild its caches
+  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)). It first
+  processes everything Discord sent before the resume was saved; the answer to an
+  extra heartbeat marks the end. From the replay until the new session's server
+  snapshot is saved and the queue is empty, a full queue does not pause reading: the
+  bot holds up to 1,024 more events, in order and in memory. Voice waits until
+  everything before that snapshot is saved, so at most 256 events after the resume go
+  first, not counting presses, poll votes and presence updates. Beyond that, or 1.5
+  seconds after the bot saw that the resume was saved, whichever comes first, it takes
+  only presses and poll votes, and skips the rest. It opens the new session once
+  Discord marks the end, and at the latest 2.5 seconds after it saw that save, however
+  early it began to skip. `gateway_refresh_lost_events` gives the number of skipped
+  events, and `two_bot_gateway_missed_events_total` counts them. What members do
+  between the two sessions never arrives. `gateway_refresh_finished` gives the time in
+  which that can have happened (`unobserved_ms`). It starts at the last heartbeat that
+  Discord answered, or, if it answered none (`unread=true`), when the bot connected:
+  that is an upper limit, not the length of an outage. `unfinished_rsvps` in
+  `gateway_refresh_started` counts the RSVPs that the bot has taken and not finished.
+  Those that it has acknowledged are lost without a message if the bot dies then. So
+  is an acknowledged press from the new session that is not finished, if the bot dies
+  before the start of that session is saved: the next start resumes the old one. The
+  bot therefore does not acknowledge a press that it only reached by reading past a
+  full queue until the new session is saved or the press has a place in the queue. It
+  sends no acknowledgement once three seconds have passed since it read the press, and
+  Discord tells the member that it failed. Without a full queue the bot acknowledges
+  presses as it reads them. RSVPs finish one after another. Those from the old session
+  have a line of their own. They start no call to Discord and no write while one from
+  the new session is unfinished, for up to five seconds each time, so one of them that
+  hangs does not hold up a new one. All calls to Discord share one lane, so a new RSVP
+  can still wait for the one old call that is on its way when it arrives, unless that
+  call only reads. No old acknowledgement gets its turn while a new RSVP is
+  unfinished. In rare cases one that already had its turn, and waited for the lane,
+  still goes first. If new ones keep the bot busy for three seconds, the old presses
+  that still wait fail, and Discord tells the members. The exception is a member who
+  pressed on both sessions: the new press is acknowledged only once the old one is
+  finished, and fails if that takes longer than three seconds. If the bot dies while a
+  call to Discord is on its way, the lane stays claimed for up to a minute, and
+  presses fail for that long after the restart. That is more likely while old RSVPs
+  are being finished.
 
-No counter reports that last loss. `two_bot_gateway_missed_events_total` finds
-gaps only inside one session, so it stays flat when the session is replaced.
+Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
+only gaps inside one session and those skipped events.
 `two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
 `two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
 loss possible but does not prove it. A restart resets all three. Report possible
@@ -3851,6 +3894,21 @@ Source: [`automation_quota.rs`](../crates/core/src/automation_quota.rs),
 [`scheduled_store.rs`](../crates/core/src/scheduled_store.rs),
 [`feeds_store.rs`](../crates/core/src/feeds_store.rs),
 [`lfg_store.rs`](../crates/core/src/lfg_store.rs).
+
+### Recurring schedule times
+
+A recurring post keeps the times it was set for. A late run does not move later
+posts. After an outage the missed post goes out once, and other missed ones are
+skipped. After Discord confirms a send, the bot chooses the scheduled time nearest
+to one interval after confirmation. A tie goes to the later slot, leaving more
+than half an interval before the next post. Times are fixed in UTC. A
+daily post moves by an hour on local clocks when daylight saving changes.
+
+A claim or retry overwrites `next_run_at`, so `slot_at` holds the scheduled time
+until the run completes. Migration 0518 clears the slot when a release writes
+the definition's `updated_at`, even if the replacing clock is behind.
+A schedule that had already moved before migration 0518 keeps its current time.
+Replace it to set a new one.
 
 ### Scheduled delivery uncertainty
 
@@ -4300,7 +4358,8 @@ refusal waits for the next message.
 A repost, `/sticky-remove` and a post that lost its claim leave an old message behind. The
 same statement that replaces or removes the sticky keeps its ID in `sticky_old_messages`.
 The bot deletes that row once Discord confirms the delete or no longer knows the message.
-Until then it tries again without further chat, also after a restart:
+Until then it tries again without further chat, also after a restart. The cleanup worker
+checks for work from scheduled posts at least every three seconds while idle:
 
 | Answer to the delete | Next try | `sticky.cleanup` in `automation_audit_log` |
 |---|---|---|
@@ -4318,6 +4377,9 @@ sticky. If the save of a post brings an error, the bot saves it again. If that b
 answer either, the bot reads the sticky under a lock, and from then on a late save of that
 post changes nothing. While the database cannot be reached, the log has
 `sticky post not settled; asking again before any delete`, and both copies stay.
+After 15 seconds the message handler returns while the gateway keeps trying to save the receipt.
+If the gateway stops before the database receives it, the receipt is lost and the sticky stays
+locked until an administrator reconfigures it.
 
 A post that did not become the sticky locks it, so the bot does not post a third copy. This
 happens when the text changed during the post, or when the database refused the save. If a

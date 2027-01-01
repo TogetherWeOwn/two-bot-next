@@ -50,26 +50,19 @@ pub struct RosterMember {
 /// Cleanup/prune windows never classify a join as raid residue.
 /// Day-bounds are whole listed days, half-open `[day 00:00, next day 00:00)`.
 ///
-/// Static day-bounds without heap allocation in const position: computed at
-/// first use (legacy day windows `[from, to)` covering whole listed days).
-fn raid_bounds() -> [(i64, i64); 3] {
-    fn day_start_ms(day: &str) -> Option<i64> {
-        parse_iso_millis(&format!("{day}T00:00:00.000Z"))
-    }
-    let days = ["2025-07-06", "2025-09-12", "2025-12-15"];
-    let mut out = [(0_i64, 0_i64); 3];
-    for (i, day) in days.iter().enumerate() {
-        let from = day_start_ms(day).expect("raid window is a valid day");
-        out[i] = (from, from + 86_400_000);
-    }
-    out
-}
+/// Static day-bounds (whole listed UTC days `[from, to)` in epoch millis):
+/// `2025-07-06`, `2025-09-12`, `2025-12-15`.
+const RAID_BOUNDS: [(i64, i64); 3] = [
+    (1_751_760_000_000, 1_751_846_400_000),
+    (1_757_635_200_000, 1_757_721_600_000),
+    (1_765_756_800_000, 1_765_843_200_000),
+];
 
 /// True when the instant falls inside a raid-kind window, half-open
 /// `[start-day 00:00, end-day+1 00:00)` (legacy `inRaidWindow` via
 /// `windowBounds`).
 fn in_raid_window(at_ms: i64) -> bool {
-    raid_bounds()
+    RAID_BOUNDS
         .iter()
         .any(|(from, to)| at_ms >= *from && at_ms < *to)
 }

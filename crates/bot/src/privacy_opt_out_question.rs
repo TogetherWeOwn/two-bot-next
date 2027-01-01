@@ -2,7 +2,8 @@
 //!
 //! The bot privately offers two choices: keep counting, or have the server owner review a
 //! right to stop it. Neither writes anything to the database. Only a person can opt the
-//! member out. The bot does not ask where the member lives or which right they mean.
+//! member out. If they are out already, asking again only renews the time of the opt-out.
+//! The bot does not ask where the member lives or which right they mean.
 
 use sqlx::{Pool, Postgres};
 use time::OffsetDateTime;
@@ -13,7 +14,10 @@ use twilight_model::{
 };
 use two_bot_core::router::{PRIVACY_OPT_OUT_KEEP_ID, PRIVACY_OPT_OUT_REVIEW_ID};
 use two_bot_cutover::{
-    db::CutoverDb, parse::snowflake_to_date_ms, privacy::is_opted_out, retention::V12Cutover,
+    db::CutoverDb,
+    parse::snowflake_to_date_ms,
+    privacy::{confirm_opt_out, is_opted_out},
+    retention::V12Cutover,
 };
 use two_bot_discord::ActionExecutor;
 
@@ -127,23 +131,26 @@ async fn show(
     }
 }
 
-/// The member who can be asked, or the reply that ends the request here.
+/// The member who can be asked, or the reply that ends the request here. If an
+/// opted-out member `wants_out`, they hear that they are out, so that has to last.
 async fn undecided_member(
     pool: &Pool<Postgres>,
     interaction: &Interaction,
+    wants_out: bool,
 ) -> Result<String, &'static str> {
     let guild = interaction.guild_id.ok_or(GUILD_ONLY_REPLY)?;
     let member = actor_id(interaction)
         .parse::<u64>()
         .map_err(|_| UNKNOWN_MEMBER_REPLY)?
         .to_string();
-    match is_opted_out(
-        &CutoverDb::from_pool(pool.clone()),
-        &guild.get().to_string(),
-        &member,
-    )
-    .await
-    {
+    let db = CutoverDb::from_pool(pool.clone());
+    let guild = guild.get().to_string();
+    let opted_out = if wants_out {
+        confirm_opt_out(&db, &guild, &member).await
+    } else {
+        is_opted_out(&db, &guild, &member).await
+    };
+    match opted_out {
         Ok(true) => Err(ALREADY_OPTED_OUT_REPLY),
         Ok(false) => Ok(member),
         Err(err) => {
@@ -160,7 +167,7 @@ pub(crate) async fn ask(
     executor: &ActionExecutor,
     interaction: &Interaction,
 ) {
-    match undecided_member(pool, interaction).await {
+    match undecided_member(pool, interaction, true).await {
         Ok(_) => show(executor, interaction, QUESTION, &[buttons()]).await,
         Err(reply) => finish(executor, interaction, reply).await,
     }
@@ -204,7 +211,8 @@ async fn reply_to(
     let Some(InteractionData::MessageComponent(data)) = &interaction.data else {
         return EXPIRED_REPLY;
     };
-    let member = match undecided_member(pool, interaction).await {
+    let wants_out = data.custom_id == PRIVACY_OPT_OUT_REVIEW_ID;
+    let member = match undecided_member(pool, interaction, wants_out).await {
         Ok(member) => member,
         Err(reply) => return reply,
     };
