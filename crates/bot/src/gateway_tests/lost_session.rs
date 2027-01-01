@@ -485,29 +485,29 @@ fn assert_reported(refusal: Option<Refusal>) {
     assert_eq!(refused_sessions(), (codes.len() as u64, codes));
 }
 
-struct Account {
+struct PressTally {
     lost: BTreeSet<u64>,
     repeated: Vec<u64>,
     in_order: bool,
 }
 
 /// Where every press ended up.
-fn account(discord: &Discord, ran: &[u64]) -> Account {
+fn tally_presses(discord: &Discord, ran: &[u64]) -> PressTally {
     let mut done = BTreeSet::new();
     let repeated = ran.iter().copied().filter(|id| !done.insert(*id)).collect();
     let issued: BTreeSet<u64> = discord.see(|world| world.presses.keys().copied().collect());
-    let account = Account {
+    let tally = PressTally {
         lost: issued.difference(&done).copied().collect(),
         repeated,
         in_order: ran.is_sorted_by(|a, b| a < b),
     };
     eprintln!(
-        "ACCOUNT ran={} lost={} repeated={:?}",
+        "TALLY ran={} lost={} repeated={:?}",
         ran.len(),
-        account.lost.len(),
-        account.repeated
+        tally.lost.len(),
+        tally.repeated
     );
-    account
+    tally
 }
 
 /// The burst has filled the queue and the reader is paused.
@@ -570,7 +570,7 @@ async fn outage(end: End, refusal: Option<Refusal>) {
     handler.wait_for(FRESH).await;
     let exit = bot.stop().await;
     let read = discord.up_to(read_before);
-    let total = account(&discord, &handler.ran());
+    let total = tally_presses(&discord, &handler.ran());
     let saved = db.store.load().await.unwrap().unwrap();
     discord.see(|world| {
         let live = world.live.unwrap();
@@ -748,7 +748,7 @@ async fn restart(how: Stop, refusal: Option<Refusal>, wants_snapshot: bool) {
     let exit = bot.stop().await;
     let second_run = handler.ran();
     ran.extend(&second_run);
-    let total = account(&discord, &ran);
+    let total = tally_presses(&discord, &ran);
     assert_eq!(exit, Ok(()));
     assert!(second_run.is_sorted_by(|a, b| a < b));
     let mut expected: BTreeSet<u64> = BTreeSet::new();
