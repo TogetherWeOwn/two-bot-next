@@ -230,6 +230,8 @@ fn late_recurring_row_posts_once_and_returns_to_its_scheduled_time() {
             let now = resume + tick * SCHEDULER_TICK_MS;
             posts.extend(queue.tick(now, ok).iter().map(|_| now));
         }
+        let expected = if (1..30).contains(&minute) { 4 } else { 3 };
+        assert_eq!(posts.len(), expected, "minute {minute}: {posts:?}");
         assert_eq!(posts[0], resume, "the missed post goes out once, late");
         assert!(
             posts[1..]
@@ -250,7 +252,7 @@ fn next_run_keeps_the_scheduled_time_at_every_lateness() {
         let interval_ms = interval as u64 * 1_000;
         for step in 0..=400 {
             let ran = T0 + step * interval_ms / 100;
-            let next = advance_next_run_ms(T0, ran, interval);
+            let next = advance_next_run_ms(T0, ran, interval).expect("valid interval");
             assert_eq!((next - T0) % interval_ms, 0, "{interval} s, step {step}");
             let gap = next - ran;
             assert!(gap > interval_ms / 2 && gap <= interval_ms * 3 / 2);
@@ -258,10 +260,14 @@ fn next_run_keeps_the_scheduled_time_at_every_lateness() {
     }
     assert_eq!(
         advance_next_run_ms(T0, T0 - 5_000, 60),
-        T0 + 60_000,
+        Some(T0 + 60_000),
         "a clock that stepped back still moves on"
     );
-    assert_eq!(advance_next_run_ms(0, u64::MAX, 60), u64::MAX);
+    assert_eq!(advance_next_run_ms(0, u64::MAX, 60), Some(u64::MAX));
+    assert_eq!(advance_next_run_ms(T0, T0 + 30_000, 60), Some(T0 + 120_000));
+    for invalid in [i64::MIN, -1, 0, 59, 31_536_001, i64::MAX] {
+        assert_eq!(advance_next_run_ms(T0, T0, invalid), None);
+    }
     assert_eq!(
         advance_next_run_iso("not a time", &format_iso_ms(T0), 60),
         Some(format_iso_ms(T0 + 60_000)),

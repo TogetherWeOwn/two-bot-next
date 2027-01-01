@@ -3861,13 +3861,14 @@ Source: [`automation_quota.rs`](../crates/core/src/automation_quota.rs),
 
 A recurring post keeps the times it was set for. A late run does not move later
 posts. After an outage the missed post goes out once, and other missed ones are
-skipped. The next post is the scheduled time nearest to one interval later, so
-two posts are always more than half an interval apart. Times are fixed in UTC: a
+skipped. After Discord confirms a send, the bot chooses the scheduled time nearest
+to one interval after confirmation. A tie goes to the later slot, leaving more
+than half an interval before the next post. Times are fixed in UTC. A
 daily post moves by an hour on local clocks when daylight saving changes.
 
 A claim or retry overwrites `next_run_at`, so `slot_at` holds the scheduled time
-until the run completes. A release from before migration 0518 does not clear it,
-so a claim ignores a `slot_at` that is older than the definition's `updated_at`.
+until the run completes. Migration 0518 clears the slot when a release writes
+the definition's `updated_at`, even if the replacing clock is behind.
 A schedule that had already moved before migration 0518 keeps its current time.
 Replace it to set a new one.
 

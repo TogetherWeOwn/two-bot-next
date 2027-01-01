@@ -767,7 +767,17 @@ async fn slot_left_by_an_older_release_counts_only_for_its_own_definition() {
         );
         assert_eq!(claim_at(pool, guild, T0).await, 1, "left unfinished");
         let finished = T0 + 90_000;
-        older_release_requeues(pool, guild, finished + HOUR, T0).await;
+        sqlx::query(
+            "UPDATE scheduled_messages SET next_run_at = $2, last_run_at = $3,
+                    claim_token = NULL, claimed_at = NULL, occurrence_nonce = NULL,
+                    delivery_uncertain = FALSE WHERE guild_id = $1",
+        )
+        .bind(guild)
+        .bind(iso(finished + HOUR))
+        .bind(iso(finished))
+        .execute(pool)
+        .await
+        .unwrap();
         let next = run_at(pool, guild, "hourly", finished + HOUR).await;
         assert_eq!(
             next,
@@ -775,13 +785,16 @@ async fn slot_left_by_an_older_release_counts_only_for_its_own_definition() {
             "same definition: its time returns"
         );
 
-        assert_eq!(claim_at(pool, guild, T0 + 2 * HOUR).await, 1, "unfinished");
-        let replaced = T0 + 2 * HOUR + 300_000;
-        let due = replaced + 1_234_000;
-        older_release_requeues(pool, guild, due, replaced).await;
-        assert_eq!(claim_at(pool, guild, due).await, 1, "lost again");
-        let next = run_at(pool, guild, "hourly", due + 60_000).await;
-        assert_eq!(next, iso(due + HOUR), "replaced: the new time counts");
+        let mut slot = T0 + 2 * HOUR;
+        for updated in [T0, T0 - 1, T0 + 10 * HOUR] {
+            assert_eq!(claim_at(pool, guild, slot).await, 1, "unfinished");
+            let due = slot + 1_534_000;
+            older_release_requeues(pool, guild, due, updated).await;
+            assert_eq!(claim_at(pool, guild, due).await, 1, "lost again");
+            let next = run_at(pool, guild, "hourly", due + 60_000).await;
+            slot = due + HOUR;
+            assert_eq!(next, iso(slot), "replacement clock {updated}");
+        }
     })
     .await;
 }

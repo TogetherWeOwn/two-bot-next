@@ -256,12 +256,16 @@ pub fn next_run_at_ms(now_ms: u64, delay_minutes: i64) -> u64 {
 /// run never moves later posts, and missed ones are skipped, not caught up. The
 /// next post is always more than half an interval away, so an outage that ends
 /// just before a scheduled time does not post twice in a row.
+/// Returns None for intervals outside the store's supported range.
 #[must_use]
-pub fn advance_next_run_ms(slot_ms: u64, ran_at_ms: u64, interval_seconds: i64) -> u64 {
+pub fn advance_next_run_ms(slot_ms: u64, ran_at_ms: u64, interval_seconds: i64) -> Option<u64> {
+    if !(INTERVAL_SECONDS_MIN..=INTERVAL_SECONDS_MAX).contains(&interval_seconds) {
+        return None;
+    }
     let interval = interval_seconds as u64 * 1_000;
     let late = ran_at_ms.saturating_sub(slot_ms);
     let slots = late.saturating_add(interval / 2) / interval + 1;
-    slot_ms.saturating_add(slots.saturating_mul(interval))
+    Some(slot_ms.saturating_add(slots.saturating_mul(interval)))
 }
 
 /// Park a claimed occurrence this far in the future (legacy `leaseUntil`).
@@ -381,8 +385,8 @@ pub fn parse_iso_ms(s: &str) -> Option<u64> {
 }
 
 /// [`advance_next_run_ms`] over the stored text. `None` when the run instant
-/// does not parse — the store surfaces that as a corrupt-row error rather than
-/// silently keeping the old time. A hand-edited slot that does not parse counts
+/// does not parse or the interval is invalid. The store reports a corrupt row.
+/// A hand-edited slot that does not parse counts
 /// from the run instead: failing here would post and delete it on every tick.
 #[must_use]
 pub fn advance_next_run_iso(
@@ -392,11 +396,7 @@ pub fn advance_next_run_iso(
 ) -> Option<String> {
     let ran_at = parse_iso_ms(ran_at_iso)?;
     let slot = parse_iso_ms(slot_iso).unwrap_or(ran_at);
-    Some(format_iso_ms(advance_next_run_ms(
-        slot,
-        ran_at,
-        interval_seconds,
-    )))
+    advance_next_run_ms(slot, ran_at, interval_seconds).map(format_iso_ms)
 }
 
 /// Whether a post failure is worth a bounded retry (legacy

@@ -273,6 +273,34 @@ async fn due_one_shot_posts_once_with_legacy_mentions_and_leaves_the_due_set() {
 }
 
 #[tokio::test]
+async fn slow_send_skips_the_slot_too_close_to_confirmation() {
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    seed(pool, "minute", T0, Some(60)).await;
+    let mock = MockRest::start(vec![posted()], ScriptedResponse::status(500)).await;
+    let rest = executor(&mock);
+    let clock = || {
+        if posts(&mock).is_empty() {
+            T0
+        } else {
+            T0 + 31_000
+        }
+    };
+    tick(pool, &rest, GUILD, clock).await.expect("slow send");
+    let done = row(pool, "minute").await;
+    assert_eq!(done.last_run_at, Some(format_iso_ms(T0 + 31_000)));
+    assert_eq!(done.next_run_at, format_iso_ms(T0 + 120_000));
+    tick(pool, &rest, GUILD, || T0 + 60_000)
+        .await
+        .expect("next slot");
+    assert_eq!(posts(&mock).len(), 1);
+    mock.shutdown().await;
+    fixture.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn recurring_row_keeps_its_scheduled_time_after_a_late_run() {
     let Some(fixture) = fixture().await else {
         return;

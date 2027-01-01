@@ -221,9 +221,8 @@ pub async fn list_scheduled_window(
 /// [`crate::scheduled::TICKER_BATCH_LIMIT`], supplying a fresh claim token and
 /// nonce on each call; a nonce must never be shared by distinct occurrences.
 /// The lease parks `next_run_at` at the horizon and keeps the scheduled time in
-/// `slot_at` until the occurrence completes. A release from before `slot_at`
-/// leaves it behind when it replaces a definition, so a slot older than the
-/// definition (`updated_at`) is ignored. Reclaim preserves the slot, the
+/// `slot_at` until the occurrence completes. The database clears the slot on
+/// replacement even for older writers. Reclaim preserves the slot, the
 /// nonce and `delivery_uncertain`: expiry is not evidence of an unsent POST.
 /// Callers must obtain [`begin_scheduled_delivery`] before sending; an armed
 /// row may only be inspected/held, never blindly replayed.
@@ -245,7 +244,7 @@ pub async fn claim_due(
          )
          UPDATE scheduled_messages
             SET next_run_at = $4, claim_token = $3, claimed_at = $2,
-                slot_at = CASE WHEN slot_at >= updated_at THEN slot_at ELSE next_run_at END,
+                slot_at = COALESCE(slot_at, next_run_at),
                 occurrence_nonce = COALESCE(occurrence_nonce, $5)
           WHERE guild_id = $1 AND id IN (SELECT id FROM due)
             AND next_run_at <= $2
