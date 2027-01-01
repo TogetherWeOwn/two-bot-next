@@ -2104,6 +2104,13 @@ pub struct ShardState {
 }
 
 impl ShardState {
+    pub(crate) fn for_deployment(readiness: Arc<RwLock<GatewayState>>, guild: u64) -> Self {
+        Self {
+            guild_dispatch_capture: DispatchCapture::from_env(guild),
+            ..Self::from(readiness)
+        }
+    }
+
     pub fn intents(&self, mut base: Intents) -> Intents {
         if self.snapshot_owner.is_some() || self.feeds_site || self.capture_guild.is_some() {
             base.insert(Intents::GUILD_SCHEDULED_EVENTS);

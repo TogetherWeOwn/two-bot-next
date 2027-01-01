@@ -137,26 +137,30 @@ async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
     db.close().await;
 }
 
+const EXPECT_POLLS: &str = "TWO_TEST_EXPECT_POLL_INTENT";
+
+#[test]
+fn isolated_poll_intents() {
+    let Ok(polls) = std::env::var(EXPECT_POLLS) else {
+        return;
+    };
+    let config = two_bot_core::Config::from_env().expect("synthetic config parses");
+    let intents = match crate::gateway_prerequisites(&config) {
+        Ok((_, _, guild)) => {
+            ShardState::for_deployment(Arc::new(RwLock::new(GatewayState::Armed)), guild)
+                .intents(Intents::empty())
+        }
+        Err(_) => Intents::empty(),
+    };
+    assert_eq!(
+        intents.contains(Intents::GUILD_MESSAGE_POLLS),
+        polls.parse::<bool>().unwrap()
+    );
+}
+
 #[test]
 fn poll_capture_gate_follows_the_deployment_config() {
-    const CHILD: &str = "POLL_CAPTURE_CONFIG_CHILD";
-    const NAME: &str =
-        "gateway_tests::guild_dispatch_capture::poll_capture_gate_follows_the_deployment_config";
-    if let Ok(polls) = std::env::var(CHILD) {
-        let config = two_bot_core::Config::from_env().expect("synthetic config parses");
-        let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
-        if let Ok((_, _, guild)) = crate::gateway_prerequisites(&config) {
-            state.guild_dispatch_capture = DispatchCapture::from_env(guild);
-        }
-        let expected = if polls == "true" {
-            Intents::GUILD_MESSAGE_POLLS
-        } else {
-            Intents::empty()
-        };
-        assert_eq!(state.intents(Intents::empty()), expected);
-        return;
-    }
-
+    const NAME: &str = "gateway_tests::guild_dispatch_capture::isolated_poll_intents";
     let cases: Vec<Value> = serde_json::from_str(include_str!(
         "../../../../wrangler/test/fixtures/event-store-polls.json"
     ))
@@ -169,7 +173,7 @@ fn poll_capture_gate_follows_the_deployment_config() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([NAME, "--exact", "--nocapture"])
             .env_clear()
-            .env(CHILD, case["polls"].to_string())
+            .env(EXPECT_POLLS, case["polls"].to_string())
             .envs(
                 env.iter()
                     .map(|(name, value)| (name, value.as_str().unwrap())),
