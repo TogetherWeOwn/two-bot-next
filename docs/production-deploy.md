@@ -126,8 +126,12 @@ If somebody starts a second bot by hand, it depends on Discord what happens:
   repeats after each start. Discord sends again what that bot had not saved, so nothing is lost.
 - Discord refuses, and the second bot begins a session of its own. Then both bots go on, and
   Discord can send a message to only one of them. Each saves the messages that it gets, and
-  the bots answer a text command once. Only the bot that began its session last saves
-  joins, leaves and anything else. If that bot ends, the other one goes on for two minutes.
+  the bots answer a text command once. The older one also saves joins and leaves until the
+  newer one receives its first server list, plus five seconds for delayed events. The bots
+  compare joins and leaves to avoid duplicate welcomes and goodbyes. If a bot lacks the
+  start of a stay, a rapid return or a replay more than five seconds later can make the
+  leave ambiguous. After that overlap only the newest bot saves joins, leaves
+  and anything else. If that bot ends, the other one goes on for two minutes.
   Its next message after that makes it exit with code 1. Its next start takes over the
   session of the bot that ended, and Discord sends again what that one missed.
 - If the older of two such bots ends before it has saved everything, start it again within
@@ -144,6 +148,19 @@ started if that was later. If both bots end, or an older version runs, the row s
 version runs again. An erasure, a restore and an import stop both bots. After an erasure no start
 uses that row, so messages that only the older bot had, and had not saved, are lost, also those of
 other members.
+
+A row of `backfill_cursors` whose `family` begins with `gateway-list:` says when the newest bot got
+the list, and in which session. It names no member. The next bot that is second replaces it.
+While two bots run, a leave in `events` has `stayBeganMs` in its `metadata`: when the member had
+joined, if the bot knows it. That tells one leave that both bots got from two leaves with a quick
+return in between. The older bot also marks its leaves with `olderBotLeave`, even when it knows
+the stay start. When both bots see a leave with a recorded stay start, the same row gets
+`bothSawLeave` so either bot can recognize a quick return. If Discord gave the bots different
+start times for that stay, `otherStayBeganMs` keeps the second observation on the matching
+join or leave row. Either bot can then recognize the return before the other saves its leave.
+The newest bot can then recognize a replay without a known start for up to 15 minutes,
+unless a recorded join separates the leaves. A return that neither bot recorded remains
+ambiguous.
 
 So bots from #3507 on keep the first three messages of a member in the order they were sent, also
 when two run at once.
