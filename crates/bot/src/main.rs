@@ -77,6 +77,7 @@ mod gateway_intake;
 mod gateway_metrics;
 mod gateway_replay;
 mod gateway_restart;
+mod gateway_rsvp;
 #[cfg(test)]
 mod gateway_tests;
 mod giveaway_runtime;

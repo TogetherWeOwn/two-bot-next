@@ -653,6 +653,25 @@ impl OnboardingRuntime {
             .is_ok()
     }
 
+    /// For a choice that had to wait: the callback may start until `start_by`, and wait
+    /// for the send lane until then. Cutting it off after that would lose a choice that
+    /// Discord accepted, and close the lane until its lease ends.
+    pub async fn acknowledge_late(
+        &self,
+        interaction: &Interaction,
+        start_by: tokio::time::Instant,
+    ) -> bool {
+        self.executor
+            .answer_interaction_with_blocked_retry_before(
+                interaction.id.get(),
+                &interaction.token,
+                &defer_ephemeral(),
+                start_by,
+            )
+            .await
+            .is_ok()
+    }
+
     /// Tell a member that the bot did not use this choice.
     pub async fn refuse(&self, interaction: &Interaction, received: tokio::time::Instant) {
         let reply = text_response(InteractionReply {
