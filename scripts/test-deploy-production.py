@@ -210,6 +210,14 @@ class RemovedGates(unittest.TestCase):
         self.assertIn("migration", ci["jobs"]["check"]["needs"])
 
 
+class WorkerEnvironment(TypedDict, total=False):
+    vars: dict[str, object]
+
+
+class WorkerConfig(WorkerEnvironment):
+    env: dict[str, WorkerEnvironment]
+
+
 class DeployGateScript(unittest.TestCase):
 
     SHA = "a" * 40
@@ -220,7 +228,7 @@ class DeployGateScript(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def call(self, *argv):
+    def call(self, *argv: str) -> tuple[str | int | None, str]:
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             try:
@@ -253,7 +261,7 @@ class DeployGateScript(unittest.TestCase):
         self.assertTrue(Path(config["main"]).is_absolute())
 
     def test_no_committed_environment_turns_on_poll_capture(self):
-        config = tomllib.loads((ROOT / "wrangler/wrangler.toml").read_text())
+        config = cast(WorkerConfig, tomllib.loads((ROOT / "wrangler/wrangler.toml").read_text()))
         self.assertLessEqual({"staging", "production"}, set(config["env"]))
         self.assertNotIn("TWO_EVENT_STORE_POLLS", config.get("vars", {}))
         for name, environment in config["env"].items():
