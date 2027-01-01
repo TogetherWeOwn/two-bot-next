@@ -410,7 +410,7 @@ async fn legacy_capture_replaces_the_raw_projection_but_not_votes_or_lifecycle()
                 Arc::new(tokio::sync::Notify::new()),
                 Some(Box::new(dispatch)),
                 None,
-                Some((guild, edit.expect("message edit"))),
+                Some(Box::new((guild, edit.expect("message edit")))),
                 Some(Box::new(extra)),
                 session(sequence),
                 CHECKPOINT_IO_MAX,
