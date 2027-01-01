@@ -2815,7 +2815,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             roster_watch.mark_dirty();
                             let unrecorded = replay.pass_over(text, &observed_at, automod_enabled)?;
                             received = Some(checkpoint.clone());
-                            reportable_session = true;
+                        reportable_session = true;
                             let unverified = liveness.covered();
                             return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, unrecorded.map(Box::new))));
                         }
@@ -2825,7 +2825,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         ) {
                             if was_empty { activity_tick.reset(); }
                             received = Some(checkpoint.clone());
-                            reportable_session = true;
+                        reportable_session = true;
                             if activity.len() == ACTIVITY_BATCH {
                                 let unverified = liveness.covered();
                                 return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, None)));
@@ -2899,7 +2899,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }).await;
                         }
                         received = Some(checkpoint.clone());
-                            reportable_session = true;
+                        reportable_session = true;
                         let parsed = parsed.map(Event::from);
                         if let Some(event) = &parsed {
                             roster_watch.observe(event, refresh_store.guild_id());

@@ -303,12 +303,15 @@ enum Reply {
     Refuse(Refusal),
 }
 
+static PROCESS_LOG: std::sync::OnceLock<crate::tracing_capture::Mark<'static>> =
+    std::sync::OnceLock::new();
+
 /// Counters and captured logs belong to the process, so each case runs again
 /// alone in its own. Returns true in the process that only waited for it.
 fn ran_alone() -> bool {
     let waited = crate::tuning_test_support::isolated_log_test();
     if !waited {
-        crate::tracing_capture::global();
+        let _ = PROCESS_LOG.get_or_init(|| crate::tracing_capture::global().mark());
     }
     waited
 }
@@ -453,7 +456,9 @@ fn missed_metric() -> u64 {
 /// What operators see: the counter, and the close code of each warning. Both
 /// cover the whole process, its ordinary first start included.
 fn refused_sessions() -> (u64, Vec<Option<u16>>) {
-    let logs = crate::tracing_capture::global().text();
+    let logs = PROCESS_LOG
+        .get_or_init(|| crate::tracing_capture::global().mark())
+        .text();
     let codes = logs
         .lines()
         .filter(|line| line.contains("gateway_session_refused"))
