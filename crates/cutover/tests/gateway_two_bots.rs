@@ -322,22 +322,30 @@ async fn the_old_bot_stops_saving_joins_and_leaves_after_the_list() {
     db.close().await.expect("drop only the owned test database");
 }
 
-/// One bot alone, also after its list, stores every leave that Discord sends it.
+/// Without another bot, the handoff does not consume any jobs. The history
+/// still counts a repeated delivery once and a departure after a return again.
+async fn single_writer_leaves(bot: &mut Bot, pool: &PgPool) {
+    for received in [T + 1_000, T + 2_000] {
+        assert!(bot.member(Leave, 0, received, None).await.unwrap());
+    }
+    assert_eq!(stored(pool, bot.guild).await, (0, 1, 2, None));
+    assert!(bot.member(Join, T + 3_000, T + 3_010, None).await.unwrap());
+    assert!(bot.member(Leave, 0, T + 4_000, None).await.unwrap());
+    assert_eq!(stored(pool, bot.guild).await, (1, 2, 4, None));
+}
+
 #[tokio::test]
-async fn one_bot_alone_compares_nothing() {
+async fn one_bot_after_its_list_keeps_jobs_and_counts_each_stay_once() {
     let Some(db) = database().await else { return };
     let mut bot = Bot::new(db.pool(), GUILD, "only");
     bot.nothing(T).await;
     bot.list(T + 1).await;
-    for received in [T + 1_000, T + 2_000] {
-        assert!(bot.member(Leave, 0, received, None).await.unwrap());
-    }
+    single_writer_leaves(&mut bot, db.pool()).await;
     let notes: i64 = sqlx::query_scalar("SELECT count(*) FROM backfill_cursors")
         .fetch_one(db.pool())
         .await
         .unwrap();
     assert_eq!(notes, 0, "nobody has to know about the list");
-    assert_eq!(stored(db.pool(), GUILD).await.1, 2);
     db.close().await.expect("drop only the owned test database");
 }
 
@@ -382,10 +390,7 @@ async fn delayed_membership_saves_preserve_the_current_stay() {
     let [old, mut new] = two_bots(pool, guild).await;
     old.store.clear().await.unwrap();
     new.list(T).await;
-    for received in [T + 1_000, T + 2_000] {
-        assert!(new.member(Leave, 0, received, None).await.unwrap());
-    }
-    assert_eq!(stored(pool, guild).await.1, 2);
+    single_writer_leaves(&mut new, pool).await;
 
     // The leave reached storage before the join from the same stay.
     let guild = GUILD + 4;
