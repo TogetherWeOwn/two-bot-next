@@ -293,6 +293,45 @@ pub async fn increase_lfg_seats(
     Ok(LfgSeatEditOutcome::Updated)
 }
 
+/// Save a message ID discovered by recovery sweep. For closed posts (or open posts
+/// already awaiting refresh), repair is immediately eligible; for other open posts,
+/// atomically arms a delayed verification intent (`verify_open_at`) so an interrupted
+/// or lock-contended recovery still verifies and closes a concurrently deleted post
+/// without issuing an immediate extra edit on the next tick.
+pub async fn save_recovered_lfg_message_id(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    id: &str,
+    message_id: &str,
+    verify_open_at: time::OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE lfg_posts
+         SET close_refresh_pending = close_refresh_pending OR message_id IS NULL,
+             close_refresh_attempts =
+                 CASE WHEN message_id IS NOT NULL THEN close_refresh_attempts ELSE 0 END,
+             close_refresh_next_at =
+                 CASE
+                     WHEN message_id IS NOT NULL THEN close_refresh_next_at
+                     WHEN status = 'open' AND NOT close_refresh_pending THEN $4
+                     ELSE NULL
+                 END,
+             message_id = $3
+         WHERE guild_id = $1 AND id = $2
+           AND (message_id IS NULL OR message_id = $3)",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .bind(message_id)
+    .bind(verify_open_at)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(())
+}
+
 /// Save an accepted message without replacing roles, signups or a concurrent
 /// close. Binding a message to an already-closed row for the first time also
 /// re-arms close-refresh repair in the same statement: the saved message may
@@ -712,7 +751,9 @@ pub async fn arm_open_lfg_refresh(
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "UPDATE lfg_posts SET close_refresh_pending = TRUE
+        "UPDATE lfg_posts
+         SET close_refresh_pending = TRUE,
+             close_refresh_next_at = NULL
          WHERE guild_id = $1 AND id = $2 AND status = 'open' AND message_id IS NOT NULL",
     )
     .bind(guild_id)

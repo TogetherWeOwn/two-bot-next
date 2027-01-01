@@ -585,3 +585,47 @@ async fn malformed_recovery_edit_retries_and_closes_when_deleted() {
     assert!(!pending);
     f.finish().await;
 }
+
+/// If the runtime lock is held (e.g. by a concurrent deletion) when recovery binds an open
+/// post, the delayed verification intent avoids an extra edit on the immediate next tick
+/// yet still verifies and closes the deleted post once the delay elapses.
+#[tokio::test]
+async fn locked_recovery_still_verifies_and_closes_deleted_open_post_after_delay() {
+    let f = Fixture::new().await;
+    let post = f.lose(CHANNEL, 0, 1_000, 0, FAR).await;
+    let mut holder = f.db.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("lfg-runtime:{GUILD}:{}", post.id))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    f.sweep(20).await;
+    assert_eq!(f.saved(&post).await, open(&post));
+    holder.rollback().await.unwrap();
+
+    *f.discord.edit.lock().unwrap() = Some(ScriptedResponse::json(
+        404,
+        json!({"code": 10008, "message": "Unknown Message"}),
+    ));
+    f.sweep(21).await;
+    assert_eq!(
+        f.saved(&post).await,
+        open(&post),
+        "delayed verification does not issue an immediate extra edit at +1 min"
+    );
+
+    f.sweep(25).await;
+    assert_eq!(
+        f.saved(&post).await,
+        (LfgStatus::Closed, Some(post.message.clone()))
+    );
+    let pending: bool =
+        sqlx::query_scalar("SELECT close_refresh_pending FROM lfg_posts WHERE id = $1")
+            .bind(&post.id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert!(!pending);
+    f.finish().await;
+}

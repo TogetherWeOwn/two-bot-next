@@ -924,7 +924,14 @@ impl LfgInteractions {
             // worker finds counts, whatever another one does at the same time.
             let again = match look {
                 Some(Look::Found(found)) => {
-                    store::save_lfg_message_id(&self.pool, guild_id, id, &found.id).await?;
+                    store::save_recovered_lfg_message_id(
+                        &self.pool,
+                        guild_id,
+                        id,
+                        &found.id,
+                        now.saturating_add(LFG_ORPHAN_AGE),
+                    )
+                    .await?;
                     None
                 }
                 Some(Look::Absent) => None,
