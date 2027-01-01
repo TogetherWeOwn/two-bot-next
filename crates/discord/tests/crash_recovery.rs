@@ -795,7 +795,8 @@ fn go_live(process: Process) -> Work<'static, ()> {
         let stream = StreamOnline {
             broadcaster_user_id: "1234".into(),
             broadcaster_login: "fixture".into(),
-            started_at: "2026-12-22T00:00:00Z".into(),
+            started_at: two_bot_core::temporal::Moment::parse("2026-12-22T00:00:00Z")
+                .expect("stream start"),
         };
         deliver_go_live(&process.pool, &executor(&process), &config, &stream).await;
     })
