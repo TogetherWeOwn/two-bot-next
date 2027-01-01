@@ -780,6 +780,36 @@ async fn clean_restart_resumes_then_asks_for_a_snapshot() {
     restart(Stop::Clean, None, true).await;
 }
 
+/// If Discord refuses the planned IDENTIFY after an accepted cold RESUME, the
+/// voluntarily abandoned session must not be reported as refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_resume_snapshot_identify_refusal_is_not_reported_as_lost() {
+    if ran_alone() {
+        return;
+    }
+    let (db, discord) = (TestDb::new().await, Discord::new().await);
+    let handler = Handler::new(&discord, HANDLER, false);
+    let bot = Bot::start(&db.store, &handler).await;
+    bot.connected().await;
+    discord.press(1..=1);
+    handler.wait_for(1).await;
+    assert_eq!(bot.stop().await, Ok(()));
+    assert_reported(None);
+
+    discord.world.lock().unwrap().refuse_identifies = 1;
+    let handler = Handler::new(&discord, HANDLER, true);
+    let bot = Bot::start(&db.store, &handler).await;
+    discord.accepted(4).await;
+    bot.connected().await;
+    discord.press(FRESH..=FRESH);
+    handler.wait_for(FRESH).await;
+    assert_eq!(bot.stop().await, Ok(()));
+    let opened = discord.see(|world| world.opened.iter().map(|open| open.0).collect::<Vec<_>>());
+    assert_eq!(opened, [2, 6, 2, 2]);
+    assert_reported(None);
+    db.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stuck_handler_then_resume() {
     restart(Stop::Stuck, None, false).await;
