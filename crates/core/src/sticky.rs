@@ -804,13 +804,28 @@ pub mod store {
         if saved.as_deref() == Some(message_id) {
             return Ok(UnconfirmedPost::IsSticky);
         }
+        let already_not_saved = claim.as_deref().is_some_and(|c| {
+            c.starts_with("orphans ") && c.split(' ').any(|tok| tok == message_id)
+        });
+        let lost_its_claim = !already_not_saved && claim.as_deref() != Some(claim_token);
+        let orphan_token = if lost_its_claim {
+            format!("repost:{message_id}")
+        } else {
+            message_id.to_owned()
+        };
         let above_the_sticky =
             saved.and_then(|id| id.parse::<u64>().ok()) > message_id.parse().ok();
         sqlx::query(
             "UPDATE sticky_messages SET delivery_uncertain = TRUE, claimed_at = NULL,
                claim_token = CASE
-                 WHEN claim_token LIKE 'orphans %' THEN claim_token || ' ' || $4
-                 WHEN claim_token IS NULL OR claimed_at IS NOT NULL THEN 'orphans ' || $4
+                 WHEN claim_token LIKE 'orphans %' THEN
+                   CASE
+                     WHEN $4 = ANY(string_to_array(claim_token, ' '))
+                       OR ('repost:' || $4) = ANY(string_to_array(claim_token, ' '))
+                     THEN claim_token
+                     ELSE claim_token || ' ' || $6
+                   END
+                 WHEN claim_token IS NULL OR claimed_at IS NOT NULL THEN 'orphans ' || $6
                END
               WHERE guild_id = $1 AND channel_id = $2
                 AND (claim_token = $3
@@ -822,6 +837,7 @@ pub mod store {
         .bind(claim_token)
         .bind(message_id)
         .bind(above_the_sticky)
+        .bind(&orphan_token)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -834,10 +850,10 @@ pub mod store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(if claim.as_deref() == Some(claim_token) {
-            UnconfirmedPost::NotSaved
-        } else {
+        Ok(if lost_its_claim {
             UnconfirmedPost::LostItsClaim
+        } else {
+            UnconfirmedPost::NotSaved
         })
     }
 

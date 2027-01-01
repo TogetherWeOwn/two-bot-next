@@ -2963,12 +2963,58 @@ impl CommandRuntime {
                     return ActivityOutcome::Held;
                 };
                 let posted_at = now_millis_for_test();
+                #[derive(Clone, Copy)]
+                enum SettlementHandoff {
+                    Waiting,
+                    CallerGone,
+                    Settled(bool),
+                }
+                struct SettlementGuard {
+                    handoff: Arc<Mutex<SettlementHandoff>>,
+                    runtime: Arc<CommandRuntime>,
+                    channel_id: String,
+                    message_id: String,
+                    armed: bool,
+                }
+                impl Drop for SettlementGuard {
+                    fn drop(&mut self) {
+                        if !self.armed {
+                            return;
+                        }
+                        let mut state = self
+                            .handoff
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match *state {
+                            SettlementHandoff::Settled(true) => {
+                                *state = SettlementHandoff::CallerGone;
+                                drop(state);
+                                self.runtime
+                                    .sticky_cleaned_up(&self.channel_id, &self.message_id);
+                            }
+                            SettlementHandoff::Waiting => {
+                                *state = SettlementHandoff::CallerGone;
+                            }
+                            SettlementHandoff::Settled(false) | SettlementHandoff::CallerGone => {}
+                        }
+                    }
+                }
+                let handoff = Arc::new(Mutex::new(SettlementHandoff::Waiting));
+                let mut guard = SettlementGuard {
+                    handoff: Arc::clone(&handoff),
+                    runtime: Arc::clone(&runtime),
+                    channel_id: channel_id.clone(),
+                    message_id: message_id.clone(),
+                    armed: true,
+                };
                 let settlement = {
                     let mut tasks = self.tasks.lock().expect("command task scope");
                     if tasks.stopped {
+                        guard.armed = false;
                         return ActivityOutcome::Held;
                     }
                     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                    let task_handoff = Arc::clone(&handoff);
                     let task = tokio::spawn(async move {
                         let (outcome, lost) = runtime
                             .finish_sticky_post(
@@ -2979,8 +3025,22 @@ impl CommandRuntime {
                                 grant.previous_message_id,
                             )
                             .await;
-                        if done_tx.send((outcome, lost)).is_err() && lost {
+                        let caller_gone = {
+                            let mut state = task_handoff
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            match *state {
+                                SettlementHandoff::CallerGone => true,
+                                _ => {
+                                    *state = SettlementHandoff::Settled(lost);
+                                    false
+                                }
+                            }
+                        };
+                        if caller_gone && lost {
                             runtime.sticky_cleaned_up(&channel_id, &message_id);
+                        } else {
+                            let _ = done_tx.send(outcome);
                         }
                     });
                     tasks.sticky_tasks.retain(|task| !task.is_finished());
@@ -2988,11 +3048,26 @@ impl CommandRuntime {
                     done_rx
                 };
                 // Dropping the receiver leaves the receipt with the task until gateway shutdown.
-                match tokio::time::timeout(Duration::from_secs(15), settlement).await {
-                    Ok(Ok((outcome, lost))) => {
-                        lost_its_claim = lost;
-                        outcome
+                let waited = tokio::time::timeout(Duration::from_secs(15), settlement).await;
+                guard.armed = false;
+                let settled = {
+                    let mut state = handoff
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match *state {
+                        SettlementHandoff::Settled(lost) => Some(lost),
+                        SettlementHandoff::Waiting => {
+                            *state = SettlementHandoff::CallerGone;
+                            None
+                        }
+                        SettlementHandoff::CallerGone => None,
                     }
+                };
+                if let Some(lost) = settled {
+                    lost_its_claim = lost;
+                }
+                match waited {
+                    Ok(Ok(outcome)) => outcome,
                     Ok(Err(_)) => {
                         warn!("sticky settlement stopped");
                         ActivityOutcome::Held

@@ -202,27 +202,49 @@ pub async fn release_sticky_post(
 ///
 /// The bot can delete in this channel, so what Discord refused there is tried again. Returns
 /// whether the audit log says that this message was left behind.
+/// Outcome of removing a tracked old sticky message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupFinished {
+    /// True if the row had already failed an earlier delete attempt.
+    pub was_left_behind: bool,
+    /// True if this orphan came from a post that lost its claim (e.g. text changed
+    /// during the POST) rather than a refused save, so the channel should repost.
+    pub lost_claim: bool,
+}
+
 pub async fn finish_sticky_cleanup(
     pool: &Pool<Postgres>,
     guild_id: &str,
     gone: &GoneSticky,
-) -> Result<bool, sqlx::Error> {
+) -> Result<CleanupFinished, sqlx::Error> {
     let mut tx = pool.begin().await?;
     // The sticky comes first, as in every other statement that needs both tables.
-    sqlx::query(
-        "UPDATE sticky_messages SET
-           claim_token = NULLIF(array_to_string(
-             array_remove(string_to_array(claim_token, ' '), $3), ' '), 'orphans'),
-           delivery_uncertain =
-             array_remove(string_to_array(claim_token, ' '), $3) <> ARRAY['orphans']
-          WHERE guild_id = $1 AND channel_id = $2 AND claim_token LIKE 'orphans %'",
+    let lost_claim: bool = sqlx::query_scalar(
+        "WITH before AS (
+           SELECT claim_token FROM sticky_messages
+            WHERE guild_id = $1 AND channel_id = $2 AND claim_token LIKE 'orphans %'
+            FOR UPDATE
+         ), updated AS (
+           UPDATE sticky_messages SET
+             claim_token = NULLIF(array_to_string(
+               array_remove(array_remove(string_to_array(claim_token, ' '), $3), 'repost:' || $3),
+               ' '), 'orphans'),
+             delivery_uncertain =
+               array_remove(array_remove(string_to_array(claim_token, ' '), $3), 'repost:' || $3)
+                 <> ARRAY['orphans']
+            WHERE guild_id = $1 AND channel_id = $2 AND claim_token LIKE 'orphans %'
+         )
+         SELECT EXISTS (
+           SELECT FROM before
+            WHERE ('repost:' || $3) = ANY(string_to_array(claim_token, ' '))
+         )",
     )
     .bind(guild_id)
     .bind(&gone.channel_id)
     .bind(&gone.message_id)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-    let was_left_behind = sqlx::query_scalar(
+    let was_left_behind: bool = sqlx::query_scalar(
         "WITH gone AS (
            DELETE FROM sticky_old_messages WHERE channel_id = $1 AND message_id = $2
            RETURNING state
@@ -238,7 +260,10 @@ pub async fn finish_sticky_cleanup(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(was_left_behind)
+    Ok(CleanupFinished {
+        was_left_behind,
+        lost_claim,
+    })
 }
 
 /// Queue a scheduled message to be posted again at `next_run_at_iso`. Returns `false`

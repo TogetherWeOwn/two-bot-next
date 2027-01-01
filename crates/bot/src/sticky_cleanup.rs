@@ -139,20 +139,22 @@ impl StickyCleanup {
         tried
     }
 
-    /// Note what a try to delete a kept message brought. `Ok(None)` means that it is gone.
+    /// Note what a try to delete a kept message brought. `Ok(Ok(lost_claim))` means it is gone,
+    /// and `lost_claim` indicates whether deleting this orphan should trigger a repost.
     async fn settle(
         &self,
         channel_id: &str,
         message_id: &str,
         tried: &Result<GoneSticky, DiscordError>,
-    ) -> Result<Option<CleanupFailure>, sqlx::Error> {
+    ) -> Result<Result<bool, CleanupFailure>, sqlx::Error> {
         let error = match tried {
             Ok(gone) => {
-                if finish_sticky_cleanup(&self.pool, &self.guild_id, gone).await? {
+                let finished = finish_sticky_cleanup(&self.pool, &self.guild_id, gone).await?;
+                if finished.was_left_behind {
                     self.audit(channel_id, StickyAuditOutcome::Ok, message_id)
                         .await;
                 }
-                return Ok(None);
+                return Ok(Ok(finished.lost_claim));
             }
             Err(error) => error,
         };
@@ -172,7 +174,7 @@ impl StickyCleanup {
             self.audit(channel_id, outcome, &format!("{message_id} {cause}"))
                 .await;
         }
-        Ok(Some(failure))
+        Ok(Err(failure))
     }
 
     async fn audit(&self, channel_id: &str, outcome: StickyAuditOutcome, reason: &str) {
@@ -231,12 +233,12 @@ impl StickyCleanup {
             let settled = self
                 .settle(&old.channel_id, &old.message_id, &tried)
                 .await?;
-            if settled.is_none() {
+            if settled == Ok(true) {
                 if let Some(runtime) = runtime.upgrade() {
                     runtime.sticky_cleaned_up(&old.channel_id, &old.message_id);
                 }
             }
-            if settled == Some(CleanupFailure::NotTaken) {
+            if settled == Err(CleanupFailure::NotTaken) {
                 // The lane is closed for every other message too.
                 tokio::time::sleep(lane_pause).await;
                 lane_pause = LANE_PAUSE.1.min(lane_pause * 2);

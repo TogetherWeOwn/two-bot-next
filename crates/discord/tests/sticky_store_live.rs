@@ -612,10 +612,10 @@ async fn sticky_live_lock_ends_with_the_last_unwanted_post() {
     unwanted("11", "first").await;
     unwanted("12", "second").await;
     assert!(!claim("early").await);
-    end(&second).await;
-    end(&second).await;
+    assert!(end(&second).await.lost_claim);
+    assert!(!end(&second).await.lost_claim);
     assert!(!claim("early").await, "the first post is still there");
-    end(&first).await;
+    assert!(!end(&first).await.lost_claim);
 
     assert!(claim("newer").await);
     end(&first).await;
