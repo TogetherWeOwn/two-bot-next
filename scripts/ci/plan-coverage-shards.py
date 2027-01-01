@@ -10,15 +10,45 @@ unknown paths) widens to the full set with ``widened: true``. ``main``
 always exits 0 on planning inputs; only output write failures exit 1.
 """
 
+from __future__ import annotations
+
 import argparse
+from collections.abc import Mapping, Sequence
 import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import TypedDict, TypeGuard
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from script_intake import (
+    JsonObject,
+    JsonValue,
+    expect_object,
+    has_field,
+    optional_value,
+    parse_json,
+)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 
-ALL_CRATES = [
+
+class _LegDef(TypedDict):
+    id: str
+    command: str
+    crates: list[str]
+
+
+class _PlanResult(TypedDict, total=False):
+    legs: list[str]
+    shards: list[list[str]]
+    widened: bool
+    reason: str
+    execution: list[list[str]]
+
+
+ALL_CRATES: list[str] = [
     "two-bot-core",
     "two-bot-discord",
     "two-bot",
@@ -28,7 +58,7 @@ ALL_CRATES = [
     "two-bot-next",
 ]
 
-FULL_LEGS = [
+FULL_LEGS: list[_LegDef] = [
     {
         "id": "sweep-nonignored",
         "command": (
@@ -287,7 +317,7 @@ _PLANNER_FILES = frozenset(
 )
 
 
-def classify_path(path):
+def classify_path(path: str | Path) -> str:
     text = str(path)
     if text in ("Cargo.lock", "Cargo.toml"):
         return "widen"
@@ -312,7 +342,7 @@ def classify_path(path):
     return "unknown"
 
 
-def crate_for_path(path):
+def crate_for_path(path: str | Path) -> str | None:
     text = str(path)
     if text.endswith("build.rs") or "/migrations/" in text:
         return None
@@ -326,47 +356,50 @@ def crate_for_path(path):
     return None
 
 
-def reverse_deps_from_metadata(metadata):
-    if not isinstance(metadata, dict):
-        raise ValueError("cargo metadata must be an object")
-    packages = metadata.get("packages")
-    resolve = metadata.get("resolve")
-    if not isinstance(packages, list) or not isinstance(resolve, dict):
+def reverse_deps_from_metadata(metadata: object) -> dict[str, set[str]]:
+    try:
+        meta = expect_object(metadata, label="cargo metadata")
+    except ValueError as exc:
+        raise ValueError("cargo metadata must be an object") from exc
+    packages = optional_value(meta, "packages")
+    resolve = optional_value(meta, "resolve")
+    if not isinstance(packages, list) or not isinstance(resolve, JsonObject):
         raise ValueError("cargo metadata missing packages/resolve")
-    nodes = resolve.get("nodes")
+    nodes = optional_value(resolve, "nodes")
     if not isinstance(nodes, list) or not nodes:
         raise ValueError("cargo metadata missing resolve.nodes")
-    package_names = set()
-    id_to_name = {}
+    package_names: set[str] = set()
+    id_to_name: dict[str, str] = {}
     for pkg in packages:
-        if not isinstance(pkg, dict) or "name" not in pkg:
+        if not isinstance(pkg, JsonObject) or not has_field(pkg, "name"):
             raise ValueError("cargo metadata package missing name")
-        name = pkg["name"]
+        name = optional_value(pkg, "name")
         if not isinstance(name, str) or not name:
             raise ValueError("cargo metadata package name must be a string")
         package_names.add(name)
-        pkg_id = pkg.get("id")
+        pkg_id = optional_value(pkg, "id")
         if isinstance(pkg_id, str) and pkg_id:
             id_to_name[pkg_id] = name
     if not package_names:
         raise ValueError("cargo metadata has no packages")
-    workspace_names = set(package_names)
-    members = metadata.get("workspace_members")
+    workspace_names: set[str] = set(package_names)
+    members = optional_value(meta, "workspace_members")
     if isinstance(members, list) and members:
         workspace_names = set()
         for mid in members:
-            name = id_to_name.get(mid)
-            if isinstance(name, str):
-                workspace_names.add(name)
+            if isinstance(mid, str):
+                resolved_name = id_to_name.get(mid)
+                if resolved_name is not None:
+                    workspace_names.add(resolved_name)
         if not workspace_names:
             raise ValueError("cargo metadata workspace_members unresolvable")
-    reverse = {name: set() for name in workspace_names}
-    resolved_workspace = set()
+    reverse: dict[str, set[str]] = {name: set() for name in workspace_names}
+    resolved_workspace: set[str] = set()
     for node in nodes:
-        if not isinstance(node, dict):
+        if not isinstance(node, JsonObject):
             raise ValueError("cargo metadata node must be an object")
-        node_id = node.get("id")
-        deps = node.get("deps")
+        node_id = optional_value(node, "id")
+        deps = optional_value(node, "deps")
         if not isinstance(node_id, str) or not isinstance(deps, list):
             raise ValueError("cargo metadata node missing id/deps")
         node_name = id_to_name.get(node_id)
@@ -378,14 +411,14 @@ def reverse_deps_from_metadata(metadata):
             continue
         resolved_workspace.add(node_name)
         for dep in deps:
-            if not isinstance(dep, dict):
+            if not isinstance(dep, JsonObject):
                 raise ValueError("cargo metadata dep must be an object")
-            dep_name = None
-            pkg_ref = dep.get("pkg")
+            dep_name: str | None = None
+            pkg_ref = optional_value(dep, "pkg")
             if isinstance(pkg_ref, str):
                 dep_name = id_to_name.get(pkg_ref)
             if dep_name is None:
-                candidate = dep.get("name")
+                candidate = optional_value(dep, "name")
                 if isinstance(candidate, str) and candidate in package_names:
                     dep_name = candidate
             if dep_name is None or dep_name not in workspace_names:
@@ -396,7 +429,7 @@ def reverse_deps_from_metadata(metadata):
     return reverse
 
 
-def _full_plan(shard_count, reason):
+def _full_plan(shard_count: int | str, reason: str) -> _PlanResult:
     legs = [leg["id"] for leg in FULL_LEGS]
     return {
         "legs": legs,
@@ -406,31 +439,33 @@ def _full_plan(shard_count, reason):
     }
 
 
-def _partition(legs, shard_count):
+def _partition(legs: Sequence[str], shard_count: int | str) -> list[list[str]]:
     try:
         count = int(shard_count)
     except (TypeError, ValueError):
         count = 4
     if count < 1:
         count = 1
-    shards = [[] for _ in range(count)]
+    shards: list[list[str]] = [[] for _ in range(count)]
     for idx, leg_id in enumerate(legs):
         shards[idx % count].append(leg_id)
     return shards
 
 
-def partition_token(leg_id, index, count):
+def partition_token(leg_id: str, index: int, count: int) -> str:
     return f"{leg_id}:{index}/{count}"
 
 
-def execution_shards(result, partitions=SWEEP_PARTITIONS):
+def execution_shards(result: _PlanResult, partitions: int = SWEEP_PARTITIONS) -> list[list[str]]:
     count = int(partitions)
     if count < 1:
         raise ValueError("sweep partitions must be at least 1")
-    sweeps = [leg for leg in SWEEP_LEGS if leg in result["legs"]]
-    shards = []
+    result_legs = result.get("legs", [])
+    result_shards = result.get("shards", [])
+    sweeps = [leg for leg in SWEEP_LEGS if leg in result_legs]
+    shards: list[list[str]] = []
     for index in range(count):
-        shard = []
+        shard: list[str] = []
         for position, sweep in enumerate(sweeps):
             part = index if position % 2 == 0 else count - 1 - index
             shard.append(partition_token(sweep, part, count))
@@ -438,14 +473,21 @@ def execution_shards(result, partitions=SWEEP_PARTITIONS):
             shards.append(shard)
     if "sweep-nonignored" in sweeps:
         shards.append([EXTRAS_LEG])
-    for planned in result["shards"]:
+    for planned in result_shards:
         dedicated = [leg for leg in planned if leg not in sweeps]
         if dedicated:
             shards.append(dedicated)
     return shards
 
 
-def plan(changed_files, shard_count, *, event_name, ref, metadata):
+def plan(
+    changed_files: object,
+    shard_count: int | str,
+    *,
+    event_name: str,
+    ref: str,
+    metadata: object,
+) -> _PlanResult:
     try:
         return _plan_inner(
             changed_files,
@@ -458,12 +500,23 @@ def plan(changed_files, shard_count, *, event_name, ref, metadata):
         return _full_plan(shard_count, f"planner error fails closed: {exc}")
 
 
-def _plan_inner(changed_files, shard_count, *, event_name, ref, metadata):
+def _is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _plan_inner(
+    changed_files: object,
+    shard_count: int | str,
+    *,
+    event_name: str,
+    ref: str,
+    metadata: object,
+) -> _PlanResult:
     if event_name == "schedule":
         return _full_plan(shard_count, "schedule always runs the full set")
     if event_name == "push" and ref == "refs/heads/main":
         return _full_plan(shard_count, "push to main always runs the full set")
-    if not isinstance(changed_files, list):
+    if not _is_object_list(changed_files):
         return _full_plan(shard_count, "changed files unreadable; failing closed")
     ordered = sorted(str(p) for p in changed_files)
     wideners = [p for p in ordered if classify_path(p) == "widen"]
@@ -477,7 +530,7 @@ def _plan_inner(changed_files, shard_count, *, event_name, ref, metadata):
         return _full_plan(
             shard_count, f"unknown path fails closed: {unknowns[0]}"
         )
-    changed_crates = set()
+    changed_crates: set[str] = set()
     for path in ordered:
         if classify_path(path) == "crate":
             crate = crate_for_path(path)
@@ -505,7 +558,7 @@ def _plan_inner(changed_files, shard_count, *, event_name, ref, metadata):
             if dependent not in affected:
                 affected.add(dependent)
                 queue.append(dependent)
-    selected = []
+    selected: list[str] = []
     for leg in FULL_LEGS:
         if leg["id"] in ALWAYS_ON_LEGS:
             selected.append(leg["id"])
@@ -522,19 +575,20 @@ def _plan_inner(changed_files, shard_count, *, event_name, ref, metadata):
     }
 
 
-def _changed_from_diff(base_ref, head_ref):
+def _changed_from_diff(base_ref: str, head_ref: str) -> list[str]:
     proc = subprocess.run(
         ["git", "-C", str(ROOT), "diff", "--name-only", base_ref, head_ref],
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git diff exited {proc.returncode}")
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def _metadata_from_cargo():
+def _metadata_from_cargo() -> JsonValue:
     try:
         proc = subprocess.run(
             ["cargo", "metadata", "--format-version", "1"],
@@ -542,18 +596,30 @@ def _metadata_from_cargo():
             capture_output=True,
             text=True,
             timeout=180,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0:
         return None
     try:
-        return json.loads(proc.stdout)
-    except ValueError:
+        return parse_json(proc.stdout)
+    except (ValueError, RecursionError):
         return None
 
 
-def main(argv=None):
+class _CliArgs(argparse.Namespace):
+    base_ref: str = "origin/main"
+    head_ref: str = "HEAD"
+    shards: int = 4
+    sweep_partitions: int = SWEEP_PARTITIONS
+    event: str = "pull_request"
+    ref: str = "refs/pull/1/merge"
+    output: str | None = None
+    full: bool = False
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-ref", default="origin/main")
     parser.add_argument("--head-ref", default="HEAD")
@@ -566,7 +632,7 @@ def main(argv=None):
     parser.add_argument("--output")
     parser.add_argument("--full", action="store_true",
                         help="run every leg (a ready PR head or another full-suite run)")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv, namespace=_CliArgs())
     if args.sweep_partitions < 1:
         parser.error("--sweep-partitions must be at least 1")
     result = _plan_from_args(args)
@@ -574,7 +640,7 @@ def main(argv=None):
     return _write_output(args.output, result)
 
 
-def _plan_from_args(args):
+def _plan_from_args(args: _CliArgs) -> _PlanResult:
     if args.full:
         return _full_plan(args.shards, "full-suite run (ready PR head) runs the full set")
     try:
@@ -591,7 +657,7 @@ def _plan_from_args(args):
     )
 
 
-def _write_output(output, result):
+def _write_output(output: str | None, result: Mapping[str, object]) -> int:
     text = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if not output:
         sys.stdout.write(text)

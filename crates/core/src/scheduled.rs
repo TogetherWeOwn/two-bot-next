@@ -15,8 +15,9 @@
 //!   refused with the same "no unique match" reply.
 //! - `/schedule-list`: rows ordered by `next_run_at`.
 //! - Ticker: 15 s poll, `next_run_at` is the queue, one occurrence claimed at
-//!   a time with a 60 s lease, at most 10 attempts per tick, recurring rows
-//!   advance from the run time (no catch-up burst), one-shot rows disable.
+//!   a time with a 60 s lease, at most 10 attempts per tick, one-shot rows
+//!   disable. Unlike legacy, recurring rows keep their scheduled times and skip
+//!   missed ones ([`advance_next_run_ms`]).
 //!
 //! The interaction router (TOG-10075) and the REST executor (TOG-10076) have
 //! not landed yet, so this module exposes outcome enums
@@ -29,6 +30,8 @@
 //! Staging gate: these shapes publish only while `TWO_AUTOMATIONS=1`
 //! ([`FeatureGates`](crate::feature_commands::FeatureGates)); the boot adapter
 //! enforces the guild fence, same posture as the other S4 slices.
+
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 /// Slash `in-minutes` bounds (parity §1 #17).
 pub const IN_MINUTES_MIN: i64 = 1;
@@ -185,14 +188,12 @@ fn find_invite_host(text: &str) -> Option<(usize, usize, usize)> {
             return None;
         }
         HOSTS.iter().find_map(|(needle, len, dot)| {
-            if bytes.len() - pos < *len {
-                return None;
-            }
-            let matches = needle.iter().enumerate().all(|(i, b)| {
+            let window = bytes.get(pos..pos + *len)?;
+            let matches = needle.iter().zip(window).all(|(b, actual)| {
                 if *b == b'.' || *b == b'/' {
-                    bytes[pos + i] == *b
+                    *actual == *b
                 } else {
-                    bytes[pos + i].eq_ignore_ascii_case(b)
+                    actual.eq_ignore_ascii_case(b)
                 }
             });
             matches.then_some((pos, *len, *dot))
@@ -250,11 +251,21 @@ pub fn next_run_at_ms(now_ms: u64, delay_minutes: i64) -> u64 {
     now_ms.saturating_add(delay_minutes as u64 * 60_000)
 }
 
-/// Advance a recurring row from the run time, so a bot that was down for an
-/// hour does not fire a burst of catch-up posts (legacy `markScheduledRun`).
+/// Next due time of a recurring row that was scheduled for `slot_ms` and ran at
+/// `ran_at_ms`: the scheduled time nearest to one interval after the run. A late
+/// run never moves later posts, and missed ones are skipped, not caught up. The
+/// next post is always more than half an interval away, so an outage that ends
+/// just before a scheduled time does not post twice in a row.
+/// Returns None for intervals outside the store's supported range.
 #[must_use]
-pub fn advance_next_run_ms(ran_at_ms: u64, interval_seconds: i64) -> u64 {
-    ran_at_ms.saturating_add(interval_seconds as u64 * 1_000)
+pub fn advance_next_run_ms(slot_ms: u64, ran_at_ms: u64, interval_seconds: i64) -> Option<u64> {
+    if !(INTERVAL_SECONDS_MIN..=INTERVAL_SECONDS_MAX).contains(&interval_seconds) {
+        return None;
+    }
+    let interval = interval_seconds as u64 * 1_000;
+    let late = ran_at_ms.saturating_sub(slot_ms);
+    let slots = late.saturating_add(interval / 2) / interval + 1;
+    Some(slot_ms.saturating_add(slots.saturating_mul(interval)))
 }
 
 /// Park a claimed occurrence this far in the future (legacy `leaseUntil`).
@@ -332,20 +343,25 @@ pub fn parse_iso_ms(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     let millis: u64 = match b.len() {
         20 => {
-            if b[19] != b'Z' {
+            if b.get(19) != Some(&b'Z') {
                 return None;
             }
             0
         }
         24 => {
-            if b[19] != b'.' || b[23] != b'Z' {
+            if b.get(19) != Some(&b'.') || b.get(23) != Some(&b'Z') {
                 return None;
             }
-            s[20..23].parse().ok()?
+            s.get(20..23)?.parse().ok()?
         }
         _ => return None,
     };
-    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+    if b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || b.get(10) != Some(&b'T')
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+    {
         return None;
     }
     let year: i64 = s[0..4].parse().ok()?;
@@ -368,13 +384,19 @@ pub fn parse_iso_ms(s: &str) -> Option<u64> {
     Some(secs * 1_000 + millis)
 }
 
-/// Advance a recurring row's `next_run_at` from the run instant (legacy
-/// `markScheduledRun`: `new Date(Date.parse(ranAt) + interval * 1000)`).
-/// `None` when the run instant does not parse — the store surfaces that as a
-/// corrupt-row error rather than silently keeping the old time.
+/// [`advance_next_run_ms`] over the stored text. `None` when the run instant
+/// does not parse or the interval is invalid. The store reports a corrupt row.
+/// A hand-edited slot that does not parse counts
+/// from the run instead: failing here would post and delete it on every tick.
 #[must_use]
-pub fn advance_next_run_iso(ran_at_iso: &str, interval_seconds: i64) -> Option<String> {
-    parse_iso_ms(ran_at_iso).map(|ms| format_iso_ms(advance_next_run_ms(ms, interval_seconds)))
+pub fn advance_next_run_iso(
+    slot_iso: &str,
+    ran_at_iso: &str,
+    interval_seconds: i64,
+) -> Option<String> {
+    let ran_at = parse_iso_ms(ran_at_iso)?;
+    let slot = parse_iso_ms(slot_iso).unwrap_or(ran_at);
+    advance_next_run_ms(slot, ran_at, interval_seconds).map(format_iso_ms)
 }
 
 /// Whether a post failure is worth a bounded retry (legacy
@@ -583,8 +605,8 @@ pub fn schedule_list_pages(lines: &[String]) -> Vec<String> {
         let rows_budget = SCHEDULE_LIST_MESSAGE_LIMIT.saturating_sub(overhead);
         let packed = pack_schedule_rows(lines, rows_budget);
         if packed.len() == total_guess {
-            if packed.len() == 1 {
-                return vec![packed[0]
+            if let [single] = packed.as_slice() {
+                return vec![single
                     .iter()
                     .map(|s| (*s).as_str())
                     .collect::<Vec<_>>()
@@ -686,8 +708,8 @@ pub fn schedule_list_pages_global(lines: &[String], page_offset: i64) -> Vec<Str
         let rows_budget = SCHEDULE_LIST_MESSAGE_LIMIT.saturating_sub(overhead);
         let packed = pack_schedule_rows(lines, rows_budget);
         if packed.len() == total_guess {
-            if packed.len() == 1 {
-                return vec![packed[0]
+            if let [single] = packed.as_slice() {
+                return vec![single
                     .iter()
                     .map(|s| (*s).as_str())
                     .collect::<Vec<_>>()
@@ -726,30 +748,39 @@ pub fn schedule_list_page(lines: &[String], page: i64) -> String {
     if page > total {
         return schedule_list_page_out_of_range_text(page, total);
     }
-    pages[(page - 1) as usize].clone()
+    let Some(entry) = usize::try_from(page - 1)
+        .ok()
+        .and_then(|idx| pages.get(idx))
+    else {
+        return schedule_list_page_out_of_range_text(page, total);
+    };
+    entry.clone()
 }
 
 /// Greedily pack row lines into page buckets whose joined (`\n`) UTF-16
 /// length fits `rows_budget`. A single row always fits on its own page (rows
 /// are bounded far below the message ceiling); rows are never split.
 fn pack_schedule_rows(lines: &[String], rows_budget: usize) -> Vec<Vec<&String>> {
-    let mut pages: Vec<Vec<&String>> = vec![Vec::new()];
+    let mut pages: Vec<Vec<&String>> = Vec::new();
+    let mut current: Vec<&String> = Vec::new();
     let mut current_len: usize = 0;
     for line in lines {
         let line_len = crate::message_safety::text_len(line);
-        let add = if pages.last().expect("at least one page").is_empty() {
+        let add = if current.is_empty() {
             line_len
         } else {
             1 + line_len
         };
-        if current_len + add > rows_budget && !pages.last().expect("at least one page").is_empty() {
-            pages.push(vec![line]);
+        if current_len + add > rows_budget && !current.is_empty() {
+            pages.push(std::mem::take(&mut current));
+            current.push(line);
             current_len = line_len;
         } else {
-            pages.last_mut().expect("at least one page").push(line);
+            current.push(line);
             current_len += add;
         }
     }
+    pages.push(current);
     pages
 }
 

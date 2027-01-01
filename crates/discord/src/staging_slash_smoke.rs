@@ -184,8 +184,8 @@ fn validate(config: &SmokeConfig<'_>) -> Result<(u64, u64), Refusal> {
         return Err(Refusal::InvalidTimeout);
     }
     Ok((
-        application.parse().expect("canonical staging application"),
-        guild.parse().expect("canonical staging guild"),
+        application.parse().map_err(|_| Refusal::WrongApplication)?,
+        guild.parse().map_err(|_| Refusal::WrongGuild)?,
     ))
 }
 

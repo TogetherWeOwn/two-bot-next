@@ -153,10 +153,15 @@ fn select_sql(table: &TableMapping, source: bool) -> Result<String, MappingError
                 .columns
                 .iter()
                 .position(|c| &c.source == key)
-                .expect("validated key");
-            format!("c{index} COLLATE \"C\"")
+                .ok_or_else(|| {
+                    MappingError::Invalid(format!(
+                        "key {key} is missing from columns for table {}",
+                        table.source
+                    ))
+                })?;
+            Ok(format!("c{index} COLLATE \"C\""))
         })
-        .collect::<Vec<_>>()
+        .collect::<Result<Vec<_>, MappingError>>()?
         .join(", ");
     Ok(format!(
         "SELECT * FROM (SELECT {} FROM {}) AS normalized ORDER BY {ordering}",
@@ -186,9 +191,14 @@ async fn inventory(
                 .columns
                 .iter()
                 .position(|c| &c.source == key)
-                .expect("validated key")
+                .ok_or_else(|| {
+                    MappingError::Invalid(format!(
+                        "key {key} is missing from columns for table {}",
+                        table.source
+                    ))
+                })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, MappingError>>()?;
     let mut keys = BTreeSet::new();
     let mut rows = 0;
     let mut hashes: Vec<Sha256> = table.columns.iter().map(|_| Sha256::new()).collect();

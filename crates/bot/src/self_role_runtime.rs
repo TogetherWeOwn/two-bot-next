@@ -845,6 +845,13 @@ impl SelfRoleRuntime {
         if let Some(lane) = &prepared.panel {
             release_lane_or_warn(&self.store, lane, &prepared.audit.event_id).await;
         }
+        if prepared.event.exchange_pending
+            && prepared.event.event_id.starts_with("reaction:gateway:")
+        {
+            if let Err(error) = store_io(self.store.park_pending_reaction(&prepared.event)).await {
+                warn!(?error, "pending reaction will wait for lease expiry");
+            }
+        }
     }
 
     /// Hand stale work to a freshly claimed terminal evidence owner and a new
@@ -1223,7 +1230,13 @@ impl SelfRoleRuntime {
         {
             return Ok(Admission::Ignored);
         }
-        let audit = SelfRoleAudit {
+        let audit = Self::request_audit(request, panel);
+        self.prepare_audit(audit, panel, Some(request.selection.clone()), revision)
+            .await
+    }
+
+    fn request_audit(request: &SelfRoleRequest, panel: &SelfRolePanel) -> SelfRoleAudit {
+        SelfRoleAudit {
             event_id: request.event_id.clone(),
             event_order: Some(request.event_order.clone()),
             guild_id: request.guild_id.clone(),
@@ -1246,9 +1259,25 @@ impl SelfRoleRuntime {
             effects: AuditEffects::default(),
             desired_role_ids: vec![],
             pre_mutation_role_ids: vec![],
-        };
-        self.prepare_audit(audit, panel, Some(request.selection.clone()), revision)
-            .await
+        }
+    }
+
+    pub async fn enqueue_reaction(
+        &self,
+        request: &SelfRoleRequest,
+        panel: &SelfRolePanel,
+        revision: i64,
+        dry_run: bool,
+        replaced: Option<&str>,
+    ) -> Result<Option<String>, RuntimeError> {
+        store_io(self.store.enqueue_reaction(
+            &Self::request_audit(request, panel),
+            revision,
+            panel.exclusive,
+            dry_run,
+            replaced,
+        ))
+        .await
     }
 
     /// Recovery is driven by durable discovery, not a retained gateway payload.
@@ -1292,6 +1321,13 @@ impl SelfRoleRuntime {
         panel: &SelfRolePanel,
         limit: usize,
     ) -> Result<Vec<RecoverableAudit>, RuntimeError> {
+        if panel.mode == PanelMode::Reaction && !panel.exclusive {
+            store_io(
+                self.store
+                    .retire_superseded_reactions(&self.guild_id, &panel.id, limit),
+            )
+            .await?;
+        }
         store_io(self.store.recoverable_audits(
             &self.guild_id,
             &panel.id,
@@ -1323,7 +1359,10 @@ impl SelfRoleRuntime {
         };
         let selection = match selection {
             Some(selection) => selection,
-            None if !event.intent_initialized => {
+            None if !event.intent_initialized
+                && !(audit.source == PanelMode::Reaction
+                    && audit.event_id.starts_with("reaction:gateway:")) =>
+            {
                 return self
                     .reject(audit, &event, None, "interrupted_before_intent")
                     .await;
@@ -1582,7 +1621,7 @@ fn recovery_selection(
     event: &EventClaim,
     panel: &SelfRolePanel,
 ) -> Result<Selection, RuntimeError> {
-    if !event.intent_initialized || audit.source != panel.mode {
+    if audit.source != panel.mode {
         return Err(RuntimeError::InvalidSnapshot);
     }
     let offered: Vec<_> = panel.options.iter().map(|o| &o.role_id).collect();

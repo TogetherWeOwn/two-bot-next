@@ -412,6 +412,10 @@ struct InFlightRest {
 impl InFlightRest {
     fn begin(slots: &Arc<Mutex<Self>>) -> InFlightGuard {
         let (id, slots) = {
+            #[expect(
+                clippy::expect_used,
+                reason = "in-flight REST slot map critical sections perform only infallible counter and map updates"
+            )]
             let mut inner = slots.lock().expect("in-flight lock");
             inner.next_id += 1;
             let id = inner.next_id;
@@ -567,6 +571,10 @@ impl RoomHttp {
             if self.unauthorized.load(Ordering::Relaxed) {
                 return Err(RoomHttpError::Unauthorized);
             }
+            #[expect(
+                clippy::expect_used,
+                reason = "global backoff timestamp critical sections only read or max Option<Instant>"
+            )]
             let until = *self.global_not_before.lock().expect("global backoff lock");
             match until {
                 Some(until) if until > Instant::now() => {
@@ -665,6 +673,10 @@ impl RoomHttp {
                     let until = Instant::now()
                         .checked_add(Duration::from_millis(*retry_after_ms))
                         .ok_or(RoomHttpError::InvalidRequest)?;
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "global backoff timestamp critical sections only read or max Option<Instant>"
+                    )]
                     let mut stored = self.global_not_before.lock().expect("global backoff lock");
                     *stored = Some(stored.map_or(until, |previous| previous.max(until)));
                 }

@@ -196,6 +196,15 @@ fn voice_urls_stay_on_discord_media() {
     // Discord's documented form carries its own port.
     let url = endpoint::voice_url("sweetwater-12345.discord.media:2048").unwrap();
     assert_eq!(url, "wss://sweetwater-12345.discord.media:2048/?v=8");
+    // The current form adds the voice channel ID.
+    for (port, authority) in [
+        ("443", "c-1.discord.media"),
+        ("2048", "c-1.discord.media:2048"),
+    ] {
+        let url = endpoint::voice_url(&format!("c-1.discord.media:{port}/123456789012345678"));
+        let expected = format!("wss://{authority}/123456789012345678/?v=8");
+        assert_eq!(url.unwrap(), expected);
+    }
     let local = endpoint::voice_url("127.0.0.1:9").unwrap();
     assert_eq!(local, "ws://127.0.0.1:9/?v=8");
     for host in [
@@ -210,6 +219,23 @@ fn voice_urls_stay_on_discord_media() {
         "c-1.discord.media:65536",
         "c-1.discord.media:443:443",
         "c-1.discord.media:443/x",
+        "c-1.discord.media:443/",
+        "c-1.discord.media:443/0",
+        "c-1.discord.media:443/0123456789012345678",
+        "c-1.discord.media:443/+123456789012345678",
+        "c-1.discord.media:443/18446744073709551616",
+        "c-1.discord.media:443//123456789012345678",
+        "c-1.discord.media:443/123456789012345678/",
+        "c-1.discord.media:443/123456789012345678/1",
+        "c-1.discord.media:443/../123456789012345678",
+        "c-1.discord.media:443/123456789012345678?v=4",
+        "c-1.discord.media:443/123456789012345678#x",
+        "c-1.discord.media:443/%31",
+        "c-1.discord.media:0/123456789012345678",
+        "c-1.discord.media:/123456789012345678",
+        "c-1.discord.media/123456789012345678",
+        "voice.example:443/123456789012345678",
+        "a.b.discord.media:443/123456789012345678",
         "127.0.0.1:9@evil.example",
         "127.0.0.1",
         "C-1.discord.media.",
@@ -319,6 +345,30 @@ async fn voice_session_keys_plays_resumes_and_drains() {
         (stats.close_4017, stats.media_datagrams, stats.unobserved),
         (0, 1, false)
     );
+}
+
+#[tokio::test]
+async fn voice_handshake_and_resume_keep_the_channel_path() {
+    use voice_server::{keyed, Step::*};
+    for (path, requested) in [
+        ("", "/?v=8"),
+        ("/123456789012345678", "/123456789012345678/?v=8"),
+    ] {
+        let script = |ready| {
+            let resume = [
+                Frames(2),
+                Close(4015),
+                Accept,
+                Expect(7),
+                Send(9, Value::Null),
+                Until,
+            ];
+            keyed(ready, resume)
+        };
+        let run = voice_server::play_at(path, script, true).await;
+        assert_eq!(format!("{:?}", run.result), "Ok(1)", "{path}");
+        assert_eq!(run.server.await.unwrap().paths, [requested; 2]);
+    }
 }
 
 #[tokio::test]
