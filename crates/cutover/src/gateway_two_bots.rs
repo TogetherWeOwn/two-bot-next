@@ -14,7 +14,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use time::OffsetDateTime;
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::{GatewaySession, SESSION_MAX_AGE_MS};
-use two_bot_core::{EventType, FunnelEvent};
+use two_bot_core::{parse_iso_millis, EventType, FunnelEvent};
 
 use super::funnel_commit::is_message_milestone;
 use super::{GatewaySessionStore, OLDER};
@@ -203,22 +203,29 @@ impl GatewaySessionStore {
         } else {
             RECEIPT_SKEW_MS
         };
-        sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT FROM events AS stored
+        let matched: Option<(i64, Option<String>, bool)> = sqlx::query_as(
+            "WITH candidates AS (
+                 SELECT id, metadata, occurred_at,
+                        to_timestamp(substring(metadata FROM $9)::double precision / 1000) AS alternate
+                 FROM events
                  WHERE guild_id = $1 AND member_id = $2 AND event_type = 'member_join'
                    AND occurred_at BETWEEN $3::timestamptz - $4 * interval '1 millisecond'
                                        AND $3::timestamptz + $4 * interval '1 millisecond'
-                   AND NOT EXISTS (
+             )
+             SELECT id, metadata, occurred_at <> $3::timestamptz FROM candidates AS stored
+             WHERE alternate = $3::timestamptz OR NOT EXISTS (
                        SELECT FROM events AS leave
                        WHERE guild_id = $1 AND member_id = $2 AND event_type = 'member_leave'
                          AND ((occurred_at > LEAST(stored.occurred_at, $3::timestamptz)
                                AND occurred_at < GREATEST(stored.occurred_at, $3::timestamptz))
                               OR (stored.occurred_at < $3::timestamptz
                                   AND ((strpos(metadata, $6) > 0) = $7 OR strpos(metadata, $8) > 0)
-                                  AND stored.occurred_at IN (
-                                      to_timestamp(substring(metadata FROM $5)::double precision / 1000),
-                                      to_timestamp(substring(metadata FROM $9)::double precision / 1000))))))",
+                                  AND ARRAY[stored.occurred_at, stored.alternate]
+                                      && ARRAY[
+                                      to_timestamp(substring(leave.metadata FROM $5)::double precision / 1000),
+                                      to_timestamp(substring(leave.metadata FROM $9)::double precision / 1000)])))
+             ORDER BY (alternate IS NOT DISTINCT FROM $3::timestamptz) DESC,
+                      abs(extract(epoch FROM occurred_at - $3::timestamptz)), id DESC LIMIT 1",
         )
         .bind(&self.guild_id)
         .bind(join.member_id.map(|id| id.to_string()))
@@ -229,8 +236,33 @@ impl GatewaySessionStore {
         .bind(older)
         .bind(leave_marker(BOTH_SAW_LEAVE))
         .bind(stay_pattern(OTHER_STAY_BEGAN))
-        .fetch_one(tx)
-        .await
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((id, metadata, different)) = matched else {
+            return Ok(false);
+        };
+        // This bot can be first to save the leave and return. Do not wait
+        // for the other leave to connect the two observations of this join.
+        if has_discord_time && different {
+            let Some(start) = parse_iso_millis(&join.occurred_at) else {
+                return Ok(true);
+            };
+            let Ok(mut data) =
+                serde_json::from_str::<serde_json::Value>(metadata.as_deref().unwrap_or("{}"))
+            else {
+                return Ok(true);
+            };
+            if data.is_object() && data.get(OTHER_STAY_BEGAN).is_none() {
+                data[OTHER_STAY_BEGAN] = start.into();
+                sqlx::query("UPDATE events SET metadata = $2 WHERE id = $1 AND metadata IS NOT DISTINCT FROM $3")
+                    .bind(id)
+                    .bind(data.to_string())
+                    .bind(metadata)
+                    .execute(tx)
+                    .await?;
+            }
+        }
+        Ok(true)
     }
 
     /// Whether another bot stored this leave already.

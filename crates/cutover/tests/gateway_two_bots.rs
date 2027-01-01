@@ -543,3 +543,67 @@ async fn a_return_survives_different_writers_and_stay_times() {
     }
     db.close().await.unwrap();
 }
+
+/// Only one bot hears a second stay. Its first leave can be the only
+/// evidence of a return at the time it commits the second join.
+#[tokio::test]
+async fn a_return_need_not_wait_for_both_copies_of_the_leave() {
+    let Some(db) = database().await else { return };
+    let mut guild = GUILD;
+    for returning in [0, 1] {
+        for first in [T - 300, T + 300] {
+            for order in orders(4, 2) {
+                guild += 1;
+                let mut bots = two_bots(db.pool(), guild).await;
+                bots[1].list(T - 100).await;
+                let back = T + 800;
+                let mut next = [0, 0];
+                for hears_return in &order {
+                    let i = if *hears_return {
+                        returning
+                    } else {
+                        1 - returning
+                    };
+                    let start = if *hears_return { first } else { T };
+                    let (event, at, received) = match next[i] {
+                        0 => (Join, start, T + 350),
+                        1 => (Leave, start, T + 1_200),
+                        2 => (Join, back, T + 1_300),
+                        _ => (Leave, back, T + 1_500),
+                    };
+                    bots[i]
+                        .member(event, at, received + i as i64, Some(at))
+                        .await
+                        .unwrap();
+                    if next[i] == 2 {
+                        assert_eq!(
+                            stored(db.pool(), guild).await,
+                            (2, 1, 3, Some(back)),
+                            "{order:?}"
+                        );
+                    }
+                    next[i] += 1;
+                }
+                assert_eq!(stored(db.pool(), guild).await, (2, 2, 4, None), "{order:?}");
+            }
+        }
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn replaying_the_second_join_time_does_not_reopen_the_stay() {
+    let Some(db) = database().await else { return };
+    let [mut old, mut new] = two_bots(db.pool(), GUILD).await;
+    new.list(T - 50).await;
+    old.member(Join, T, T + 10, None).await.unwrap();
+    let alternate = T + 350;
+    new.member(Join, alternate, T + 500, None).await.unwrap();
+    new.member(Leave, 0, T + 700, Some(alternate))
+        .await
+        .unwrap();
+    new.member(Join, alternate, T + 800, None).await.unwrap();
+    let found = stored(db.pool(), GUILD).await;
+    db.close().await.unwrap();
+    assert_eq!(found, (1, 1, 2, None));
+}
