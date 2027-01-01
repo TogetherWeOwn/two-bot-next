@@ -14,6 +14,7 @@ test = [
     { name = "gateway_force_identify_cli", path = "tests/gateway_force_identify_cli.rs" },
     { name = "gateway_milestone_rollback", path = "tests/gateway_milestone_rollback.rs" },
     { name = "gateway_shared_milestones", path = "tests/gateway_shared_milestones.rs" },
+    { name = "gateway_two_bots", path = "tests/gateway_two_bots.rs" },
     { name = "guild_window_pool_cli_acceptance", path = "tests/guild_window_pool_cli_acceptance.rs" },
     { name = "hotpath_bounds_behavioral_acceptance", path = "tests/hotpath_bounds_behavioral_acceptance.rs" },
     { name = "hotpath_bounds_marker_acceptance", path = "tests/hotpath_bounds_marker_acceptance.rs" },

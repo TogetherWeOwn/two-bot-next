@@ -653,6 +653,25 @@ impl OnboardingRuntime {
             .is_ok()
     }
 
+    /// For a choice that had to wait: the callback may start until `start_by`, and wait
+    /// for the send lane until then. Cutting it off after that would lose a choice that
+    /// Discord accepted, and close the lane until its lease ends.
+    pub async fn acknowledge_late(
+        &self,
+        interaction: &Interaction,
+        start_by: tokio::time::Instant,
+    ) -> bool {
+        self.executor
+            .answer_interaction_with_blocked_retry_before(
+                interaction.id.get(),
+                &interaction.token,
+                &defer_ephemeral(),
+                start_by,
+            )
+            .await
+            .is_ok()
+    }
+
     /// Tell a member that the bot did not use this choice.
     pub async fn refuse(&self, interaction: &Interaction, received: tokio::time::Instant) {
         let reply = text_response(InteractionReply {
@@ -1520,18 +1539,39 @@ impl OnboardingRuntime {
             .execute(&mut *lock)
             .await
             .map_err(|_| RuntimeError::Store)?;
+        let mut gone: Vec<&GamePick> = Vec::new();
         let roles = if config.gates.dry_run {
             vec![]
         } else {
-            self.choosing_member(member_id).await?.role_ids
+            let access = self.choosing_member(member_id).await?;
+            gone.extend(keys.iter().filter_map(|key| pick_by_key(key)));
+            gone.retain(|pick| !access.guild_has_role(pick.role_id));
+            access.role_ids
         };
+        // A game whose role was deleted counts as unknown, like one that left the menu.
+        // Its role change can only fail, and that would end the whole choice.
+        let known = |key: &&str| !gone.iter().any(|pick| pick.key == *key);
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|key| Some(*key).filter(known).unwrap_or_default())
+            .collect();
+        let keys = keys.as_slice();
+        let mut gone_note = String::new();
+        for pick in &gone {
+            tracing::warn!(
+                game = pick.key,
+                role = pick.role_id,
+                "the role of a game in the picker no longer exists"
+            );
+            gone_note += &format!("\n{} is no longer available.", pick.label);
+        }
         if is_start_control(interaction) {
             if let Err(content) = self.start_member_roles(member_id).await {
                 return Ok(ProcessedSelection::unfinished(content));
             }
         }
         let role_refs: Vec<_> = roles.iter().map(String::as_str).collect();
-        let Some(outcome) = adjudicate_game_select(
+        let Some(mut outcome) = adjudicate_game_select(
             config.gates.mode,
             keys,
             &role_refs,
@@ -1541,6 +1581,7 @@ impl OnboardingRuntime {
         ) else {
             return Err(RuntimeError::Config);
         };
+        outcome.reply += &gone_note;
         let writes: Vec<(&str, bool)> = outcome
             .add_role_ids
             .iter()
@@ -1572,7 +1613,7 @@ impl OnboardingRuntime {
                         committed,
                     )
                     .await
-                    .map(ProcessedSelection::unfinished);
+                    .map(|reply| ProcessedSelection::unfinished(reply + &gone_note));
             }
             applied.push((*role, *add));
         }
@@ -1616,7 +1657,7 @@ impl OnboardingRuntime {
             .iter()
             .filter(|destination| destination.degraded)
             .count();
-        let reply = game_picker_reply(&plan, config.guild_id);
+        let reply = game_picker_reply(&plan, config.guild_id) + &gone_note;
         record_game_selection_in_transaction(&mut lock, &guild, &member, &selected, &plan, at)
             .await
             .map_err(|_| RuntimeError::Store)?;

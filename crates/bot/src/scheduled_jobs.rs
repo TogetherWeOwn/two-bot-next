@@ -339,7 +339,7 @@ async fn run_schedule_phase(
             now,
             now_iso: &now_iso,
         };
-        match occurrence.run(&mut audit_failed).await {
+        match occurrence.run(clock, &mut audit_failed).await {
             Ok(Step::Next) => {}
             Ok(Step::Stop) => return Some(ErrorClass::Database),
             Err(error) => return Some(error),
@@ -580,7 +580,11 @@ struct Occurrence<'a> {
 }
 
 impl Occurrence<'_> {
-    async fn run(&self, audit_failed: &mut bool) -> Result<Step, ErrorClass> {
+    async fn run(
+        &self,
+        clock: &impl Fn() -> u64,
+        audit_failed: &mut bool,
+    ) -> Result<Step, ErrorClass> {
         if self.row.delivery_uncertain {
             self.warn_uncertain();
             self.audit(
@@ -629,7 +633,11 @@ impl Occurrence<'_> {
             )
             .await
         {
-            Ok(message_id) => self.record_post(Some(message_id), audit_failed).await,
+            Ok(message_id) => {
+                let sent_at = format_iso_ms(clock().max(self.now));
+                self.record_post(Some(message_id), &sent_at, audit_failed)
+                    .await
+            }
             Err(error) => self.record_failure(error, audit_failed).await,
         }
     }
@@ -647,13 +655,14 @@ impl Occurrence<'_> {
     async fn record_post(
         &self,
         message_id: Option<String>,
+        sent_at: &str,
         audit_failed: &mut bool,
     ) -> Result<Step, ErrorClass> {
         let completed = complete_run(
             self.pool,
             &self.row.guild_id,
             &self.row.id,
-            self.now_iso,
+            sent_at,
             message_id.as_deref(),
             self.claim_token,
         )

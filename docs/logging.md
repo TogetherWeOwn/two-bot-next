@@ -136,14 +136,21 @@ It adds no `.await` or I/O to the dispatch path.
   voice worker that is cold, paused or silent, is a failure. A permission or
   ownership refusal, a stale preview, a lobby card that closes during a press
   and a change that is still queued are not.
-- A lobby control above the responder's limit never runs, gets no reply and
-  finishes as `failed` (`lobby_dropped`).
+- Lobby controls may hold 12 of the responder's 16 places. One above that limit,
+  or above the 16, never runs and finishes as `failed`: `lobby_full` when a busy
+  reply was attempted, `lobby_dropped` when eight refused ones already wait or send.
+  One that holds a place does not run either if the send lane stays blocked or the
+  time to start its callback has passed: `lobby_late` when a busy reply was
+  attempted. In both cases it finishes as `lobby_unsent` when no busy reply could
+  start within 2.5 seconds of the press. If the admission storage fails instead, the
+  control does not run, gets no busy reply and finishes as `lobby_delivery`.
 - A voice or lobby reply that Discord does not confirm is also a failure
   (`voice_delivery`, `lobby_delivery`), unless an earlier one is recorded. It is
   never retried, so the member may see no reference.
 - A voice-room interaction above the responder's limit never runs and finishes
   as `failed`: `voice_busy` when a busy reply was attempted, `voice_dropped` when
-  that lane was full too and the member got no reply.
+  that lane was full too and the member got no reply, `voice_unsent` when the reply
+  could not start within 2.5 seconds of the press.
 - Each flow ends with one `interaction_completed` INFO line carrying `kind`,
   `outcome`, `error_class` (when failed) and `duration_ms`. Successful message
   flows stay silent, so volume tracks commands rather than chat. A dropped
@@ -199,7 +206,9 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `gateway_resumed` | RESUMED processed and checkpoint committed; `shard` |
 | `shard_closed` | Gateway close received; optional `code`, no close reason/session |
 | `gateway_reconnect_failed` | Twilight reconnect failed; retry/backoff remain Twilight-owned; `wait_ms` (completed non-growing 500 ms–1 s decorrelation wait before the next receive) |
-| `gateway_backlog_full` | The dispatch queue filled and reading paused until a slot freed; `capacity`, `waited_ms`. At most one line a minute, and `waited_ms` covers only the logged pause, so later pauses can be longer. `two_bot_gateway_dispatch_waits_total` counts every pause |
+| `gateway_backlog_full` | The dispatch queue filled (and the 1,024 events it may hold during a cold resume) and reading paused until a slot freed; `capacity`, `waited_ms`. At most one line a minute, and `waited_ms` covers only the logged pause, so later pauses can be longer. `two_bot_gateway_dispatch_waits_total` counts every pause |
+| `gateway_refresh_started`, `gateway_refresh_finished` | A cold resume leaves the resumed session for a new one: `unfinished_rsvps` (taken and not finished, not all of them acknowledged), then `unobserved_ms`: what Discord sent in that time may be lost, and nothing counts it. Without an answered heartbeat (`unread`) it starts when the bot connected |
+| `gateway_refresh_lost_events` | The bot could not keep up before that: `skipped` dispatches were not processed, `unread` if Discord had not confirmed in time that nothing more was on its way |
 | `gateway_failed` | Durable gateway task failed; no SQL/task error or URL |
 | `live_generation_retired` | Dormant live-hub intake retires a pending or active generation; `reason` is `disconnect`, `session_changed`, `guild_baseline_changed`, `baseline_timeout`, `member_request_refused` or `dispatch_refused` |
 | `live_delivery_failed` | Dormant live-hub worker drops a delta; `reason` is `queue_full` (DEBUG), `expired`, `retry_exhausted` or `rejected` |

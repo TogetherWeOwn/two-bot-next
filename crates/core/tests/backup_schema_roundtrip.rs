@@ -405,6 +405,7 @@ fn assert_restore_triggers(triggers: &[(String, String, String, String)]) {
             ("member_exclusions", "trg_member_exclusions_hide_rev"),
             ("members", "trg_members_unset_stay_proof"),
             ("privacy_opt_outs", "trg_privacy_opt_outs_hide_rev"),
+            ("scheduled_messages", "trg_scheduled_reset_slot"),
             ("ticket_transcripts", "trg_ticket_transcript_keep_promise"),
             ("web_contract_meta", "trg_web_contract_meta_hide_rev"),
         ],

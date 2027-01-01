@@ -1567,6 +1567,8 @@ pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
     pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
     start_by: Option<Instant>,
+    /// See [`ActionExecutor::giving_way`].
+    way: Option<crate::give_way::GiveWay>,
     wanted: Option<Wanted>,
     dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
     listeners: Option<Listeners>,
@@ -1601,6 +1603,8 @@ struct ExecutorInner {
     /// End of the boot window; see [`BOOT_WINDOW_MS`].
     boot_until: tokio::time::Instant,
     pace_last_at: tokio::sync::Mutex<tokio::time::Instant>,
+    /// The same for calls that give way.
+    yielding_last_at: tokio::sync::Mutex<tokio::time::Instant>,
     kick_last_at: tokio::sync::Mutex<tokio::time::Instant>,
     #[cfg(test)]
     pacing_probe: Option<tokio::sync::mpsc::UnboundedSender<PacingAdmission>>,
@@ -1736,6 +1740,7 @@ impl ActionExecutor {
         Ok(Self {
             rsvp_webhook: None,
             start_by: None,
+            way: None,
             wanted: None,
             dispatched: None,
             listeners: None,
@@ -1749,6 +1754,9 @@ impl ActionExecutor {
                 moderation_timeout,
                 boot_until: tokio::time::Instant::now() + Duration::from_millis(BOOT_WINDOW_MS),
                 pace_last_at: tokio::sync::Mutex::new(
+                    tokio::time::Instant::now() - Duration::from_secs(60),
+                ),
+                yielding_last_at: tokio::sync::Mutex::new(
                     tokio::time::Instant::now() - Duration::from_secs(60),
                 ),
                 kick_last_at: tokio::sync::Mutex::new(
@@ -1830,6 +1838,23 @@ impl ActionExecutor {
             self_roles_wait_until: Some(end),
             ..self.clone()
         }
+    }
+
+    /// For calls that must not hold up others. They have the pace of [`PACE_INTERVAL_MS`]
+    /// to themselves, so the next ordinary call does not wait for the gap after one of
+    /// them. The caller asks [`Self::way`] before each call.
+    #[cfg(feature = "db")]
+    #[must_use]
+    pub(crate) fn giving_way(&self, way: crate::give_way::GiveWay) -> Self {
+        Self {
+            way: Some(way),
+            ..self.clone()
+        }
+    }
+
+    #[cfg(feature = "db")]
+    pub(crate) fn way(&self) -> Option<&crate::give_way::GiveWay> {
+        self.way.as_ref()
     }
 
     /// Identity snapshots shared with interaction admission and voice handlers.
@@ -1918,6 +1943,8 @@ impl ActionExecutor {
         let route_key = bucket_route_key(request);
         let (lock, interval) = if kick_lane {
             (&self.inner.kick_last_at, self.inner.kick_interval)
+        } else if self.way.is_some() {
+            (&self.inner.yielding_last_at, self.inner.pace_interval)
         } else {
             (&self.inner.pace_last_at, self.inner.pace_interval)
         };
@@ -3652,13 +3679,12 @@ impl ActionExecutor {
         self.call_once_raw(req, &[200, 204]).await
     }
 
-    /// Delete one message with a proven-absence receipt, for orphan rollback
-    /// that must distinguish "gone" from "unknown" (sticky re-post): `Ok(true)`
+    /// Delete one message with a proven-absence receipt, for a sticky's old
+    /// messages, where "gone" must differ from "unknown": `Ok(true)`
     /// deleted, `Ok(false)` the message was already absent (Discord's 404
     /// proves absence, so a retry is safe), `Err` the outcome is uncertain —
     /// including rejections, which prove only that this delete did not land,
-    /// not that the orphan is gone. Retirement keeps best-effort
-    /// [`Self::delete_message`].
+    /// not that the message is gone.
     pub async fn delete_message_with_absence_receipt(
         &self,
         channel_id: &str,
@@ -6259,6 +6285,116 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(body)
             );
+        }
+    }
+
+    /// A lane for one call at a time, as the bots share it.
+    #[cfg(feature = "db")]
+    #[derive(Debug)]
+    struct OneAtATime(TokenKey, Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(feature = "db")]
+    impl SendAdmission for OneAtATime {
+        fn token_key(&self) -> &TokenKey {
+            &self.0
+        }
+
+        fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+            use two_bot_core::send_admission::{SendCompletion, SendCooldown};
+
+            struct Taken(Arc<std::sync::atomic::AtomicBool>);
+            impl SendCompletion for Taken {
+                fn complete(
+                    self: Box<Self>,
+                    _: Option<SendCooldown>,
+                ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
+                    self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(std::future::ready(Ok(())))
+                }
+            }
+            let taken = self.1.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let permit = (!taken).then(|| AdmissionPermit::new(Box::new(Taken(self.1.clone()))));
+            Box::pin(std::future::ready(permit.ok_or(AdmissionError::Blocked)))
+        }
+    }
+
+    /// While an edit gives way to a press, it becomes unwanted. It is not sent then, and
+    /// leaves neither the lane nor a gap behind that the next call for the press waits for.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn an_unwanted_edit_that_gave_way_does_not_hold_up_a_press() {
+        use crate::give_way::{GiveWay, Urgent};
+        use crate::test_wire::{MockRest, ScriptedResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _ = two_bot_testsupport::rustls_provider().install_default();
+        let token = "fixture-give-way-token";
+        for wanted_first in [true, false] {
+            let sent = ScriptedResponse::json(200, serde_json::json!({"id": "9001"}));
+            let discord = MockRest::start(vec![], sent).await;
+            let lane = OneAtATime(TokenKey::for_bot_token(token).unwrap(), Arc::default());
+            let mut rest = ActionExecutor::with_admission(
+                token.to_owned(),
+                Some(discord.origin()),
+                Arc::new(lane),
+            )
+            .unwrap();
+            // More than an attempt may take, so a call that waits for the gap fails.
+            Arc::get_mut(&mut rest.inner).unwrap().pace_interval = Duration::from_secs(60);
+            let edit = |rest: ActionExecutor, content: &'static str| async move {
+                rest.edit_message_with_components("4444", "9001", content, &[])
+                    .await
+            };
+
+            let (urgent, presses) = tokio::sync::watch::channel(Urgent {
+                work: 1,
+                ..Urgent::default()
+            });
+            let way = GiveWay::new(presses, None);
+            let wanted = Arc::new(AtomicBool::new(true));
+            let asked = wanted.clone();
+            let is_wanted = move || asked.load(Ordering::SeqCst);
+            let old = if wanted_first {
+                rest.sending_if(is_wanted).giving_way(way)
+            } else {
+                rest.giving_way(way).sending_if(is_wanted)
+            };
+            let old = tokio::spawn(async move {
+                old.way().expect("it gives way").clear().await;
+                edit(old, "old").await
+            });
+
+            let ack = twilight_model::http::interaction::InteractionResponse {
+                kind: twilight_model::http::interaction::InteractionResponseType::DeferredChannelMessageWithSource,
+                data: None,
+            };
+            rest.answer_interaction_with_blocked_retry(301, "fixture", &ack)
+                .await
+                .expect("the press is acknowledged");
+            wanted.store(false, Ordering::SeqCst);
+            urgent.send_modify(|urgent| urgent.work = 0);
+            let refused = old.await.unwrap().expect_err("nobody wants it");
+            assert!(refused.is_admission_blocked(), "{refused:?}");
+            edit(rest, "new")
+                .await
+                .expect("neither the lane nor a gap is in the way");
+
+            let requests = discord.requests();
+            let sent: Vec<_> = requests.iter().map(|sent| sent.path.as_str()).collect();
+            let [callback, message] = sent[..] else {
+                panic!("{sent:?}");
+            };
+            assert!(
+                callback.ends_with("/interactions/301/fixture/callback"),
+                "{callback}"
+            );
+            assert!(
+                message.ends_with("/channels/4444/messages/9001"),
+                "{message}"
+            );
+            let message = String::from_utf8_lossy(&requests[1].body);
+            assert!(message.contains("new"), "{message}");
+            discord.shutdown().await;
         }
     }
 }

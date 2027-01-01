@@ -77,6 +77,7 @@ mod gateway_intake;
 mod gateway_metrics;
 mod gateway_replay;
 mod gateway_restart;
+mod gateway_rsvp;
 #[cfg(test)]
 mod gateway_tests;
 mod giveaway_runtime;
@@ -182,6 +183,7 @@ mod smoke_error_contract_tests;
 mod staging_help_smoke_reconcile;
 mod staging_music_fixture_reconcile;
 mod steam_jobs;
+mod sticky_cleanup;
 #[cfg(test)]
 mod ticket_component_admission_acceptance_tests;
 #[expect(
@@ -1064,7 +1066,6 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         )
                         .unzip();
                     let shard_state = ShardState {
-                        readiness: Arc::clone(&state),
                         snapshot_owner: live_snapshot_owner,
                         feeds_site,
                         capture,
@@ -1079,10 +1080,9 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             std::env::var(retention_jobs::MODE_SETTING).ok().as_deref(),
                         ),
                         channel_activity,
-                        guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                         membership: Some(gateway_membership),
                         fact_capture: community_jobs::CaptureSpan::global(),
-                        roster_watch: roster_watch::RosterWatch::global(),
+                        ..ShardState::for_deployment(Arc::clone(&state), guild_id)
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {

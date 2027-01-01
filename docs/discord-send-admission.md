@@ -107,7 +107,8 @@ until the durable hold allows it.
   for its post and for the delete of the copy it replaces. If the lane stays busy during
   the post, or Discord answers the post with 429, the sticky stays where it is and tries
   again five seconds later, also when nobody writes in the channel. The lane refuses these
-  tries until the delay that Discord asked for is over.
+  tries until the delay that Discord asked for is over. If the delete fails, the bot tries
+  it again later without further chat ([runbook](runbook.md#old-sticky-messages)).
 
   The scheduler gets one reminder attempt per event start. Before it uses that attempt,
   it takes the lane and gives it back unused. If the lane is busy, the scheduler checks
@@ -120,6 +121,18 @@ until the durable hold allows it.
   the reminder before it gives the lane back. A reply can [take the lane from such a
   read](#replies-and-reads). The reminder then waits until that read has its answer or has
   failed, six seconds at most. It does not keep the lane during that time.
+
+  A press on a lobby control tries for the lane until the press is 2.3 seconds old, or 2
+  seconds if at least eight others already hold lobby places. If the lane is still busy or
+  that time has already passed, Discord has received nothing, and the control does not run.
+  The bot then attempts at most one busy reply through the voice client, which does not use
+  the lane. It makes that attempt only if a busy place is available before the press is 2.5
+  seconds old, and records `lobby_late`. Otherwise it sends nothing and records
+  `lobby_unsent`. An attempt does not guarantee delivery, and the bot never retries it.
+  Any other failure of the callback is recorded as `lobby_delivery`. The control does not
+  run, and the bot neither tries again nor sends a busy reply. For example, if the
+  admission storage fails, the callback is not sent. If a callback gets the lane and its
+  outcome is unknown, Discord may already have it.
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An
