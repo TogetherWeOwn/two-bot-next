@@ -2770,59 +2770,38 @@ impl CommandRuntime {
                 if message_id.parse::<u64>().is_ok_and(|id| id != 0)
                     && message_id.bytes().all(|b| b.is_ascii_digit()) =>
             {
+                let Some(runtime) = self.weak_self.upgrade() else {
+                    return ActivityOutcome::Held;
+                };
                 let posted_at = now_millis_for_test();
-                match self
-                    .sticky_cleanup
-                    .save_post(&channel_id, &message_id, &claim_token, posted_at)
-                    .await
-                {
-                    Ok(true) => {
-                        if let Some(previous) = grant.previous_message_id {
-                            let _ = self
-                                .delete_old_sticky(&channel_id, &previous, RETIRE_REASON)
-                                .await;
-                        }
-                        self.audit(
-                            &guild_id,
-                            None,
-                            StickyAuditAction::Run,
-                            Some(&channel_id),
-                            StickyAuditOutcome::Ok,
-                            None,
-                        )
-                        .await;
-                        ActivityOutcome::Reposted
+                let settlement = {
+                    let mut tasks = self.tasks.lock().expect("command task scope");
+                    if tasks.stopped {
+                        return ActivityOutcome::Held;
                     }
-                    not_saved => {
-                        // The post is a proven orphan (legacy deletes exactly
-                        // this, then reports held). The store keeps it for
-                        // cleanup and locks the sticky until it is gone, also
-                        // after an administrator reconfigure during the POST.
-                        // A removed row stays absent.
-                        match self
-                            .delete_old_sticky(&channel_id, &message_id, ORPHAN_REASON)
+                    let task = tokio::spawn(async move {
+                        runtime
+                            .finish_sticky_post(
+                                &channel_id,
+                                &message_id,
+                                &claim_token,
+                                posted_at,
+                                grant.previous_message_id,
+                            )
                             .await
-                        {
-                            Ok(_) => {
-                                if not_saved.is_err() {
-                                    self.audit(
-                                        &guild_id,
-                                        None,
-                                        StickyAuditAction::Run,
-                                        Some(&channel_id),
-                                        StickyAuditOutcome::PostFailed,
-                                        Some("record failed"),
-                                    )
-                                    .await;
-                                }
-                            }
-                            Err(err) => {
-                                let cause = discord_class(&err);
-                                self.diagnose_uncertain(&guild_id, &channel_id, cause).await;
-                            }
-                        }
+                    });
+                    tasks.sticky_tasks.retain(|task| !task.is_finished());
+                    tasks.sticky_tasks.push(task.abort_handle());
+                    task
+                };
+                // Dropping the handle leaves the receipt with the task until gateway shutdown.
+                match tokio::time::timeout(Duration::from_secs(15), settlement).await {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(error)) => {
+                        warn!(%error, "sticky settlement stopped");
                         ActivityOutcome::Held
                     }
+                    Err(_) => ActivityOutcome::Held,
                 }
             }
             Ok(_) => {
@@ -2887,6 +2866,70 @@ impl CommandRuntime {
             *next_try = Instant::now() + pause;
         }
         outcome
+    }
+
+    async fn finish_sticky_post(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        claim_token: &str,
+        posted_at: i64,
+        previous_message_id: Option<String>,
+    ) -> ActivityOutcome {
+        let guild_id = self.guild_id.to_string();
+        match self
+            .sticky_cleanup
+            .save_post(channel_id, message_id, claim_token, posted_at)
+            .await
+        {
+            Ok(true) => {
+                if let Some(previous) = previous_message_id {
+                    let _ = self
+                        .delete_old_sticky(channel_id, &previous, RETIRE_REASON)
+                        .await;
+                }
+                self.audit(
+                    &guild_id,
+                    None,
+                    StickyAuditAction::Run,
+                    Some(channel_id),
+                    StickyAuditOutcome::Ok,
+                    None,
+                )
+                .await;
+                ActivityOutcome::Reposted
+            }
+            not_saved => {
+                // The post is a proven orphan (legacy deletes exactly
+                // this, then reports held). The store keeps it for
+                // cleanup and locks the sticky until it is gone, also
+                // after an administrator reconfigure during the POST.
+                // A removed row stays absent.
+                match self
+                    .delete_old_sticky(channel_id, message_id, ORPHAN_REASON)
+                    .await
+                {
+                    Ok(_) => {
+                        if not_saved.is_err() {
+                            self.audit(
+                                &guild_id,
+                                None,
+                                StickyAuditAction::Run,
+                                Some(channel_id),
+                                StickyAuditOutcome::PostFailed,
+                                Some("record failed"),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        let cause = discord_class(&err);
+                        self.diagnose_uncertain(&guild_id, channel_id, cause).await;
+                    }
+                }
+                ActivityOutcome::Held
+            }
+        }
     }
 
     /// `/sticky`: validate → upsert → audit → ephemeral confirmation.

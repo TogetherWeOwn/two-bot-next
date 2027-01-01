@@ -4305,7 +4305,8 @@ refusal waits for the next message.
 A repost, `/sticky-remove` and a post that lost its claim leave an old message behind. The
 same statement that replaces or removes the sticky keeps its ID in `sticky_old_messages`.
 The bot deletes that row once Discord confirms the delete or no longer knows the message.
-Until then it tries again without further chat, also after a restart:
+Until then it tries again without further chat, also after a restart. The cleanup worker
+checks for work from scheduled posts at least every three seconds while idle:
 
 | Answer to the delete | Next try | `sticky.cleanup` in `automation_audit_log` |
 |---|---|---|
@@ -4323,6 +4324,9 @@ sticky. If the save of a post brings an error, the bot saves it again. If that b
 answer either, the bot reads the sticky under a lock, and from then on a late save of that
 post changes nothing. While the database cannot be reached, the log has
 `sticky post not settled; asking again before any delete`, and both copies stay.
+After 15 seconds the message handler returns while the gateway keeps trying to save the receipt.
+If the gateway stops before the database receives it, the receipt is lost and the sticky stays
+locked until an administrator reconfigures it.
 
 A post that did not become the sticky locks it, so the bot does not post a third copy. This
 happens when the text changed during the post, or when the database refused the save. Then
