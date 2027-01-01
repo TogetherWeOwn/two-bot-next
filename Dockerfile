@@ -41,7 +41,12 @@ ARG BOT_BUILD_ID=unknown
 ARG BOT_DEPLOY_ID=unknown
 # Pack relative ELF relocations in the shipped executable. Both stages use
 # Trixie glibc, whose dynamic loader supports DT_RELR.
-RUN cargo rustc --release --locked --package two-bot --bin two-bot -- -C link-arg=-Wl,-z,pack-relative-relocs
+# Keep the crate, version and file in diagnostics without embedding the
+# builder's registry directory and index hash in every dependency path.
+RUN set -- "$CARGO_HOME"/registry/src/index.crates.io-* \
+    && test "$#" -eq 1 && test -d "$1" \
+    && RUSTFLAGS="--remap-path-prefix=$1=dep" \
+       cargo rustc --release --locked --package two-bot --bin two-bot -- -C link-arg=-Wl,-z,pack-relative-relocs
 
 RUN . /etc/os-release && test "$VERSION_CODENAME" = trixie \
     && mkdir -p /runtime-root/var/lib/dpkg/status.d \
