@@ -2,6 +2,7 @@
 //!
 //! Such a limit pauses every call of the process, so this test has its own
 //! program. `giveaway_recovery_pins.rs` covers a limit on one channel.
+#![cfg(feature = "db")]
 
 #[allow(dead_code)]
 mod common;

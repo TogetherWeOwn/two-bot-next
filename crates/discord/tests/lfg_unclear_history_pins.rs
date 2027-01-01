@@ -98,6 +98,8 @@ struct Discord {
     next: Arc<Mutex<Option<ScriptedResponse>>>,
     /// The answer to every history read of a channel whose id starts with 9.
     closed: Arc<Mutex<Option<ScriptedResponse>>>,
+    /// Optional override answer for non-GET edit requests.
+    edit: Arc<Mutex<Option<ScriptedResponse>>>,
 }
 
 struct Fixture {
@@ -118,7 +120,12 @@ impl Fixture {
         let answers = discord.clone();
         let rest = MockRest::with_responder(move |r| {
             if r.method != "GET" {
-                return ScriptedResponse::json(200, json!({"id": "1"}));
+                return answers
+                    .edit
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| ScriptedResponse::json(200, json!({"id": "1"})));
             }
             let closed = answers.closed.lock().unwrap().clone();
             let closed = closed.filter(|_| r.path.contains("/channels/9"));
@@ -454,5 +461,91 @@ async fn a_restart_before_every_sweep_does_not_start_the_search_again() {
     }
     assert_eq!(f.saved(&post).await, open(&post));
     assert!(f.reads(CHANNEL) <= 3, "one read for each hundred messages");
+    f.finish().await;
+}
+
+/// A departed signup on a still-lost open post must not trigger history reads before the
+/// orphan age or during search backoff; once the message is recovered, the departed seat
+/// is freed on that sweep.
+#[tokio::test]
+async fn departed_signup_does_not_bypass_orphan_age_or_search_backoff() {
+    let f = Fixture::new().await;
+    let post = f.lose(CHANNEL, 0, 1_000, 0, FAR).await;
+    sqlx::query(
+        "INSERT INTO lfg_signups (lfg_id, user_id, role_key, joined_at)
+         VALUES ($1, '7777', 'tank', $2)",
+    )
+    .bind(&post.id)
+    .bind(at(10))
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO members (guild_id, member_id, left_at)
+         VALUES ($1, '7777', $2)",
+    )
+    .bind(GUILD)
+    .bind(at(20))
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+
+    for minute in 1..5 {
+        f.sweep(minute).await;
+    }
+    assert_eq!(
+        f.reads(CHANNEL),
+        0,
+        "lost post under orphan age must not be searched early"
+    );
+
+    *f.discord.next.lock().unwrap() = Some(ScriptedResponse::status(403));
+    f.sweep(5).await;
+    assert_eq!(f.reads(CHANNEL), 1);
+    *f.discord.next.lock().unwrap() = Some(ScriptedResponse::status(403));
+    f.sweep(6).await;
+    assert_eq!(f.reads(CHANNEL), 2);
+    for minute in 7..16 {
+        f.sweep(minute).await;
+    }
+    assert_eq!(
+        f.reads(CHANNEL),
+        2,
+        "10-minute search backoff after 2 unclear answers must not be bypassed by a departed signup"
+    );
+
+    f.sweep(16).await;
+    assert_eq!(f.saved(&post).await, open(&post));
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM lfg_signups WHERE lfg_id = $1")
+        .bind(&post.id)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0, "departed signup freed upon recovery");
+    f.finish().await;
+}
+
+/// If Discord deletes the message after the history snapshot and before the recovery PATCH,
+/// definitive Unknown Message closes the recovered open post instead of leaving it open.
+#[tokio::test]
+async fn deleted_message_during_recovery_closes_open_post() {
+    let f = Fixture::new().await;
+    let post = f.lose(CHANNEL, 0, 1_000, 0, FAR).await;
+    *f.discord.edit.lock().unwrap() = Some(ScriptedResponse::json(
+        404,
+        json!({"code": 10008, "message": "Unknown Message"}),
+    ));
+    f.sweep(20).await;
+    assert_eq!(
+        f.saved(&post).await,
+        (LfgStatus::Closed, Some(post.message.clone()))
+    );
+    let pending: bool =
+        sqlx::query_scalar("SELECT close_refresh_pending FROM lfg_posts WHERE id = $1")
+            .bind(&post.id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert!(!pending);
     f.finish().await;
 }

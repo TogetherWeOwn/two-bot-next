@@ -765,7 +765,7 @@ impl LfgInteractions {
                   OR ((close_refresh_pending AND (status = 'closed' OR message_id IS NOT NULL)
                        OR status = 'open' AND message_id IS NULL AND created_at <= $3)
                       AND (close_refresh_next_at IS NULL OR close_refresh_next_at <= $4))
-                  OR (status = 'open' AND starts_at > $4 AND EXISTS (
+                  OR (status = 'open' AND message_id IS NOT NULL AND starts_at > $4 AND EXISTS (
                       SELECT FROM lfg_signups s JOIN members m ON m.member_id = s.user_id
                       WHERE s.lfg_id = lfg_posts.id AND m.guild_id = $1
                         AND m.left_at >= s.joined_at)))
@@ -998,7 +998,7 @@ impl LfgInteractions {
         } else if !candidate.lost {
             return self.repair_message(executor, guild_id, &post, now).await;
         }
-        self.refresh(executor, guild_id, id).await?;
+        self.refresh_swept(executor, guild_id, id, row_now).await?;
         guard.commit().await?;
         Ok(true)
     }
@@ -1053,6 +1053,10 @@ impl LfgInteractions {
                 Ok(true)
             }
             CloseRefreshEdit::UnknownMessage => {
+                if post.status == LfgStatus::Open {
+                    store::close_lfg(&self.pool, guild_id, &post.id, &lfg::iso_millis_utc(now))
+                        .await?;
+                }
                 store::clear_lfg_close_refresh(&self.pool, guild_id, &post.id).await?;
                 tracing::info!(
                     outcome = "settled_missing",
@@ -1087,6 +1091,55 @@ impl LfgInteractions {
                 );
                 Ok(true)
             }
+        }
+    }
+
+    async fn refresh_swept(
+        &self,
+        executor: &ActionExecutor,
+        guild_id: &str,
+        id: &str,
+        now: time::OffsetDateTime,
+    ) -> Result<(), LfgError> {
+        let Some(post) = store::get_lfg(&self.pool, guild_id, id).await? else {
+            return Ok(());
+        };
+        let Some(message_id) = post.message_id.as_deref() else {
+            if post.status == LfgStatus::Closed {
+                store::clear_lfg_close_refresh(&self.pool, guild_id, id).await?;
+            }
+            return Ok(());
+        };
+        let roles = store::list_lfg_roles(&self.pool, id).await?;
+        let signups = store::list_lfg_signups(&self.pool, id).await?;
+        let payload = message_payload(&post, &roles, &signups);
+        match executor
+            .edit_message_for_close_refresh(
+                &post.channel_id,
+                message_id,
+                payload["content"].as_str().unwrap_or_default(),
+                Self::payload_components(&payload),
+            )
+            .await
+        {
+            CloseRefreshEdit::Edited => {
+                store::clear_lfg_close_refresh(&self.pool, guild_id, id).await?;
+                Ok(())
+            }
+            CloseRefreshEdit::UnknownMessage => {
+                if post.status == LfgStatus::Open {
+                    store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(now)).await?;
+                }
+                store::clear_lfg_close_refresh(&self.pool, guild_id, id).await?;
+                tracing::info!(
+                    outcome = "settled_missing",
+                    error_class = "unknown_message",
+                    post_id = %id,
+                    "lfg sweep settled a deleted message without recreating it"
+                );
+                Ok(())
+            }
+            CloseRefreshEdit::Retryable(error) => Err(LfgError::Discord(error)),
         }
     }
 

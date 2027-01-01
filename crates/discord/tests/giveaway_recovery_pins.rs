@@ -12,6 +12,7 @@
 //! reroll recovery pin also checks that the interaction reopens the pending
 //! marker before a refused winners post; the store-level atomicity pin lives
 //! in `crates/core/tests/giveaway_store.rs`.
+#![cfg(feature = "db")]
 
 #[allow(dead_code)]
 mod common;
