@@ -360,6 +360,45 @@ struct TestServices {
     member: Option<Arc<MemberRuntime>>,
 }
 
+#[derive(Clone, Copy)]
+enum SettlementHandoff {
+    Waiting,
+    CallerGone,
+    Settled(bool),
+}
+
+struct SettlementGuard {
+    handoff: Arc<Mutex<SettlementHandoff>>,
+    runtime: Arc<CommandRuntime>,
+    channel_id: String,
+    message_id: String,
+    armed: bool,
+}
+
+impl Drop for SettlementGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self
+            .handoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *state {
+            SettlementHandoff::Settled(true) => {
+                *state = SettlementHandoff::CallerGone;
+                drop(state);
+                self.runtime
+                    .sticky_cleaned_up(&self.channel_id, &self.message_id);
+            }
+            SettlementHandoff::Waiting => {
+                *state = SettlementHandoff::CallerGone;
+            }
+            SettlementHandoff::Settled(false) | SettlementHandoff::CallerGone => {}
+        }
+    }
+}
+
 enum StickyLook<'a> {
     First,
     AfterWait,
@@ -1169,7 +1208,8 @@ impl CommandRuntime {
         if running.is_some_and(|task| !task.is_finished()) {
             self.sticky_cleanup.wake();
         } else {
-            let task = tokio::spawn(Arc::clone(&self.sticky_cleanup).run(bot_started));
+            let cleanup = Arc::clone(&self.sticky_cleanup);
+            let task = tokio::spawn(cleanup.run(self.weak_self.clone(), bot_started));
             tasks.sticky_cleanup = Some(task.abort_handle());
         }
     }
@@ -2783,6 +2823,16 @@ impl CommandRuntime {
         state.is_some_and(|state| state.retry.is_some())
     }
 
+    /// `message` never became the sticky, and it is gone now. If the current sticky is above
+    /// it, post the sticky again.
+    pub(crate) fn sticky_cleaned_up(&self, channel_id: &str, message_id: &str) {
+        if let (true, Ok(channel), Ok(message)) =
+            (self.automations, channel_id.parse(), message_id.parse())
+        {
+            self.repost_sticky_later(channel, message, POST_TIMEOUT);
+        }
+    }
+
     fn repost_sticky_later(&self, channel: u64, message: u64, wait: Duration) {
         let mut tasks = self.tasks.lock().expect("command task scope");
         self.repost_sticky_later_locked(&mut tasks, channel, message, wait);
@@ -2942,6 +2992,7 @@ impl CommandRuntime {
                 was_retrying && retry
             })
         };
+        let mut lost_its_claim = false;
         let outcome = match posted {
             Ok(message_id)
                 if message_id.parse::<u64>().is_ok_and(|id| id != 0)
@@ -2951,13 +3002,24 @@ impl CommandRuntime {
                     return ActivityOutcome::Held;
                 };
                 let posted_at = now_millis_for_test();
+                let handoff = Arc::new(Mutex::new(SettlementHandoff::Waiting));
+                let mut guard = SettlementGuard {
+                    handoff: Arc::clone(&handoff),
+                    runtime: Arc::clone(&runtime),
+                    channel_id: channel_id.clone(),
+                    message_id: message_id.clone(),
+                    armed: true,
+                };
                 let settlement = {
                     let mut tasks = self.tasks.lock().expect("command task scope");
                     if tasks.stopped {
+                        guard.armed = false;
                         return ActivityOutcome::Held;
                     }
+                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                    let task_handoff = Arc::clone(&handoff);
                     let task = tokio::spawn(async move {
-                        runtime
+                        let (outcome, lost) = runtime
                             .finish_sticky_post(
                                 &channel_id,
                                 &message_id,
@@ -2965,17 +3027,52 @@ impl CommandRuntime {
                                 posted_at,
                                 grant.previous_message_id,
                             )
-                            .await
+                            .await;
+                        let caller_gone = {
+                            let mut state = task_handoff
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            match *state {
+                                SettlementHandoff::CallerGone => true,
+                                _ => {
+                                    *state = SettlementHandoff::Settled(lost);
+                                    false
+                                }
+                            }
+                        };
+                        if caller_gone && lost {
+                            runtime.sticky_cleaned_up(&channel_id, &message_id);
+                        } else {
+                            let _ = done_tx.send(outcome);
+                        }
                     });
                     tasks.sticky_tasks.retain(|task| !task.is_finished());
                     tasks.sticky_tasks.push(task.abort_handle());
-                    task
+                    done_rx
                 };
-                // Dropping the handle leaves the receipt with the task until gateway shutdown.
-                match tokio::time::timeout(Duration::from_secs(15), settlement).await {
+                // Dropping the receiver leaves the receipt with the task until gateway shutdown.
+                let waited = tokio::time::timeout(Duration::from_secs(15), settlement).await;
+                guard.armed = false;
+                let settled = {
+                    let mut state = handoff
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match *state {
+                        SettlementHandoff::Settled(lost) => Some(lost),
+                        SettlementHandoff::Waiting => {
+                            *state = SettlementHandoff::CallerGone;
+                            None
+                        }
+                        SettlementHandoff::CallerGone => None,
+                    }
+                };
+                if let Some(lost) = settled {
+                    lost_its_claim = lost;
+                }
+                match waited {
                     Ok(Ok(outcome)) => outcome,
-                    Ok(Err(error)) => {
-                        warn!(%error, "sticky settlement stopped");
+                    Ok(Err(_)) => {
+                        warn!("sticky settlement stopped");
                         ActivityOutcome::Held
                     }
                     Err(_) => ActivityOutcome::Held,
@@ -3027,10 +3124,10 @@ impl CommandRuntime {
             let book_retry = state
                 .and_then(|state| state.retry.as_ref())
                 .is_some_and(|pending| pending.attempt == attempt);
-            let newest = state.map(|state| state.newest_message);
+            let newest = state.map_or(message, |state| state.newest_message.max(message));
             if book_retry {
                 self.repost_sticky_later_locked(&mut tasks, channel, message, POST_TIMEOUT);
-            } else if let Some(newest) = newest.filter(|newest| !retry && *newest > message) {
+            } else if !retry && (lost_its_claim || newest > message) {
                 self.repost_sticky_later_locked(&mut tasks, channel, newest, next_look);
             }
         }
@@ -3052,7 +3149,7 @@ impl CommandRuntime {
         claim_token: &str,
         posted_at: i64,
         previous_message_id: Option<String>,
-    ) -> ActivityOutcome {
+    ) -> (ActivityOutcome, bool) {
         let guild_id = self.guild_id.to_string();
         match self
             .sticky_cleanup
@@ -3074,7 +3171,7 @@ impl CommandRuntime {
                     None,
                 )
                 .await;
-                ActivityOutcome::Reposted
+                (ActivityOutcome::Reposted, false)
             }
             not_saved => {
                 // The post is a proven orphan (legacy deletes exactly
@@ -3082,11 +3179,13 @@ impl CommandRuntime {
                 // cleanup and locks the sticky until it is gone, also
                 // after an administrator reconfigure during the POST.
                 // A removed row stays absent.
+                let mut lost_its_claim = false;
                 match self
                     .delete_old_sticky(channel_id, message_id, ORPHAN_REASON)
                     .await
                 {
                     Ok(_) => {
+                        lost_its_claim = not_saved.is_ok();
                         if not_saved.is_err() {
                             self.audit(
                                 &guild_id,
@@ -3104,7 +3203,7 @@ impl CommandRuntime {
                         self.diagnose_uncertain(&guild_id, channel_id, cause).await;
                     }
                 }
-                ActivityOutcome::Held
+                (ActivityOutcome::Held, lost_its_claim)
             }
         }
     }
