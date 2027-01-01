@@ -137,7 +137,7 @@ async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
     db.close().await;
 }
 
-const EXPECT_POLLS: &str = "TWO_TEST_EXPECT_POLL_INTENT";
+const EXPECT_POLLS: &str = "POLL_CAPTURE_TEST_EXPECT_INTENT";
 
 #[test]
 fn isolated_poll_intents() {
