@@ -177,7 +177,7 @@ async fn unconfirmed_cleanup_completion_keeps_the_occurrence_fenced() {
     };
     let mut audit_failed = false;
     let step = occurrence
-        .record_post(Some("9001".to_owned()), &mut audit_failed)
+        .record_post(Some("9001".to_owned()), UNPARSABLE_NOW, &mut audit_failed)
         .await
         .expect("recording step");
     assert!(matches!(step, Step::Stop));

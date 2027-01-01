@@ -15,9 +15,8 @@ use two_bot_core::{
 use super::checkpoint::{
     CheckedSave, CheckpointReply, Held, MismatchTrust, Row, SaveMode, SaveOutcome,
 };
-use super::{
-    decode_error, insert_event, milestone_event, only_messages, record_changed, GatewaySessionStore,
-};
+use super::two_bots::{only_messages, Turn};
+use super::{decode_error, insert_event, milestone_event, record_changed, GatewaySessionStore};
 use crate::db::{move_milestone_earlier, FunnelWrite};
 
 pub(super) fn is_message_milestone(event: &FunnelEvent) -> bool {
@@ -498,8 +497,8 @@ impl GatewaySessionStore {
 
         let mut tx = self.pool.begin().await?;
         self.lock_funnel_checkpoint(&mut tx, false).await?;
-        let slot = self.place_for(&row, &mut tx, &cursor).await?;
-        if slot.place() != self.shard_id {
+        let (slot, turn) = self.place_for(&row, &mut tx, &cursor).await?;
+        if turn != Turn::Newest {
             for write in &mut writes {
                 only_messages(&mut write.batch);
             }

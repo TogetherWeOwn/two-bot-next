@@ -115,7 +115,7 @@ async fn a_choice_claimed_before_its_reply_token_is_registered_is_answered_once(
         Arc::clone(&live),
         OnboardingQueueSignals {
             signal: Arc::clone(&signal),
-            generation_wake: Arc::default(),
+            loss: Arc::default(),
             drain_began: DrainBegan::default(),
             drain_wake: Arc::default(),
             opening_confirmed,

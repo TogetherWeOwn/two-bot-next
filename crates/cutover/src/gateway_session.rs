@@ -34,8 +34,10 @@ use checkpoint::{
     clear_stay_proofs, BootMark, CheckedSave, ComparedSlot, Held, MismatchTrust, Row, RowImage,
     SaveMode, SaveOutcome, Trust,
 };
-use funnel_commit::is_message_milestone;
 pub use funnel_commit::FunnelDispatch;
+#[path = "gateway_two_bots.rs"]
+mod two_bots;
+use two_bots::{is_membership, Share, Turn};
 
 /// A captured feature job, not a second owner of membership funnel facts.
 /// Payloads must contain data only, never credentials or callback tokens.
@@ -700,15 +702,15 @@ impl GatewaySessionStore {
         row: &Row,
         tx: &mut PgConnection,
         session: &GatewaySession,
-    ) -> Result<ComparedSlot, sqlx::Error> {
+    ) -> Result<(ComparedSlot, Turn), sqlx::Error> {
         if row.begins(&session.session_id, self.shard_id) {
             self.make_room(row, tx, session).await?;
-            return Ok(ComparedSlot::empty(self.shard_id));
+            return Ok((ComparedSlot::empty(self.shard_id), Turn::Newest));
         }
         let (place, found, fallback) = match row {
             Row::Unread => match self.checkpoint(self.shard_id, tx).await? {
                 Some(found) => (self.shard_id, found, MismatchTrust::Gap),
-                None => return Ok(ComparedSlot::empty(self.shard_id)),
+                None => return Ok((ComparedSlot::empty(self.shard_id), Turn::Newest)),
             },
             Row::Held(held) => match self.checkpoint(held.place(), tx).await? {
                 Some(found) if held.same_slot(&found) => {
@@ -736,30 +738,25 @@ impl GatewaySessionStore {
                     (place, found, held.trust().on_mismatch())
                 }
             },
-            Row::Next(_) => return Ok(ComparedSlot::empty(self.shard_id)),
+            Row::Next(_) => return Ok((ComparedSlot::empty(self.shard_id), Turn::Newest)),
         };
-        if place != self.shard_id {
-            // Only the newest bot saves joins and leaves. If it has ended, this one has
-            // to start again and take over its session, and gets what that one missed.
-            let newest_runs: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM gateway_sessions
-                     WHERE guild_id = $1 AND shard_id = $2
-                       AND updated_at >= to_timestamp($3::double precision / 1000))",
-            )
-            .bind(&self.guild_id)
-            .bind(self.shard_id)
-            .bind(session.updated_at_ms.saturating_sub(NEWEST_SILENT_MS))
-            .fetch_one(tx)
-            .await?;
-            if !newest_runs {
-                return Err(record_changed());
+        let turn = if place == self.shard_id {
+            Turn::Newest
+        } else {
+            // Only the newest bot goes on saving joins and leaves. If it has ended, this one
+            // has to start again and take over its session, and gets what that one missed.
+            let has_list_since_ms = self
+                .newest_has_list_since(tx, session.updated_at_ms.saturating_sub(NEWEST_SILENT_MS))
+                .await?
+                .ok_or_else(record_changed)?;
+            Turn::Older {
+                place,
+                has_list_since_ms,
             }
-        }
-        Ok(ComparedSlot::from_locked(
-            place,
-            found,
-            &session.session_id,
-            fallback,
+        };
+        Ok((
+            ComparedSlot::from_locked(place, found, &session.session_id, fallback),
+            turn,
         ))
     }
 
@@ -1161,7 +1158,7 @@ impl GatewaySessionStore {
 
     /// Discord refused to resume the session, or ended it. If another bot saved it, that one
     /// may still run, and only its next start can get what it does not save. So the address
-    /// stays then.
+    /// stays then. It also stays if another bot resumed the session and has saved in it since.
     pub async fn session_ended(&self) -> Result<(), sqlx::Error> {
         self.leave_session(true).await
     }
@@ -1188,7 +1185,8 @@ impl GatewaySessionStore {
         // The new time shows a rollback import that a bot ran here.
         sqlx::query(
             "UPDATE gateway_sessions
-             SET resume_url = CASE WHEN $5 THEN resume_url ELSE '' END,
+             SET resume_url = CASE WHEN $5 AND (NOT $6 OR verified_checkpoint <> $7)
+                                   THEN resume_url ELSE '' END,
                  updated_at = GREATEST(updated_at, statement_timestamp())
              WHERE guild_id = $1 AND shard_id % $3 = $2 AND session_id = $4",
         )
@@ -1196,7 +1194,9 @@ impl GatewaySessionStore {
         .bind(self.shard_id)
         .bind(OLDER)
         .bind(held.session_id())
-        .bind(by_discord && !held.own())
+        .bind(by_discord)
+        .bind(held.own())
+        .bind(held.mark())
         .execute(&mut *tx)
         .await?;
         mark_gateway_started(&mut tx).await?;
@@ -1295,6 +1295,7 @@ impl GatewaySessionStore {
             && lifecycle.is_empty()
             && music_departure.is_none()
             && FunnelDispatch::compatible(&batch)
+            && !two_bots::is_shared(&batch)
         {
             let outcomes = self
                 .commit_funnel_group(vec![FunnelDispatch {
@@ -1341,13 +1342,21 @@ impl GatewaySessionStore {
         };
         self.lock_funnel_checkpoint(&mut tx, writes_event_store)
             .await?;
-        let slot = self.place_for(&row, &mut tx, session).await?;
-        let place = slot.place();
-        let older = place != self.shard_id;
+        let (slot, turn) = self.place_for(&row, &mut tx, session).await?;
+        let (place, older) = (turn.place(self.shard_id), turn != Turn::Newest);
+        let share = self.share(&mut tx, turn, session, &mut batch).await?;
         if older {
-            only_messages(&mut batch);
+            if let Some(capture) = &mut capture {
+                capture.activity.clear();
+            }
+        }
+        if share == Share::Rest {
             job = job.filter(|job| job.payload.starts_with(INTERACTION));
-            capture = None;
+            // Rows of other dispatches can wait in it.
+            capture = capture.map(|capture| GatewayCapture {
+                activity: capture.activity,
+                ..Default::default()
+            });
             lifecycle = &[];
             music_purge = None;
         }
@@ -1392,11 +1401,24 @@ impl GatewaySessionStore {
         } else {
             None
         };
+        if batch.is_server_list {
+            self.note_list(&mut tx, session).await?;
+        }
+        // The newest bot can have saved what happened to the member later.
+        let known = match batch.events.iter().find(|event| is_membership(event)) {
+            Some(event) if older => {
+                self.known_membership(&mut tx, event, batch.left_stay_ms)
+                    .await?
+            }
+            _ => None,
+        };
         let leave = batch
             .events
             .iter()
             .find(|event| event.event_type == EventType::MemberLeave);
-        let ended = match leave {
+        // A member who is back since is in another stay.
+        let is_back = known.as_ref().is_some_and(|known| known.joined_later);
+        let ended = match leave.filter(|_| !is_back) {
             Some(leave) => Some(end_stay(&mut tx, &self.guild_id, leave).await?),
             None => None,
         };
@@ -1578,6 +1600,9 @@ impl GatewaySessionStore {
                 .execute(&mut *tx)
                 .await?;
             }
+        }
+        if let Some(known) = known {
+            self.keep_later_membership(&mut tx, &known).await?;
         }
         let job_id = if let Some(job) = job {
             // An archive holds no jobs. Restored in place, it takes the checkpoint
@@ -1938,16 +1963,6 @@ impl GatewaySessionStore {
             .map(|row| milestone_event(guild_id, row))
             .collect()
     }
-}
-
-/// What an older bot still saves: the messages, because Discord can have sent one to it
-/// alone. The newest bot saves the rest, and both would store a leave twice.
-fn only_messages(batch: &mut FunnelBatch) {
-    batch.events.retain(is_message_milestone);
-    batch.bots.clear();
-    batch.snapshots.clear();
-    batch.invite_snapshots.clear();
-    batch.discord_join = None;
 }
 
 /// Insert an event, with its projection and journal entry. False if it has a row.

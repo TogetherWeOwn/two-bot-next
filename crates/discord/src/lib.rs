@@ -9,6 +9,7 @@ pub mod audit_mirror;
 mod automation_admission;
 pub mod automod;
 pub mod automod_activation;
+pub mod automod_lane;
 pub mod automod_preview_handler;
 pub mod brand;
 pub mod channel_access;
@@ -40,6 +41,7 @@ mod drop_poison_test_serial;
 pub mod executor;
 mod executor_metrics;
 pub mod flow;
+pub mod give_way;
 #[cfg(feature = "db")]
 pub mod giveaway;
 

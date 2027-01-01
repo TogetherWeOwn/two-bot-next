@@ -248,10 +248,6 @@ impl ComparedSlot {
         }
     }
 
-    pub(super) fn place(&self) -> i32 {
-        self.place
-    }
-
     pub(super) fn trust(&self) -> Trust {
         self.trust.raw()
     }

@@ -197,6 +197,18 @@ async fn run_replay(
     mock: &MockRest,
     missed: &[Value],
 ) -> (Vec<String>, Vec<String>, String) {
+    ensure_crypto_provider();
+    let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(mock.origin())).unwrap();
+    run_replay_with(pool, mock, missed, executor).await
+}
+
+/// The same with this executor for automod.
+async fn run_replay_with(
+    pool: &PgPool,
+    mock: &MockRest,
+    missed: &[Value],
+    executor: ActionExecutor,
+) -> (Vec<String>, Vec<String>, String) {
     let already = mock.requests().len();
     let mark = crate::tracing_capture::global().mark();
     let mut ws = gateway(true).await;
@@ -214,8 +226,6 @@ async fn run_replay(
         ]
         .map(|(key, value)| (key.to_owned(), value.to_owned())),
     );
-    ensure_crypto_provider();
-    let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(mock.origin())).unwrap();
     let guild = staging_guild_id();
     let resolved = automod_gateway::resolve(&vars, guild).unwrap().unwrap();
     let automod = automod_gateway::build(resolved, pool.clone(), executor);
@@ -531,6 +541,137 @@ async fn onboarding_queue_automod_uncertain_timeout_logs_only_on_record_message_
             has_logged_message_id(&retained, timeout_msg),
             "on-record message {timeout_msg} missing from UncertainTimeout logs:\n{logs}"
         );
+    })
+    .await;
+
+    mock.shutdown().await;
+    db.close().await.expect("drop the owned database");
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+/// Automod also retains a claim after a wait for the send lane: when Discord fails the
+/// delete that it sent after the wait, and when the lane does not get free at all.
+#[tokio::test]
+async fn onboarding_queue_automod_logs_only_on_record_message_ids_after_a_wait() {
+    const SHORT: Duration = Duration::from_millis(300);
+    let _serial = AUTOMOD_LOG_SERIAL.lock().await;
+    let url = std::env::var("TWO_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci".into());
+    let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("guarded disposable database");
+    let newcomer: u64 = 390_000_000_000_000_021;
+    let erased: u64 = 390_000_000_000_000_022;
+    let stays: u64 = 390_000_000_000_000_023;
+    let last_newcomer: u64 = 390_000_000_000_000_024;
+
+    let faults = Arc::new(Mutex::new(Faults::default()));
+    let seen = Arc::clone(&faults);
+    let lane = SharedLane::new(0..0, usize::MAX);
+    let shared = Arc::clone(&lane);
+    // Another call takes the lane right after automod has read the author, so it has the
+    // lane when automod wants to delete. After the last author it keeps the lane.
+    let busy_after = Mutex::new(HashMap::from([
+        (newcomer, Some(SHORT)),
+        (erased, Some(SHORT)),
+        (stays, Some(SHORT)),
+        (last_newcomer, None),
+    ]));
+    let mock = MockRest::with_responder(move |request| {
+        let read = request.path.rsplit_once("/members/");
+        let author = read.and_then(|(_, id)| id.parse::<u64>().ok());
+        let busy = author.and_then(|id| busy_after.lock().unwrap().remove(&id));
+        if let Some(busy_for) = busy {
+            shared.held.store(true, Ordering::SeqCst);
+            if let Some(busy_for) = busy_for {
+                let lane = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    tokio::time::sleep(busy_for).await;
+                    lane.held.store(false, Ordering::SeqCst);
+                });
+            }
+        }
+        reply(&seen.lock().unwrap(), request)
+    })
+    .await;
+
+    let result = bounded_by(Duration::from_secs(60), async {
+        seed_member(db.pool(), 1, stays).await;
+        seed_member(db.pool(), 2, erased).await;
+        erase_member(
+            db.pool(),
+            TWO_STAGING_GUILD_ID,
+            &erased.to_string(),
+            ErasureMode::Execute {
+                actor: "automod-log-test",
+            },
+        )
+        .await
+        .unwrap();
+
+        let (from_newcomer, from_erased) = ("590000000000000021", "590000000000000022");
+        let (from_stays, never_sent) = ("590000000000000023", "590000000000000024");
+        let missed = [
+            staging_message(3, from_newcomer, newcomer, FORBIDDEN),
+            staging_message(4, from_erased, erased, FORBIDDEN),
+            staging_message(5, from_stays, stays, FORBIDDEN),
+            staging_message(6, never_sent, last_newcomer, FORBIDDEN),
+        ];
+        {
+            let mut state = faults.lock().unwrap();
+            state.here.extend([newcomer, erased, stays, last_newcomer]);
+            state.fail_deletes = true;
+            for event in &missed {
+                let id = event["d"]["id"].as_str().unwrap().to_owned();
+                state.messages.insert(id, event["d"].clone());
+            }
+        }
+
+        ensure_crypto_provider();
+        let executor =
+            ActionExecutor::with_admission(TOKEN.into(), Some(mock.origin()), lane).unwrap();
+        let (deleted, timed_out, logs) = run_replay_with(db.pool(), &mock, &missed, executor).await;
+
+        let sent = [from_newcomer, from_erased, from_stays];
+        assert_eq!(deleted, sent, "the lane refuses the last delete");
+        assert!(timed_out.is_empty(), "uncertain delete sends no timeout");
+        let read: Vec<String> = mock
+            .requests()
+            .iter()
+            .filter(|request| request.method == "GET")
+            .filter_map(|request| Some(request.path.split_once("/messages/")?.1.to_owned()))
+            .collect();
+        assert_eq!(read, sent, "automod reads a message only after a wait");
+
+        let stored: Vec<(String, i32)> =
+            sqlx::query_as("SELECT user_id, violation_count FROM automod_violations")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored, [(stays.to_string(), 1)]);
+        for forbidden_id in [
+            newcomer.to_string(),
+            erased.to_string(),
+            last_newcomer.to_string(),
+            from_newcomer.to_owned(),
+            from_erased.to_owned(),
+            never_sent.to_owned(),
+        ] {
+            let tables = tables_with_text(db.pool(), &forbidden_id).await;
+            assert!(tables.is_empty(), "{forbidden_id} stored in {tables:?}");
+            assert!(
+                !logs.contains(&forbidden_id),
+                "unrecorded ID {forbidden_id} leaked to process logs:\n{logs}"
+            );
+        }
+
+        let retained = retain_lines(&logs, "UncertainDelete");
+        assert_eq!(count_without_message_id(&retained), 3, "{logs}");
+        // Other tests of this server write to the same log, with their own message IDs.
+        let named = retained.iter().filter(|line| line.contains(from_stays));
+        assert_eq!(named.count(), 1, "{logs}");
     })
     .await;
 

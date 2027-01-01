@@ -11,7 +11,7 @@ use std::ops::RangeInclusive;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -835,6 +835,7 @@ struct LateSave {
     runtime: Arc<CommandRuntime>,
     idle: usize,
     post: JoinHandle<ActivityOutcome>,
+    wait: tokio::task::AbortHandle,
     last_message: u64,
     lock: sqlx::Transaction<'static, sqlx::Postgres>,
 }
@@ -845,6 +846,7 @@ async fn post_with_a_late_save(discord: &Discord, pool: &PgPool, lock: &'static 
     let post = say_and_hold_the_post(discord, &runtime).await;
     let (last_message, outcome) = say(discord, &runtime).await;
     assert_eq!(outcome, ActivityOutcome::Held);
+    let wait = runtime.sticky_wait_handle(CHANNEL);
     let mut held = pool.begin().await.expect("lock transaction");
     sqlx::query(lock)
         .execute(&mut *held)
@@ -857,6 +859,7 @@ async fn post_with_a_late_save(discord: &Discord, pool: &PgPool, lock: &'static 
         runtime,
         idle,
         post,
+        wait,
         last_message,
         lock: held,
     }
@@ -880,16 +883,19 @@ async fn queries_wait_for_the_lock(pool: &PgPool, expected: i64) {
         .expect("the queries reach the lock");
 }
 
-async fn the_wait_ends_before_the_save(late: &LateSave) {
+async fn the_wait_ends_before_the_save(
+    wait: &tokio::task::AbortHandle,
+    post: &JoinHandle<ActivityOutcome>,
+) {
     let over = async {
-        while Arc::strong_count(&late.runtime) > late.idle + 1 {
+        while !wait.is_finished() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     tokio::time::timeout(2 * POST_WAIT, over)
         .await
         .expect("the wait ends");
-    assert!(!late.post.is_finished(), "the post is not saved yet");
+    assert!(!post.is_finished(), "the post is not saved yet");
 }
 
 async fn saved_late_the_sticky_still_ends_up_last(discord: &Discord, late: LateSave) {
@@ -912,7 +918,7 @@ async fn a_message_whose_wait_ends_before_the_post_is_saved_gets_the_sticky_belo
         Box::pin(async move {
             let discord = Discord::start(FirstPost::Held, Cleanup::Deleted).await;
             let late = post_with_a_late_save(&discord, db.pool(), LOCK_THE_ROW).await;
-            the_wait_ends_before_the_save(&late).await;
+            the_wait_ends_before_the_save(&late.wait, &late.post).await;
             saved_late_the_sticky_still_ends_up_last(&discord, late).await;
         })
     })
@@ -1292,7 +1298,7 @@ async fn a_late_save_that_fails_needs_the_deletion_confirmed() {
                 };
                 let discord = Discord::start(FirstPost::Held, cleanup).await;
                 let late = post_with_a_late_save(&discord, db.pool(), LOCK_THE_ROW).await;
-                the_wait_ends_before_the_save(&late).await;
+                the_wait_ends_before_the_save(&late.wait, &late.post).await;
                 late.lock.commit().await.expect("let the bot save");
                 assert_eq!(late.post.await.expect("post"), ActivityOutcome::Held);
                 tokio::time::sleep(Duration::from_secs(8)).await;
@@ -1322,6 +1328,7 @@ async fn an_administrator_who_changes_the_sticky_during_a_late_save_wins() {
                 let post = say_and_hold_the_post(&discord, &runtime).await;
                 let (last, outcome) = say(&discord, &runtime).await;
                 assert_eq!(outcome, ActivityOutcome::Held);
+                let wait = runtime.sticky_wait_handle(CHANNEL);
                 let mut lock = db.pool().begin().await.expect("lock transaction");
                 sqlx::query(LOCK_THE_ROW)
                     .execute(&mut *lock)
@@ -1343,8 +1350,8 @@ async fn an_administrator_who_changes_the_sticky_during_a_late_save_wins() {
                 queries_wait_for_the_lock(db.pool(), 1).await;
                 discord.finish.notify_one();
                 queries_wait_for_the_lock(db.pool(), 2).await;
-                tokio::time::sleep(POST_WAIT - CONFIRM_AFTER + Duration::from_millis(500)).await;
-                assert_eq!(Arc::strong_count(&runtime), idle + 2, "the wait is over");
+                the_wait_ends_before_the_save(&wait, &post).await;
+                assert!(!admin.is_finished(), "the administrator is still waiting");
                 lock.commit().await.expect("let both save");
                 admin.await.expect("administrator command");
                 assert_eq!(post.await.expect("post"), ActivityOutcome::Held);
@@ -1372,7 +1379,7 @@ async fn a_bot_stopped_during_a_late_save_posts_nothing_more() {
         Box::pin(async move {
             let discord = Discord::start(FirstPost::Held, Cleanup::Deleted).await;
             let late = post_with_a_late_save(&discord, db.pool(), LOCK_THE_ROW).await;
-            the_wait_ends_before_the_save(&late).await;
+            the_wait_ends_before_the_save(&late.wait, &late.post).await;
             drop(late.runtime.dispatch_guard());
             late.lock.commit().await.expect("let the bot save");
             late.post.await.expect("post");
@@ -1440,7 +1447,9 @@ async fn busy_channels_end_with_the_sticky_last_and_nothing_in_memory() {
 
 #[derive(Default)]
 struct QueryGate {
+    /// Count repost queries only. Exclude queries from the old-message cleanup task.
     queries: AtomicUsize,
+    clean_up: OnceLock<tokio::task::Id>,
     stop_at: AtomicUsize,
     stopped: Notify,
     go_on: Notify,
@@ -1455,6 +1464,9 @@ impl QueryGate {
             .before_acquire(move |_, _| {
                 let gate = gate.clone();
                 Box::pin(async move {
+                    if tokio::task::try_id().is_some_and(|id| gate.clean_up.get() == Some(&id)) {
+                        return Ok(true);
+                    }
                     let query = gate.queries.fetch_add(1, Ordering::SeqCst) + 1;
                     if query == gate.stop_at.load(Ordering::SeqCst) {
                         gate.stopped.notify_one();
@@ -1506,6 +1518,10 @@ async fn an_older_post_overtakes_the_newest_message(
     discord.entered().await;
     let older = discord.next_id();
 
+    let clean_up = runtime
+        .sticky_cleanup_task()
+        .expect("it runs since the first repost");
+    gate.clean_up.set(clean_up).expect("one clean-up task");
     let before = gate.queries();
     gate.stop_at.store(before + 1 + stopped, Ordering::SeqCst);
     let (newest, outcome) = say(discord, &runtime).await;
