@@ -60,9 +60,10 @@ use std::{
 use crate::member_runtime::MemberRuntime;
 use crate::reaction_queue::{Reaction, ReactionQueue, RETRY_EVERY};
 use crate::self_role_handlers::SelfRoleService;
+use futures_util::future::BoxFuture;
 use sqlx::{Pool, Postgres};
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 use twilight_gateway::Event;
 use twilight_model::{
     application::interaction::{
@@ -71,6 +72,10 @@ use twilight_model::{
     channel::message::{Message, MessageFlags},
     gateway::payload::incoming::GuildCreate,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
+    id::{
+        marker::{ChannelMarker, GuildMarker, MessageMarker},
+        Id,
+    },
 };
 use two_bot::voice_rooms::voice_claims_custom_id;
 use two_bot_core::{
@@ -93,6 +98,7 @@ use two_bot_core::{
     },
     funnel::now_millis_for_test,
     help::{canonical_help_selector, unknown_help_branch_correction, unknown_help_correction},
+    lfg_store,
     moderation::ModerationAction,
     router::replies::{InteractionReply, EXPIRED_COMPONENT_REPLY},
     settings::LiveSettings,
@@ -197,7 +203,10 @@ pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 /// burst can discard the other's automations.
 /// `TEXT_COMMANDS` takes every `!word` message. An answer keeps its slot while it
 /// waits for the send lane, so a burst of them must not use up `MESSAGES`.
-pub(crate) const DISPATCH_LIMITS: [usize; 7] = [16, 16, 2, 8, 8, 8, 64];
+/// `LFG_DELETES` runs one serialized coalescing drainer for deleted LFG post
+/// cleanup so deletion bursts and `lfg_posts` contention never touch `MESSAGES`
+/// and hold at most one feature-pool connection.
+pub(crate) const DISPATCH_LIMITS: [usize; 8] = [16, 16, 2, 8, 8, 8, 64, 1];
 pub(crate) const LANE_MESSAGES: usize = 0;
 pub(crate) const LANE_INTERACTIONS: usize = 1;
 const LANE_REGISTRY: usize = 2;
@@ -205,6 +214,54 @@ pub(crate) const LANE_PRIVILEGED: usize = 3;
 pub(crate) const LANE_BUSY: usize = 4;
 pub(crate) const LANE_REACTIONS: usize = 5;
 pub(crate) const LANE_TEXT_COMMANDS: usize = 6;
+pub(crate) const LANE_LFG_DELETES: usize = 7;
+
+const LFG_DELETE_QUEUE_LIMIT: usize = 8_192;
+const LFG_DELETE_BATCH_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct LfgDeleteQueue {
+    order: VecDeque<u64>,
+    by_channel: HashMap<u64, Vec<u64>>,
+    queued: usize,
+    active: bool,
+    generation: u64,
+}
+
+impl LfgDeleteQueue {
+    fn push(&mut self, channel: u64, messages: &[Id<MessageMarker>]) -> bool {
+        if self.queued.saturating_add(messages.len()) > LFG_DELETE_QUEUE_LIMIT {
+            return false;
+        }
+        let entry = self.by_channel.entry(channel).or_insert_with(|| {
+            self.order.push_back(channel);
+            Vec::with_capacity(messages.len())
+        });
+        entry.extend(messages.iter().map(|id| id.get()));
+        self.queued += messages.len();
+        true
+    }
+
+    fn pop_batch(&mut self, limit: usize) -> Option<(u64, Vec<u64>)> {
+        while let Some(channel) = self.order.pop_front() {
+            let Some(ids) = self.by_channel.get_mut(&channel) else {
+                continue;
+            };
+            if ids.len() <= limit {
+                if let Some(ids) = self.by_channel.remove(&channel) {
+                    self.queued -= ids.len();
+                    return Some((channel, ids));
+                }
+            } else {
+                let taken: Vec<u64> = ids.drain(..limit).collect();
+                self.queued -= taken.len();
+                self.order.push_back(channel);
+                return Some((channel, taken));
+            }
+        }
+        None
+    }
+}
 
 /// Restriction replies to other guilds in flight at once. They use no lane, so
 /// another guild cannot fill one or add to this guild's drop counters.
@@ -225,6 +282,7 @@ struct DispatchTasks {
     stopped: bool,
     sticky_cleanup: Option<tokio::task::AbortHandle>,
     help: help_ingress::HelpTasks,
+    lfg_deletes: LfgDeleteQueue,
     lanes: [Vec<tokio::task::AbortHandle>; DISPATCH_LIMITS.len()],
     other_guild_replies: Vec<tokio::task::AbortHandle>,
     sticky_waits: HashMap<u64, StickyWait>,
@@ -309,6 +367,14 @@ enum StickyLook<'a> {
 }
 
 impl DispatchTasks {
+    /// Box only admitted work so all lanes share one Tokio task implementation.
+    fn start_worker(&mut self, lane: usize, work: BoxFuture<'static, ()>) {
+        let task = tokio::spawn(work);
+        self.lanes[lane].push(task.abort_handle());
+        #[cfg(test)]
+        crate::command_runtime_tests::capture_dispatch_worker(task);
+    }
+
     /// Record a refused event on `lanes`: increment each lane's drop counter
     /// (test-visible mirror of the global `two_bot_dispatch_drops_total{lane}`
     /// counter, incremented alongside) and emit at most one `warn!` per 60 s
@@ -318,7 +384,7 @@ impl DispatchTasks {
     fn record_drop(&mut self, lanes: &[usize], reason: &'static str, message: &'static str) {
         for &lane in lanes {
             self.drops[lane] = self.drops[lane].saturating_add(1);
-            let label = if lane == LANE_TEXT_COMMANDS {
+            let label = if lane == LANE_TEXT_COMMANDS || lane == LANE_LFG_DELETES {
                 LANE_MESSAGES
             } else {
                 lane
@@ -341,7 +407,7 @@ impl DispatchTasks {
 /// as a refused message.
 const _: () = assert!(
     two_bot_core::metrics::DISPATCH_LANES.len() == LANE_TEXT_COMMANDS
-        && DISPATCH_LIMITS.len() == LANE_TEXT_COMMANDS + 1
+        && DISPATCH_LIMITS.len() == LANE_LFG_DELETES + 1
 );
 
 /// Cancels admitted work on gateway exit, including supervisor cancellation.
@@ -366,10 +432,32 @@ impl Drop for CommandDispatchGuard {
         for handle in tasks.other_guild_replies.drain(..) {
             handle.abort();
         }
-        for lane in &mut tasks.lanes {
+        // Admitted deletes only settle database state. Let the bounded queue
+        // drain across a gateway reconnect after closing admission above.
+        for (index, lane) in tasks.lanes.iter_mut().enumerate() {
+            if index == LANE_LFG_DELETES {
+                continue;
+            }
             for handle in lane.drain(..) {
                 handle.abort();
             }
+        }
+    }
+}
+
+struct LfgDeleteWorkerGuard {
+    runtime: Arc<CommandRuntime>,
+    generation: u64,
+}
+
+impl Drop for LfgDeleteWorkerGuard {
+    fn drop(&mut self) {
+        let mut tasks = two_bot_core::metrics::recover_drop_poison(
+            self.runtime.tasks.lock(),
+            "command_dispatch_guard",
+        );
+        if tasks.lfg_deletes.generation == self.generation {
+            tasks.lfg_deletes.active = false;
         }
     }
 }
@@ -1111,10 +1199,7 @@ impl CommandRuntime {
             let handles = &mut tasks.lanes[lane];
             handles.retain(|handle| !handle.is_finished());
             if handles.len() < DISPATCH_LIMITS[lane] {
-                let task = tokio::spawn(work);
-                handles.push(task.abort_handle());
-                #[cfg(test)]
-                crate::command_runtime_tests::capture_dispatch_worker(task);
+                tasks.start_worker(lane, Box::pin(work));
                 return true;
             }
         }
@@ -1631,6 +1716,12 @@ impl CommandRuntime {
                     self.admit_interaction(interaction, receipt, ack)
                 }
             }
+            Event::MessageDelete(deleted) => {
+                self.close_deleted_lfg_posts(deleted.guild_id, deleted.channel_id, &[deleted.id])
+            }
+            Event::MessageDeleteBulk(deleted) => {
+                self.close_deleted_lfg_posts(deleted.guild_id, deleted.channel_id, &deleted.ids)
+            }
             Event::BanRemove(ban) if ban.guild_id.get() == self.guild_id => {
                 let Some(member) = self.member.clone() else {
                     return false;
@@ -1669,6 +1760,82 @@ impl CommandRuntime {
                 })
             }
             _ => false,
+        }
+    }
+
+    /// Nobody can join or leave an LFG post without its message. Left open, the
+    /// post stays in `/lfg-list` and counts against the server's limit.
+    fn close_deleted_lfg_posts(
+        self: &Arc<Self>,
+        guild: Option<Id<GuildMarker>>,
+        channel: Id<ChannelMarker>,
+        messages: &[Id<MessageMarker>],
+    ) -> bool {
+        if !self.interactions.router.serves_lfg()
+            || guild.map(Id::get) != Some(self.guild_id)
+            || messages.is_empty()
+        {
+            return false;
+        }
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped {
+            return false;
+        }
+        if !tasks.lfg_deletes.push(channel.get(), messages) {
+            tasks.record_drop(
+                &[LANE_LFG_DELETES],
+                "lfg delete queue full",
+                "command dispatch saturated; LFG deletion not admitted (sampled; see two_bot_dispatch_drops_total)",
+            );
+            return false;
+        }
+        if !tasks.lfg_deletes.active {
+            tasks.lfg_deletes.active = true;
+            tasks.lfg_deletes.generation = tasks.lfg_deletes.generation.wrapping_add(1);
+            let generation = tasks.lfg_deletes.generation;
+            tasks.lanes[LANE_LFG_DELETES].retain(|handle| !handle.is_finished());
+            let runtime = Arc::clone(self);
+            tasks.start_worker(
+                LANE_LFG_DELETES,
+                Box::pin(runtime.drain_deleted_lfg_posts(generation)),
+            );
+        }
+        true
+    }
+
+    async fn drain_deleted_lfg_posts(self: Arc<Self>, generation: u64) {
+        let _guard = LfgDeleteWorkerGuard {
+            runtime: Arc::clone(&self),
+            generation,
+        };
+        let guild = self.guild_id.to_string();
+        loop {
+            let batch = {
+                let mut tasks = self.tasks.lock().expect("command task scope");
+                match tasks.lfg_deletes.pop_batch(LFG_DELETE_BATCH_LIMIT) {
+                    Some(batch) => batch,
+                    None => {
+                        if tasks.lfg_deletes.generation == generation {
+                            tasks.lfg_deletes.active = false;
+                        }
+                        return;
+                    }
+                }
+            };
+            let (channel, ids) = batch;
+            let channel = channel.to_string();
+            let messages: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+            let at = two_bot_core::now_iso();
+            match lfg_store::close_deleted_lfg_posts(&self.pool, &guild, &channel, &messages, &at)
+                .await
+            {
+                Ok(0) => {}
+                Ok(closed) => info!(closed, "closed LFG posts whose message was deleted"),
+                Err(err) => warn!(
+                    reason = db_class(&err),
+                    "LFG post stays open although its message was deleted"
+                ),
+            }
         }
     }
 

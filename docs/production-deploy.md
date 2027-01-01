@@ -297,13 +297,26 @@ skips it.
 `Refusing music qualify: production does not serve one readable Discord app ID`
 means that this variable is missing, repeated, not a possible Discord ID, or
 stored as a secret, whose value Cloudflare never returns. `music.wrangler.toml`
-does not declare it, and a release removes a plain-text variable that the file
-does not declare. So these runs stay refused until a reviewed change adds the ID
-to `[env.production.vars]`. Get the ID from Discord, with the token that
-production uses. Do not take it from a token's name. If a secret with that name
+declares it under `[env.production.vars]`, because a release removes a plain-text
+variable that the file does not declare. The refusal ends with the first
+production release that carries the declaration. If a secret with that name
 exists, Wrangler warns and then replaces it.
 
-The check compares what production declares. It does not prove that production's
+That replacement removes the secret, so every later release needs the line.
+Without it, production builds no music cards and refuses their buttons. Keep the
+line in a revert, and merge a forward change instead of releasing a commit without it.
+If such a commit is already live, release a newer one that has the line. Do not store
+the ID as a secret by hand: that makes a live version without the commit tag, and
+`drain` then refuses until the next release.
+
+If production's token moves to another app, change the ID in the same reviewed
+release, in `music.wrangler.toml` and in `MUSIC_APPS` in
+`wrangler/test/observability-config.test.ts`.
+Get the ID from Discord, with the token that production uses. Do not take it from a
+token's name. That test refuses any other ID and an ID in any other section, but it
+cannot tell who owns the token. With a wrong ID, every music button answers HTTP 401.
+
+`qualify` compares what production declares. It does not prove that production's
 stored token belongs to that app, and it cannot see an upload made outside these
 workflows. It is not proof of an exit, and `promote` does not read it.
 

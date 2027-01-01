@@ -59,7 +59,11 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return init?.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json(card);
   }
   // After it deleted the card, the Worker looks for copies.
-  if (url === `https://discord.com/api/v10/channels/${CHANNEL}`) return Response.json({ code: 10003 }, { status: 404 });
+  if (url.startsWith(`${messages}?`)) return Response.json([]);
+  const bits = String((1n << 10n) | (1n << 16n) | (1n << 20n) | (1n << 31n));
+  if (url === `https://discord.com/api/v10/channels/${CHANNEL}`) return Response.json({ guild_id: GUILD, permission_overwrites: [] });
+  if (url === `https://discord.com/api/v10/guilds/${GUILD}`) return Response.json({ owner_id: "1", roles: [{ id: GUILD, permissions: bits }] });
+  if (url.startsWith(`https://discord.com/api/v10/guilds/${GUILD}/members/`)) return Response.json({ roles: [] });
   throw Error(`unexpected fetch ${url}`);
 }) as typeof fetch;
 
@@ -396,8 +400,8 @@ for (const fault of [undefined, "player unreachable", "answer lost"] as const) {
 }
 
 test("Restore adds no songs of its card in the place of a queue that only starts to wait during the press", async () => {
-  const { faults, replace, wait, retry, queue, play, waiting, epoch, tell, save, replaced, endLeaseInPress, click, shown } = room();
-  await replace(FULL);
+  const { faults, replace, wait, retry, queue, play, press, waiting, epoch, tell, save, replaced, endLeaseInPress, click, shown } = room();
+  const cardSongs = (await replace(FULL)).slice(0, 10);
   await wait(RESUME_STALE_MS);
   assert.deepEqual([waiting(), await shown()], [0, true]);
   for (let n = 200; n < 200 + FULL; n++) assert.equal(await play(n), 204);
@@ -410,7 +414,17 @@ test("Restore adds no songs of its card in the place of a queue that only starts
   assert.deepEqual(await click("restore"), ["The queue is full, so nothing was added. Try again when a song ends."]);
   assert.deepEqual([epoch(), waiting(), await shown(), await queue()], [before + 1, 1, true, []]);
   await retry(1);
-  assert.deepEqual([await queue(), await shown()], [saved, false]);
+  assert.deepEqual([await queue(), await shown()], [saved, true]);
+  // The replacement recovered its own queue. The card still holds all ten refused songs.
+  for (let n = 0; n < cardSongs.length; n++) assert.equal(await press("skip"), 204);
+  const remaining = await queue();
+  assert.deepEqual(await click("restore"), [`Restored 10 songs in <#${CHANNEL}>.`]);
+  const after = await queue();
+  assert.deepEqual(after.filter((n) => n >= 200), remaining);
+  assert.deepEqual(after.filter((n) => n < 200), cardSongs);
+  assert.equal(await shown(), false);
+  assert.deepEqual(await click("restore"), [ENDED]);
+  assert.deepEqual(await queue(), after);
 });
 
 for (const stopped of [false, true]) {

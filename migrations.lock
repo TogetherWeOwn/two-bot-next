@@ -665,9 +665,17 @@
       "sha256": "36ef624493d00ca6e2a329989e69813ca3f37c555518f06df7255d5185401a44",
       "justification": "Creates empty sticky_old_messages with guild and due indexes and updated_at for rollback exports. It keeps each message of a replaced or removed sticky until Discord confirms that it is gone (#3657). Older builds ignore it. Grants it to the runtime role only, so the bot can use it before the role plan is applied again."
     },
+    "crates/cutover/migrations/0518_scheduled_slot.sql": {
+      "sha256": "004a0a68b9d79ff96fb4cb2346435a4e285296035db49c566ea72aa0d4fcb37f",
+      "justification": "Keep the scheduled time of the running occurrence so a late post does not move later ones (#3543); nullable text cleared when any release replaces a schedule."
+    },
     "crates/cutover/migrations/0519_gateway_starts.sql": {
       "sha256": "fd12ea5c9cf84a17f95c49b8561bd4a10960019ca9a8eca04805a31cb1932c25",
       "justification": "Record that a gateway ran on this database since restore or rollback import so session clearing cannot drop repeat-privacy refusal evidence (#3718); additive table ignored by older builds, granted to runtime and read-only roles."
+    },
+    "crates/cutover/migrations/0520_lfg_open_message_index.sql": {
+      "sha256": "ee9c18f2e34f83b17a1e52020681164c540ff3fd4cdb7c955ff549f71934d32e",
+      "justification": "Add a partial index on open LFG posts by (guild_id, channel_id, message_id) so message-delete lookups never scan closed history (#3789)."
     }
   }
 }

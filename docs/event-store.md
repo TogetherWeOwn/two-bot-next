@@ -291,10 +291,10 @@ directive is armed. It also does so when Discord refuses the RESUME.
 The counter also misses two kinds of loss after an accepted RESUME.
 
 - **Every restart.** A new process needs a new session to learn which servers the
-  bot is in. Once the bot commits the first `RESUMED`, it drops the connection and
-  sends IDENTIFY. If Discord replays a `RESUMED` from an earlier start, the bot
-  loses the remaining votes in the replay. Votes cast between the first
-  `RESUMED` and the new session are also lost.
+  bot is in. After the bot commits `RESUMED`, it reads what Discord still sends on that
+  session, for at most 2.5 seconds, and then sends IDENTIFY. It stores the votes that
+  it reads. Votes that it does not get to in that time are lost, and so are votes cast
+  before the new session starts.
 - **A changed record.** If an erasure, a restore or an import changed the record, the bot
   passes over replayed events that name anyone without a `members` row, and the cursor
   moves past them. When the bot skips a presence update this way, it immediately
@@ -306,6 +306,7 @@ When the next start does not resume, three groups of votes are lost:
 - **Queued but not committed:** normally one save or none. With a slow database, the queue
   holds up to 64 saves of at most 128 votes each. Two more can be outside it: the one
   being written and the one that did not fit. Reading pauses when the queue is full.
+  While a restart opens its new session, up to 1,024 more wait in memory before that.
 - **Cast while the bot had no session:** these never arrived. Only the length of the
   outage limits them.
 
