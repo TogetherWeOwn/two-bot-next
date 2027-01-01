@@ -607,3 +607,62 @@ async fn replaying_the_second_join_time_does_not_reopen_the_stay() {
     db.close().await.unwrap();
     assert_eq!(found, (1, 1, 2, None));
 }
+
+/// The two observations of a return can straddle the receipt of the first
+/// leave. Vary both stay starts independently and let either bot save first.
+#[tokio::test]
+async fn skew_on_both_stays_does_not_split_a_return() {
+    let Some(db) = database().await else { return };
+    let mut guild = GUILD;
+    let mut wrong = Vec::new();
+    for gap in [900, 2_500] {
+        for initial in [-300, 0, 300] {
+            for skew in [-350, 350] {
+                for length in [3, 4] {
+                    for order in orders(length, length) {
+                        guild += 1;
+                        let mut bots = two_bots(db.pool(), guild).await;
+                        bots[1].list(T - 100).await;
+                        let mut next = [0, 0];
+                        let mut back = None;
+                        for &old in &order {
+                            let i = usize::from(!old);
+                            let first = [T, T + initial][i];
+                            let second = T + gap + [0, skew][i] - skew / 2;
+                            let (did, start, receipt) = match next[i] {
+                                0 => (Join, first, T + 500),
+                                1 => (Leave, first, T + gap),
+                                2 => {
+                                    back.get_or_insert(second);
+                                    (Join, second, T + 3_000)
+                                }
+                                _ => (Leave, second, T + 4_000),
+                            };
+                            bots[i]
+                                .member(did, start, receipt + i as i64 * 20, Some(start))
+                                .await
+                                .unwrap();
+                            next[i] += 1;
+                        }
+                        let got = stored(db.pool(), guild).await;
+                        let expected = if length == 3 {
+                            (2, 1, 3, back)
+                        } else {
+                            (2, 2, 4, None)
+                        };
+                        if got != expected {
+                            wrong.push(format!("{gap} {initial} {skew} {order:?} {got:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    db.close().await.unwrap();
+    assert!(
+        wrong.is_empty(),
+        "{} failures: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}

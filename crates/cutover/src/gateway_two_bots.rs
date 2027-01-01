@@ -187,6 +187,8 @@ impl GatewaySessionStore {
     /// Whether another bot stored this join already. It has the time that Discord gave. If
     /// Discord gave none, it has the time at which each bot got it. A known stay
     /// can end before a return even if the leave reaches us after the return.
+    /// A receipt between two join timestamps cannot separate them if the
+    /// leave ended a stay that began before both observations.
     /// Only a leave this bot saw proves that ordering. The other bot may have
     /// already stored the entire stay before this bot saves its copy of the join.
     /// The join writer may have been second to save the leave. Match either
@@ -217,7 +219,9 @@ impl GatewaySessionStore {
                        SELECT FROM events AS leave
                        WHERE guild_id = $1 AND member_id = $2 AND event_type = 'member_leave'
                          AND ((occurred_at > LEAST(stored.occurred_at, $3::timestamptz)
-                               AND occurred_at < GREATEST(stored.occurred_at, $3::timestamptz))
+                               AND occurred_at < GREATEST(stored.occurred_at, $3::timestamptz)
+                               AND COALESCE(to_timestamp(substring(leave.metadata FROM $5)::double precision / 1000)
+                                   >= LEAST(stored.occurred_at, $3::timestamptz), true))
                               OR (stored.occurred_at < $3::timestamptz
                                   AND ((strpos(metadata, $6) > 0) = $7 OR strpos(metadata, $8) > 0)
                                   AND ARRAY[stored.occurred_at, stored.alternate]
@@ -274,6 +278,8 @@ impl GatewaySessionStore {
     /// leaves identifies distinct stays. On resume the older bot may have saved a
     /// leave outside normal receipt skew. Only extend matching for that direction
     /// during the resume window, without a recorded return.
+    /// Two short stays may both be within tolerance. Prefer a proven match
+    /// on the join's two start times before comparing receipt times.
     async fn other_bot_stored_leave(
         &self,
         tx: &mut PgConnection,
@@ -317,7 +323,15 @@ impl GatewaySessionStore {
                                AND event_type = 'member_join'
                                AND occurred_at > LEAST(at, new_at)
                                AND occurred_at < GREATEST(at, new_at))
-                 END ORDER BY leave_id DESC LIMIT 1",
+                 END
+             ORDER BY CASE WHEN began = new_began OR EXISTS (
+                          SELECT FROM events
+                          WHERE guild_id = $1 AND member_id = $2 AND event_type = 'member_join'
+                            AND occurred_at IN (began, new_began)
+                            AND to_timestamp(substring(metadata FROM $11)::double precision / 1000)
+                                = CASE WHEN occurred_at = began THEN new_began ELSE began END
+                      ) THEN 0 ELSE 1 END,
+                      abs(extract(epoch FROM at - new_at)), leave_id DESC LIMIT 1",
         )
         .bind(&self.guild_id)
         .bind(leave.member_id.map(|id| id.to_string()))
@@ -329,6 +343,7 @@ impl GatewaySessionStore {
         .bind(newest)
         .bind(leave_marker(OLDER_LEAVE))
         .bind(SESSION_MAX_AGE_MS as f64)
+        .bind(stay_pattern(OTHER_STAY_BEGAN))
         .fetch_optional(&mut *tx)
         .await?;
         let Some((id, metadata)) = matched else {
@@ -414,6 +429,7 @@ impl GatewaySessionStore {
     /// Read what is on record about the member of `event`, before that is stored. A leave
     /// can have a later time than the return after it. Compare the stay starts directly
     /// for ordering. The tolerance used to match duplicate events could hide a return.
+    /// An exact alternate start on the current join still refers to the same stay.
     pub(super) async fn known_membership(
         &self,
         tx: &mut PgConnection,
@@ -424,7 +440,11 @@ impl GatewaySessionStore {
             "SELECT member_id, joined_at, join_source, left_at, stay_proven, inactive_flagged_at,
                     COALESCE(joined_at > COALESCE(
                         to_timestamp($4::double precision / 1000),
-                        $3::timestamptz), false) AS joined_later,
+                        $3::timestamptz), false) AND NOT EXISTS (
+                        SELECT FROM events
+                        WHERE guild_id = $1 AND member_id = $2 AND event_type = 'member_join'
+                          AND occurred_at = members.joined_at
+                          AND substring(metadata FROM $7)::double precision = $4::double precision) AS joined_later,
                     COALESCE(left_at > $3::timestamptz, false) AND NOT EXISTS (
                         SELECT FROM events
                         WHERE $6 AND guild_id = $1 AND member_id = $2
@@ -439,6 +459,7 @@ impl GatewaySessionStore {
         .bind(left_stay_ms)
         .bind(stay_pattern(STAY_BEGAN))
         .bind(event.event_type == EventType::MemberJoin)
+        .bind(stay_pattern(OTHER_STAY_BEGAN))
         .fetch_optional(tx)
         .await
     }
