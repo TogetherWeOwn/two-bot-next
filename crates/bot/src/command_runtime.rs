@@ -60,6 +60,7 @@ use std::{
 use crate::member_runtime::MemberRuntime;
 use crate::reaction_queue::{Reaction, ReactionQueue, RETRY_EVERY};
 use crate::self_role_handlers::SelfRoleService;
+use futures_util::future::BoxFuture;
 use sqlx::{Pool, Postgres};
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -366,6 +367,14 @@ enum StickyLook<'a> {
 }
 
 impl DispatchTasks {
+    /// Box only admitted work so all lanes share one Tokio task implementation.
+    fn start_worker(&mut self, lane: usize, work: BoxFuture<'static, ()>) {
+        let task = tokio::spawn(work);
+        self.lanes[lane].push(task.abort_handle());
+        #[cfg(test)]
+        crate::command_runtime_tests::capture_dispatch_worker(task);
+    }
+
     /// Record a refused event on `lanes`: increment each lane's drop counter
     /// (test-visible mirror of the global `two_bot_dispatch_drops_total{lane}`
     /// counter, incremented alongside) and emit at most one `warn!` per 60 s
@@ -1190,10 +1199,7 @@ impl CommandRuntime {
             let handles = &mut tasks.lanes[lane];
             handles.retain(|handle| !handle.is_finished());
             if handles.len() < DISPATCH_LIMITS[lane] {
-                let task = tokio::spawn(work);
-                handles.push(task.abort_handle());
-                #[cfg(test)]
-                crate::command_runtime_tests::capture_dispatch_worker(task);
+                tasks.start_worker(lane, Box::pin(work));
                 return true;
             }
         }
@@ -1789,12 +1795,10 @@ impl CommandRuntime {
             let generation = tasks.lfg_deletes.generation;
             tasks.lanes[LANE_LFG_DELETES].retain(|handle| !handle.is_finished());
             let runtime = Arc::clone(self);
-            let task = tokio::spawn(async move {
-                runtime.drain_deleted_lfg_posts(generation).await;
-            });
-            tasks.lanes[LANE_LFG_DELETES].push(task.abort_handle());
-            #[cfg(test)]
-            crate::command_runtime_tests::capture_dispatch_worker(task);
+            tasks.start_worker(
+                LANE_LFG_DELETES,
+                Box::pin(runtime.drain_deleted_lfg_posts(generation)),
+            );
         }
         true
     }
