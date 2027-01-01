@@ -13,22 +13,7 @@ use std::sync::{Arc, Mutex};
 #[error("offline store fault")]
 pub struct Error;
 
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum DiscordError {
-    #[error("offline Discord unavailable")]
-    Unavailable(String),
-    #[error("offline Discord refusal")]
-    Rejected(String),
-}
-
-impl DiscordError {
-    pub fn is_safe_pre_mutation(&self) -> bool {
-        false
-    }
-    pub fn is_admission_blocked(&self) -> bool {
-        false
-    }
-}
+pub use two_bot_discord::DiscordError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -664,6 +649,22 @@ pub mod lfg_store {
         _channel: &str,
     ) -> Result<bool, Error> {
         panic!("create is outside this offline acceptance slice")
+    }
+    pub async fn arm_open_lfg_refresh(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+    ) -> Result<(), Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
+    pub async fn save_recovered_lfg_message_id(
+        _pool: &PgPool,
+        _guild: &str,
+        _id: &str,
+        _message: &str,
+        _verify_open_at: time::OffsetDateTime,
+    ) -> Result<(), Error> {
+        panic!("the sweep is outside this offline acceptance slice")
     }
     pub async fn save_lfg_message_id(
         _pool: &PgPool,
