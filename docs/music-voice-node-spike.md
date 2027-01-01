@@ -521,8 +521,20 @@ where no last word is sent. A lease reaped without an exit is not restored.
   A delivered ended card is the exception: its record also holds up to 10 song
   IDs and lengths (no member data), so it stays 10 minutes for Restore Queue,
   Start Autoplay and Join Voice, or until a new card starts in the
-  channel or one of its buttons succeeds. While the channel's
-  queue is coming back, Restore Queue only waits for it. A card is this bot's message with a `twm:<marker>:<revision>:<action>`
+  channel or one of its buttons succeeds. Once a member's Restore Queue has
+  begun, the card keeps every song the queue has not accepted for the rest of
+  those ten minutes, also across a Worker restart or a new card. While the channel's
+  queue is coming back, Restore Queue only waits for it.
+- Start Autoplay turns radio on only after the player took the Join. Until then no
+  room's setting changes, so a refused or interrupted start has nothing to undo.
+- A lost enqueue reply can leave an accepted song on the card. A retry can
+  repeat it if it is already playing, has finished, or goes to a different
+  member or room. Only matching upcoming requests by the same member are deduplicated.
+- Before a planned rollback, let members finish pending restores or wait out
+  the ten-minute card lifetime. An older Worker ignores `cards.restoring` and
+  may clear a pending list when a replacement card appears. Upgrading again
+  cannot recover a list that was cleared.
+- A card is this bot's message with a `twm:<marker>:<revision>:<action>`
   button. A recorded ID is deleted only after reading it back as the card.
   Then every copy found in history from the create boundary is deleted. The
   record is retired only after two separate passes that the bot could read
