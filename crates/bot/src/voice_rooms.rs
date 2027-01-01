@@ -10113,7 +10113,7 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 }
                 stall.snapshot(worker, last_progress);
                 let mut yield_turn = scheduler.record_inbox(accepted);
-                if draining && drain_started.is_some_and(|at| at.elapsed() >= tick_every) {
+                if draining && drain_started.is_some_and(|at| at.elapsed() >= tick) {
                     scheduler.end_drain();
                     drain_started = None;
                     yield_turn = true;
