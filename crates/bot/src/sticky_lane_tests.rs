@@ -159,7 +159,7 @@ fn bot_with(pool: &PgPool, rest: &MockRest, lane: Arc<dyn SendAdmission>) -> Arc
     CommandRuntime::new(pool.clone(), executor, router, GUILD, true)
 }
 
-fn lane(pool: &PgPool) -> PgSendAdmission {
+pub(super) fn lane(pool: &PgPool) -> PgSendAdmission {
     PgSendAdmission::new(pool.clone(), TOKEN).unwrap()
 }
 

@@ -9,6 +9,8 @@ use two_bot_discord::LevelingRuntime;
 use super::restart::saved;
 use super::*;
 
+mod window;
+
 const OLD_FRIEND: u64 = MEMBER + 1;
 const NEWCOMER: u64 = MEMBER + 2;
 const ROOM: u64 = 500;

@@ -13,9 +13,10 @@ use two_bot_core::{
     MessageLadder, Snowflake, MESSAGE_RUNGS,
 };
 
+use super::two_bots::{only_messages, Turn};
 use super::{
-    decode_error, insert_event, mark_gateway_started, milestone_event, only_messages,
-    GatewaySessionStore, Held, Row,
+    decode_error, insert_event, mark_gateway_started, milestone_event, GatewaySessionStore, Held,
+    Row,
 };
 use crate::db::{move_milestone_earlier, FunnelWrite};
 
@@ -506,8 +507,9 @@ impl GatewaySessionStore {
 
         let mut tx = self.pool.begin().await?;
         self.lock_funnel_checkpoint(&mut tx, false).await?;
-        let place = self.place_for(&mut row, &mut tx, &cursor).await?;
-        if place != self.shard_id {
+        let turn = self.place_for(&mut row, &mut tx, &cursor).await?;
+        let place = turn.place(self.shard_id);
+        if turn != Turn::Newest {
             for write in &mut writes {
                 only_messages(&mut write.batch);
             }
