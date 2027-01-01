@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 use two_bot_core::leveling::XpSource;
 use two_bot_core::leveling_store::{apply_seasonal_decay, award, award_message, award_voice};
 use two_bot_core::lobby_beacon::Timing;
-use two_bot_core::lobby_beacon_store::{record_progress, reserve, Scope};
+use two_bot_core::lobby_beacon_store::{opted_out_starters, record_progress, reserve, Scope};
 use two_bot_core::voice_seeding::SparkCandidate;
 use two_bot_core::voice_seeding_store::{grant_founding_regular, Credit};
 use two_bot_core::{format_iso_millis, now_iso, parse_iso_millis};
@@ -18,6 +18,7 @@ use two_bot_cutover::db::CutoverDb;
 use two_bot_cutover::event_voice::{flush_event_voice_presence, record_event_voice_join};
 use two_bot_cutover::mee6_xp::{apply_mee6_import, plan_mee6_import, Mee6ImportRow};
 use two_bot_cutover::privacy::{opt_back_in, opt_out_member};
+use two_bot_cutover::rollback_import::{apply_import, is_exportable_table, ImportRow};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
@@ -195,6 +196,198 @@ async fn opt_out_deletes_all_member_analytics_and_no_other_row() {
         kept.is_empty(),
         "opt-out kept the member's rows in {kept:?}"
     );
+    fixture.close().await.expect("drop database");
+}
+
+/// What a file has if these tables are exported as they are.
+async fn export(pool: &PgPool, tables: &[&str]) -> Vec<ImportRow> {
+    let mut rows = Vec::new();
+    for table in tables {
+        for row in table_rows(pool, table).await {
+            rows.push(ImportRow {
+                table: (*table).to_owned(),
+                row: serde_json::from_str(&row).expect("row"),
+            });
+        }
+    }
+    rows
+}
+
+/// The file is from before the opt-out, and the target has only that. The import adds what
+/// the opt-out itself would keep, whoever is named how, and counts the rest apart.
+#[tokio::test]
+async fn a_rollback_import_adds_only_what_the_opt_out_would_keep() {
+    let Some((source, db)) = database().await else {
+        return;
+    };
+    let pool = source.pool();
+    seed(pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO guild_analytics_settings (guild_id) VALUES ('1545644954272137297');
+         INSERT INTO event_instance_windows
+           (guild_id, event_id, instance_starts_at, starts_at, status, observed_at)
+           VALUES ('1545644954272137297', 'window-only', now(), now(), 'scheduled', '2026-10-01T00:00:00.000Z');
+         INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at)
+           VALUES ('window-only', now(), '123456789012345678', now());
+         INSERT INTO event_store (guild_id, event_type, actor_id, event_time, dedup_key)
+           VALUES ('1545644954272137297', 'GUILD_AUDIT_LOG_ENTRY_CREATE', '123456789012345678', now(), 'live-audit');
+         INSERT INTO events (guild_id, event_type, occurred_at, source, metadata, idempotency_key)
+           VALUES ('1545644954272137297', 'member_join', now(), 'fixture', 'id=123456789012345678', 'metadata'),
+                  ('1545644954272137297', 'member_join', now(), 'fixture', 'id=1234567890123456780', 'longer');
+         INSERT INTO lobby_beacons
+           (id, guild_id, voice_channel_id, text_channel_id, message_id, starter_id, status)
+           VALUES ('open', '1545644954272137297', '103', '102', 'open', '123456789012345678', 'open');",
+    )
+    .execute(pool)
+    .await
+    .expect("more rows about the member");
+    let mut tables = ANALYTICS.to_vec();
+    tables.retain(|table| is_exportable_table(table));
+    assert_eq!(tables.len(), 17, "the Steam tables are never exported");
+    tables.extend([
+        "scheduled_events",
+        "event_instance_windows",
+        "tickets",
+        "moderation_audit",
+        "automod_violations",
+        "guild_analytics_settings",
+    ]);
+    let file = export(pool, &tables).await;
+    let purged = opt_out_member(&db, GUILD, MEMBER, ACTOR)
+        .await
+        .expect("opt-out in the source");
+    let (target, target_db) = database().await.expect("second database");
+    opt_out_member(&target_db, GUILD, MEMBER, ACTOR)
+        .await
+        .expect("opt-out in the target");
+
+    for (run, back_in) in [("first", false), ("second", false), ("back in", true)] {
+        if back_in {
+            assert!(opt_back_in(&target_db, GUILD, MEMBER).await.unwrap());
+        }
+        let outcome = apply_import(target.pool(), &file).await.expect("import");
+        assert_eq!(outcome.total(), file.len() as u64, "{run}");
+        // The file does not show the opt-out, so the import names it while it lasts.
+        let keys = &outcome.divergent_keys;
+        assert_eq!(outcome.divergent, u64::from(!back_in), "{run}: {keys:?}");
+        assert_eq!(outcome.per_table.len(), tables.len(), "{run}");
+        for result in &outcome.per_table {
+            let table = result.table.as_str();
+            let kept = table_rows(pool, table).await;
+            assert_eq!(
+                table_rows(target.pool(), table).await,
+                kept,
+                "{run}: {table}"
+            );
+            let left_out = purged
+                .iter()
+                .find(|count| count.table == table)
+                .map_or(0, |count| count.rows as u64);
+            let kept = kept.len() as u64;
+            let new = if run == "first" { kept } else { 0 };
+            assert_eq!(
+                (
+                    result.inserted,
+                    result.skipped,
+                    result.left_out,
+                    result.divergent
+                ),
+                (new, kept - new, left_out, 0),
+                "{run}: {table}"
+            );
+        }
+        let left_out: i64 = purged.iter().map(|count| count.rows).sum();
+        let steam = 2;
+        assert_eq!(outcome.left_out as i64, left_out - steam, "{run}");
+        // The open card is there only because the bot has to close it in Discord.
+        let to_close = opted_out_starters(target.pool(), GUILD.parse().unwrap()).await;
+        assert_eq!(to_close.unwrap(), [MEMBER.parse::<u64>().unwrap()], "{run}");
+    }
+    source.close().await.expect("drop database");
+    target.close().await.expect("drop database");
+}
+
+/// An import of an earlier version left the opt-out without its receipt on the live
+/// database. The target still has everything of the member.
+#[tokio::test]
+async fn an_imported_opt_out_without_a_receipt_deletes_what_the_target_has() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    seed(pool).await;
+    let before = all_rows(pool).await;
+    let at: serde_json::Value = sqlx::query_scalar("SELECT to_jsonb(clock_timestamp())")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let row = serde_json::json!({"guild_id": GUILD, "member_id": MEMBER, "opted_out_at": at});
+    let table = "privacy_opt_outs".to_owned();
+    let file = [ImportRow { table, row }];
+    for run in 1..=2 {
+        let outcome = apply_import(pool, &file).await.expect("import");
+        assert_eq!(outcome.erased > 0, run == 1, "{run}");
+        assert_eq!((outcome.left_out, outcome.divergent), (0, 0), "{run}");
+        let after = all_rows(pool).await;
+        for (table, rows) in &before {
+            if matches!(table.as_str(), "privacy_opt_outs" | "privacy_opt_out_audit") {
+                assert_eq!(after[table].len(), 1, "{run}: {table}");
+                continue;
+            }
+            let mut expected = rows.clone();
+            if ANALYTICS.contains(&table.as_str()) {
+                expected.retain(|row| !names_member(row));
+            }
+            assert_eq!(after[table], expected, "{run}: {table}");
+        }
+    }
+    assert!(opt_back_in(&db, GUILD, MEMBER).await.unwrap());
+    let outcome = apply_import(pool, &file).await.expect("import");
+    assert_eq!((outcome.left_out, outcome.divergent), (1, 0));
+    assert!(table_rows(pool, "privacy_opt_outs").await.is_empty());
+    fixture.close().await.expect("drop database");
+}
+
+/// Several members ask at the same moment, and each needs the tables that the others use.
+#[tokio::test]
+async fn members_who_opt_out_at_the_same_moment_all_succeed() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE community_facts IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let asked = [MEMBER, OTHER, PARTNER].map(|member| {
+        let db = db.clone();
+        tokio::spawn(async move { opt_out_member(&db, GUILD, member, ACTOR).await })
+    });
+    let all_wait = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT count(DISTINCT pid) = 3 FROM pg_locks WHERE locktype = 'relation' AND NOT granted
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), all_wait)
+        .await
+        .expect("three opt-outs wait for the table");
+    gate.commit().await.unwrap();
+    let mut failed = Vec::new();
+    for opt_out in asked {
+        if let Err(error) = opt_out.await.unwrap() {
+            failed.push(error);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(table_rows(pool, "privacy_opt_outs").await.len(), 3);
     fixture.close().await.expect("drop database");
 }
 

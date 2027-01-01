@@ -76,6 +76,10 @@ async fn database() -> Option<(TestDatabase, CutoverDb)> {
     let test_db = TestDatabase::create(&base_url, &sqlx::migrate!("./migrations"))
         .await
         .expect("disposable migrated database");
+    // Production runs both migration chains; the rollback journal is in this one.
+    two_bot_store::migrate(test_db.pool())
+        .await
+        .expect("store migrations");
     let fixture_url = match base_url.rsplit_once('/') {
         Some((head, _)) => format!("{head}/{}", test_db.name()),
         None => base_url,

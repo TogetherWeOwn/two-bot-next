@@ -2317,7 +2317,8 @@ with `pending_truncated` true. To see what is still waiting, a repository admin 
 python3 scripts/deletion_status.py production   # or staging
 ```
 
-It starts `deletion-status.yml` on `main`, which reads through the existing read-only plan login. Run logs and
+It starts `deletion-status.yml` on the newest `production-*` tag, or on `main` for staging, which reads through the existing
+read-only plan login. Without such a tag it answers `no_production_tag`; [make one](production-deploy.md) on `main`. Run logs and
 artifacts here are public, so the counts come back sealed to a key that exists only for that command. Keep the
 output private.
 
@@ -3249,7 +3250,7 @@ A server's return cancels its cleanup only once the bot has handled it. A build 
 
 #### 4. Roll forward and start history again
 
-1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [dispatch the production deploy](production-deploy.md#recovery) from `main`.
+1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [tag `main` and deploy it](production-deploy.md#recovery) again.
 2. Check that `/readyz` is ready and serves that build. Check that a `retention_run` line has followed, then take a new preflight. Go on only if `unresolved`, `undecided` and `overdue` are 0 and `ticket_channels_read` is still 0. History stays off until then. If a transcript is overdue, wait for the ticket cleanup, which runs at the start and then every hour.
 3. Only `backfill-metadata` may start again, and only from a reviewed commit on `main` where `grep -c protected_channel_id crates/cutover/src/backfill_history.rs` is not 0. Nobody runs an older build or checkout of it again. Leave those where they are, and note in the release record which ones exist.
 4. Run `gh workflow enable production-statbot-backfill.yml`. The workflow builds `backfill-metadata` from `main`.
@@ -3258,7 +3259,7 @@ A server's return cancels its cleanup only once the bot has handled it. A build 
 
 #### If the rollback is not allowed
 
-Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions normally go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list.
+Stay on a build with `0514` and go forward. Fix the fault on `main` and deploy it. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions normally go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list.
 
 If the bot does not start or does not connect, do not wait for the rules below. Follow [this section](#if-the-bot-does-not-start-or-does-not-connect) at once.
 
@@ -3316,7 +3317,11 @@ activity keeps counting until the server owner decides.
 2. If the request is declined, tell the member the reason and that they can reply for another
    review or email legal@two.gg. Change nothing in the bot. Their activity keeps counting.
 3. If it is approved, opt the member out. This deletes their stored analytics and
-   stops new ones. Without `--actor` and `--execute` it only shows the state.
+   stops new ones. Without `--actor` and `--execute` it only shows the state. If that is
+   already `opted out`, run the second command all the same. It stores that the opt-out was
+   decided now, so that an import after a rollback does not end it. An older version of the
+   command does not store that. During a rollback, see
+   [Requests during a rollback](rollback-delta.md#requests-during-a-rollback).
 
    ```sh
    cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
@@ -3440,7 +3445,7 @@ this client rejects production origins. Never roll back to an unfenced wrapper.
 - Record current deployment and known-good **Worker version + Git SHA + image**.
   Versions are not Git SHAs. Check whether migrations or resource changes make
   the old code incompatible; rollback does not rewind Postgres or DO storage.
-- Production deploys automatically on every merge to `main`
+- A maintainer starts each production deploy; a merge to `main` does not
   ([production-deploy.md](production-deploy.md)); there is no separate staging
   qualification step gating it. Rollout verification requires `/readyz` to
   return `200` for the exact build.
@@ -3617,17 +3622,17 @@ after the split.
 
 Production migrations and the production deploy are no longer separate manual
 workflows. `deploy-production.yml` runs `migrate_plan`/`migrate_apply` itself
-before `deploy`, on every merge to `main` that touches
-`crates/cutover/migrations`, `crates/store/migrations` or `migrations.lock`;
+before `deploy`. The plan runs in every deploy, and the apply only when the plan
+names pending migrations. `live_check` between them stops a migration that the
+serving code can't work with;
 there is no reviewed claim/apply step and no separate dispatch. See
 [production-deploy.md](production-deploy.md) for the job breakdown, the
 `/health`/`/readyz` build-identity gate and the environments/secrets table.
 
 There is no SHA or rollback dispatch input and no manual "redeploy the
-approved revision" workflow for production: merge a revert PR to undo a bad
-change (it deploys automatically like any other merge), or re-run
-`workflow_dispatch` on `deploy-production.yml` from `main` to redeploy the
-current head. A failed post-deploy readiness check rolls back the Worker
+approved revision" workflow for production: to undo a bad change, merge a
+revert PR, [tag `main` and start the deploy](production-deploy.md) on the tag. The same steps
+redeploy the current head. A failed post-deploy readiness check rolls back the Worker
 version and container image automatically in the `rollback` job
 ([production-deploy.md#recovery](production-deploy.md#recovery)); no dispatch,
 input or reviewer is needed for that.
@@ -3897,6 +3902,21 @@ Source: [`automation_quota.rs`](../crates/core/src/automation_quota.rs),
 [`scheduled_store.rs`](../crates/core/src/scheduled_store.rs),
 [`feeds_store.rs`](../crates/core/src/feeds_store.rs),
 [`lfg_store.rs`](../crates/core/src/lfg_store.rs).
+
+### Recurring schedule times
+
+A recurring post keeps the times it was set for. A late run does not move later
+posts. After an outage the missed post goes out once, and other missed ones are
+skipped. After Discord confirms a send, the bot chooses the scheduled time nearest
+to one interval after confirmation. A tie goes to the later slot, leaving more
+than half an interval before the next post. Times are fixed in UTC. A
+daily post moves by an hour on local clocks when daylight saving changes.
+
+A claim or retry overwrites `next_run_at`, so `slot_at` holds the scheduled time
+until the run completes. Migration 0518 clears the slot when a release writes
+the definition's `updated_at`, even if the replacing clock is behind.
+A schedule that had already moved before migration 0518 keeps its current time.
+Replace it to set a new one.
 
 ### Scheduled delivery uncertainty
 
@@ -4341,6 +4361,46 @@ activity can try again. A lane refusal is such a proof. The sticky first waits u
 2.5 seconds for the lane, and then tries again every five seconds without new activity.
 So does a sticky POST that got a 429, once Discord's delay is over. A 403 or another
 refusal waits for the next message.
+
+<a id="old-sticky-messages"></a>
+A repost, `/sticky-remove` and a post that lost its claim leave an old message behind. The
+same statement that replaces or removes the sticky keeps its ID in `sticky_old_messages`.
+The bot deletes that row once Discord confirms the delete or no longer knows the message.
+Until then it tries again without further chat, also after a restart. The cleanup worker
+checks for work from scheduled posts at least every three seconds while idle:
+
+| Answer to the delete | Next try | `sticky.cleanup` in `automation_audit_log` |
+|---|---|---|
+| The lane was closed, or a 429 | After 3 seconds, then up to a minute apart. The lane stays closed for as long as Discord asked | `pending` |
+| 5xx, a timeout or a broken connection | After a minute, because such an answer closes the lane that long. Then twice as long each time, up to an hour | `pending` |
+| 403 or another refusal | After a restart, or once the bot could delete another message in the channel | `rejected` |
+
+The reason names the message and the cause. After a pending or rejected delete succeeds, the bot
+records `ok`. A successful first delete has no cleanup audit row.
+`SELECT * FROM sticky_old_messages` shows what is left. If a moderator deletes the message,
+the next try ends it.
+
+The bot deletes a post only if the database has confirmed that it is not the current
+sticky. If the save of a post brings an error, the bot saves it again. If that brings no
+answer either, the bot reads the sticky under a lock, and from then on a late save of that
+post changes nothing. While the database cannot be reached, the log has
+`sticky post not settled; asking again before any delete`, and both copies stay.
+After 15 seconds the message handler returns while the gateway keeps trying to save the receipt.
+If the gateway stops before the database receives it, the receipt is lost and the sticky stays
+locked until an administrator reconfigures it.
+
+A post that did not become the sticky locks it, so the bot does not post a third copy. This
+happens when the text changed during the post, or when the database refused the save. Then
+`delivery_uncertain` is true in `sticky_messages`:
+
+| `claim_token` | What the bot waits for |
+|---|---|
+| `orphans` and message IDs | The delete of these messages. The last one lifts the lock, also after a restart. After a 403, delete them by hand and run `/sticky` |
+| Empty, or anything else for more than a minute | An administrator. A post may be in the channel that the bot does not know, because it got no clear answer or stopped before it could save the post. Delete the newer copy by hand and run `/sticky` again |
+
+`/sticky` lifts both locks at once. Builds from before this lock do not know `orphans`: they
+keep the sticky locked until `/sticky`.
+
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 

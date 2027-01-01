@@ -99,8 +99,8 @@ struct Accepted {
     acknowledgement: Acknowledgement,
     completed: oneshot::Sender<bool>,
     member: Option<u64>,
-    /// The member's press before this one, if that is in the other line.
-    after: Option<Done>,
+    /// Unfinished presses that the other line may still be saving.
+    after: Option<Vec<Done>>,
     /// Counts as urgent until it is done.
     _urgent: Option<Urgency>,
     _done: oneshot::Sender<()>,
@@ -170,9 +170,11 @@ impl Drop for Urgency {
     }
 }
 
-/// The last press of a member that is not done yet.
-struct Last {
-    done: Done,
+/// A timed-out press can finish before its predecessor. Keep each unfinished
+/// press until it finishes, bounded by the two admission limits.
+#[derive(Default)]
+struct Pending {
+    presses: Vec<Done>,
     /// It is not in the ordinary line, so that line does not keep the next one behind it.
     apart: bool,
 }
@@ -184,10 +186,10 @@ pub(crate) struct RsvpLines {
     ordinary: mpsc::UnboundedSender<Accepted>,
     old: mpsc::UnboundedSender<Accepted>,
     urgent: Arc<watch::Sender<Urgent>>,
-    last: Arc<Mutex<HashMap<u64, Last>>>,
+    pending: Arc<Mutex<HashMap<u64, Pending>>>,
     in_flight: Arc<AtomicUsize>,
     old_in_flight: Arc<AtomicUsize>,
-    acks: Arc<Mutex<Vec<AbortHandle>>>,
+    acks: Arc<AckTasks>,
     old_acks: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -238,17 +240,18 @@ impl RsvpLines {
         let (completed, completion) = oneshot::channel();
         let (done, finished) = oneshot::channel();
         let after = member.and_then(|member| {
-            let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-            last.retain(|_, last| last.done.clone().now_or_never().is_none());
-            let after = last
-                .get(&member)
-                .filter(|last| old || last.apart)
-                .map(|last| last.done.clone());
-            let next = Last {
-                done: finished.shared(),
-                apart: old || after.is_some(),
-            };
-            last.insert(member, next);
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.retain(|_, entry| {
+                entry
+                    .presses
+                    .retain(|done| done.clone().now_or_never().is_none());
+                !entry.presses.is_empty()
+            });
+            let entry = pending.entry(member).or_default();
+            let after =
+                ((old || entry.apart) && !entry.presses.is_empty()).then(|| entry.presses.clone());
+            entry.presses.push(finished.shared());
+            entry.apart |= old;
             after
         });
         let accepted = move |acknowledgement, after, urgent| Accepted {
@@ -261,26 +264,26 @@ impl RsvpLines {
             _permit: permit,
         };
         // A send fails only if the drain ends meanwhile, and then the dropped sender says so.
-        match (old, member.zip(after.clone())) {
-            (true, _) => {
+        match (old, member, after) {
+            (true, _, after) => {
                 let turn = Turn::Old(OldTurn {
                     urgent: Arc::clone(&self.urgent),
                     way: GiveWay::new(self.urgent.subscribe(), member).acknowledging(),
                     queue: Arc::clone(&self.old_acks),
                     expires,
                 });
-                let acknowledgement = self.track(tokio::spawn(acknowledge(turn)));
+                let acknowledgement = self.acks.spawn(acknowledge(turn))?;
                 let _ = self.old.send(accepted(acknowledgement, after, None));
             }
-            (false, None) => {
+            (false, _, None) | (false, None, _) => {
                 let urgent = Urgency::work(&self.urgent);
-                let acknowledgement = self.track(tokio::spawn(acknowledge(Turn::Now)));
+                let acknowledgement = self.acks.spawn(acknowledge(Turn::Now))?;
                 let _ = self
                     .ordinary
                     .send(accepted(acknowledgement, None, Some(urgent)));
             }
             // Acknowledged now, a crash could lose it although it has not begun.
-            (false, Some((member, after))) => {
+            (false, Some(member), Some(after)) => {
                 let lines = self.clone();
                 let awaits = Urgency::awaits(&self.urgent, member);
                 let accepted = {
@@ -289,27 +292,63 @@ impl RsvpLines {
                         accepted(acknowledgement, None, Some(Urgency::work(&urgent)))
                     }
                 };
-                self.track(tokio::spawn(async move {
-                    let in_time = tokio::time::timeout_at(expires, after).await.is_ok();
-                    let acknowledgement = lines.track(tokio::spawn(async move {
+                self.acks.spawn(async move {
+                    let in_time = tokio::time::timeout_at(expires, wait_for(after))
+                        .await
+                        .is_ok();
+                    let Some(acknowledgement) = lines.acks.spawn(async move {
                         if !in_time {
                             return Err(DiscordError::Timeout);
                         }
                         acknowledge(Turn::Late).await
-                    }));
+                    }) else {
+                        return;
+                    };
                     let _ = lines.ordinary.send(accepted(acknowledgement));
                     drop(awaits);
-                }));
+                })?;
             }
         }
         Some(completion)
     }
+}
 
-    fn track<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> {
-        let mut owned = self.acks.lock().unwrap_or_else(PoisonError::into_inner);
+/// Closing the registry and starting a callback share one lock. A waiter
+/// released during shutdown cannot spawn a callback after cancellation.
+pub(crate) struct AckTasks(Mutex<Option<Vec<AbortHandle>>>);
+
+impl AckTasks {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Some(Vec::new()))))
+    }
+
+    pub(crate) fn spawn<F>(&self, future: F) -> Option<JoinHandle<F::Output>>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let mut registry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let owned = registry.as_mut()?;
         owned.retain(|handle| !handle.is_finished());
+        // Share Tokio task code across waiters and across acknowledgement paths.
+        let task = tokio::spawn(future.boxed());
         owned.push(task.abort_handle());
-        task
+        Some(task)
+    }
+
+    pub(crate) fn close(&self) {
+        let owned = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(handles) = owned {
+            for handle in handles {
+                handle.abort();
+            }
+        }
+    }
+}
+
+async fn wait_for(presses: Vec<Done>) {
+    for press in presses {
+        let _ = press.await;
     }
 }
 
@@ -321,8 +360,8 @@ impl RsvpLines {
 /// lost callback into a process-wide outage and restart loop. Do not replay
 /// uncertain effects or log interaction tokens here.
 async fn complete(runtime: Arc<InteractionRuntime>, accepted: Accepted, way: Option<GiveWay>) {
-    if let Some(after) = accepted.after.clone() {
-        let _ = after.await;
+    if let Some(after) = accepted.after {
+        wait_for(after).await;
     }
     let result = match accepted.acknowledgement.await {
         Ok(Ok(prepared)) => match way {
@@ -395,28 +434,31 @@ async fn drain_old(
 /// timeout or shard cancellation. Aborting never replays uncertain effects.
 pub(crate) fn start(
     runtime: Arc<InteractionRuntime>,
-) -> (RsvpLines, JoinHandle<()>, Arc<Mutex<Vec<AbortHandle>>>) {
+) -> (RsvpLines, JoinHandle<()>, Arc<AckTasks>) {
     let (ordinary, mut receiver) = mpsc::unbounded_channel();
     let (old, old_receiver) = mpsc::unbounded_channel();
     let urgent = Arc::new(watch::channel(Urgent::default()).0);
     let watched = urgent.subscribe();
-    let task = tokio::spawn(async move {
-        let ordinary = async {
-            while let Some(accepted) = receiver.recv().await {
-                complete(Arc::clone(&runtime), accepted, None).await;
-            }
-        };
-        tokio::join!(
-            ordinary,
-            drain_old(Arc::clone(&runtime), old_receiver, watched)
-        );
-    });
-    let acks = Arc::new(Mutex::new(Vec::new()));
+    let task = tokio::spawn(
+        async move {
+            let ordinary = async {
+                while let Some(accepted) = receiver.recv().await {
+                    complete(Arc::clone(&runtime), accepted, None).await;
+                }
+            };
+            tokio::join!(
+                ordinary,
+                drain_old(Arc::clone(&runtime), old_receiver, watched)
+            );
+        }
+        .boxed(),
+    );
+    let acks = AckTasks::new();
     let lines = RsvpLines {
         ordinary,
         old,
         urgent,
-        last: Arc::default(),
+        pending: Arc::default(),
         in_flight: Arc::default(),
         old_in_flight: Arc::default(),
         acks: Arc::clone(&acks),

@@ -529,15 +529,6 @@ async fn missing_retention_tables_do_not_stop_the_gateway() {
     db.close().await.unwrap();
 }
 
-/// Process-wide tracing capture for the schema-gap skip lines, shared with
-/// every log-hygiene test in this binary (`crate::tracing_capture::global`).
-/// A thread-local `set_default` capture drops events from the spawned gateway
-/// worker on another thread once a sibling test caches callsite interest, so
-/// this test reads only the text appended after its own start offset.
-fn schema_gap_capture() -> &'static crate::tracing_capture::Capture {
-    crate::tracing_capture::global()
-}
-
 #[tokio::test]
 async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge() {
     let _replay_serial = replay_needed_serial().lock().await;
@@ -547,8 +538,7 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
         .execute(pool)
         .await
         .unwrap();
-    let capture = schema_gap_capture();
-    let start = capture.text().len();
+    let mark = crate::tracing_capture::global().mark();
     let mut peer = Peer::new().await;
     let (store, stop, task, _) = runner(pool, &mut peer, None).await;
     peer.send(delete(2, None)).await;
@@ -559,7 +549,7 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
         !task.is_finished(),
         "schema-gapped real delete must not stop the gateway"
     );
-    let logs = capture.text().split_off(start);
+    let logs = mark.text();
     assert!(
         logs.lines().any(|line| line.contains("ERROR")
             && line.contains("retention purge skipped; schema gap, operator replay required")
@@ -755,21 +745,21 @@ mod returns {
     // The lock is for the runtime tests, which count the job's log lines in one
     // capture that every test writes to.
     macro_rules! both_roles {
-        ($($scenario:ident)*) => {
-            mod configured_server {
-                $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-                async fn $scenario() {
-                    let _serial = super::RUNTIME_LOCK.lock().await;
-                    super::$scenario(super::RETENTION_GUILD).await;
-                })*
-            }
-            mod second_server {
-                $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-                async fn $scenario() {
-                    let _serial = super::RUNTIME_LOCK.lock().await;
-                    super::$scenario(super::SECOND_GUILD).await;
-                })*
-            }
+        (@role $guild:ident; $($scenario:ident)* [current_thread] $($timed:ident)*) => {
+            $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $scenario() {
+                let _serial = super::RUNTIME_LOCK.lock().await;
+                super::$scenario(super::$guild).await;
+            })*
+            $(#[tokio::test]
+            async fn $timed() {
+                let _serial = super::RUNTIME_LOCK.lock().await;
+                super::$timed(super::$guild).await;
+            })*
+        };
+        ($($tests:tt)*) => {
+            mod configured_server { both_roles!(@role RETENTION_GUILD; $($tests)*); }
+            mod second_server { both_roles!(@role SECOND_GUILD; $($tests)*); }
         };
     }
     both_roles! {
@@ -796,10 +786,6 @@ mod returns {
         a_full_list_after_the_deadline_is_no_breach_if_the_bot_never_left
         a_run_before_the_full_list_is_no_breach_while_the_bot_is_in
         a_restart_after_the_deadline_hides_no_breach
-        an_old_answer_hides_no_breach
-        a_full_list_after_an_overdue_alert_cancels_and_deletes_nothing
-        a_slow_answer_does_not_stop_a_start
-        slow_answers_hold_up_no_other_work
         a_removal_that_never_arrived_is_counted_on_the_second_look
         a_second_removal_that_never_arrived_is_counted_beside_the_note_of_the_first
         a_replayed_removal_is_queued_and_not_counted
@@ -809,6 +795,12 @@ mod returns {
         an_unqueued_removal_is_not_counted_until_discord_confirms_it
         a_return_that_only_the_api_saw_starts_the_count_again
         a_return_that_only_the_api_saw_clears_no_other_suspicion
+
+        [current_thread]
+        an_old_answer_hides_no_breach
+        a_full_list_after_an_overdue_alert_cancels_and_deletes_nothing
+        a_slow_answer_does_not_stop_a_start
+        slow_answers_hold_up_no_other_work
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
@@ -1457,6 +1449,20 @@ mod returns {
         }
     }
 
+    async fn pass_client_deadline(asked: tokio::time::Instant) {
+        let timeout = Duration::from_millis(two_bot_discord::MODERATION_TIMEOUT_MS + 1);
+        // Resume before the pool waits for PostgreSQL, or Tokio can skip to its timeout.
+        tokio::time::pause();
+        tokio::time::advance(timeout.saturating_sub(asked.elapsed())).await;
+        tokio::time::resume();
+    }
+
+    fn silent_answer(answer: ScriptedResponse) -> ScriptedResponse {
+        // On this thread MockRest records the request before the spawned task can run.
+        tokio::spawn(pass_client_deadline(tokio::time::Instant::now()));
+        answer.delayed(Duration::from_secs(60))
+    }
+
     /// Discord lists the server after a removal that came again. From then on the list lacks it
     /// and nothing comes back about it alone. After 72 hours that is a missed deadline, and
     /// never a reason to delete. A new list or a clear answer settles it.
@@ -1472,7 +1478,7 @@ mod returns {
             let answer = ScriptedResponse::json(status, body);
             match answers.load(Ordering::SeqCst) {
                 LISTED if full_list => ScriptedResponse::json(200, list.clone()),
-                SILENT if !full_list => answer.delayed(Duration::from_secs(60)),
+                SILENT if !full_list => silent_answer(answer),
                 _ => answer,
             }
         })
@@ -1514,10 +1520,9 @@ mod returns {
     /// not after restarts. One alert says that a purge is late and that nobody has confirmed
     /// the removal. The next full list cancels the purge.
     async fn a_full_list_after_an_overdue_alert_cancels_and_deletes_nothing(guild: &str) {
-        let rest = MockRest::with_responder(|_| {
-            ScriptedResponse::json(200, json!([])).delayed(Duration::from_secs(60))
-        })
-        .await;
+        let rest =
+            MockRest::with_responder(|_| silent_answer(ScriptedResponse::json(200, json!([]))))
+                .await;
         let Some(db) = held_past_the_deadline(guild, &rest).await else {
             return;
         };
@@ -1591,6 +1596,14 @@ mod returns {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let (vars, id) = (HashMap::new(), RETENTION_GUILD_ID);
                 let commands = GatewayCommandConfig::from_map_for_activation(id, &vars, false);
+                if delay == 60_000 {
+                    let asked = rest.requests()[0].received_at;
+                    tokio::spawn(async move {
+                        let bootstrap_head_start = Duration::from_millis(100);
+                        tokio::time::sleep(bootstrap_head_start).await;
+                        pass_client_deadline(asked).await;
+                    });
+                }
                 GatewayCommands::bootstrap(pool.clone(), start.clone(), commands.unwrap())
                     .await
                     .map_err(|error| format!("{error:?}"))?;
@@ -1621,8 +1634,12 @@ mod returns {
         let rest = MockRest::with_responder(|request| {
             let (status, body) = out(request.path.contains("/users/@me/guilds"));
             let silent = SILENT.iter().any(|guild| request.path.contains(guild));
-            let delay = Duration::from_millis(if silent { 60_000 } else { 700 });
-            ScriptedResponse::json(status, body).delayed(delay)
+            let answer = ScriptedResponse::json(status, body);
+            if silent {
+                silent_answer(answer)
+            } else {
+                answer.delayed(Duration::from_millis(700))
+            }
         })
         .await;
         let Some(db) = database().await else { return };
@@ -1649,7 +1666,7 @@ mod returns {
         let mut waiting = queue(pool).await;
         assert_eq!(waiting.len(), 4);
 
-        let began = std::time::Instant::now();
+        let began = tokio::time::Instant::now();
         process.retention(pool).await;
         let took = began.elapsed();
         assert!(took > Duration::from_secs(5), "nobody was silent: {took:?}");
@@ -2315,10 +2332,9 @@ mod returns {
 
         let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
         assert_eq!(process.count_missed(pool).await, None);
-        let log = crate::tracing_capture::global();
-        let before = log.text().len();
+        let mark = crate::tracing_capture::global().mark();
         assert_eq!(process.count_missed(pool).await, Some(2));
-        let log = log.text()[before..].to_owned();
+        let log = mark.text();
         let line = log.lines().find(|line| line.contains("retention_unqueued"));
         let line = line.expect("the runbook reads the count from the log");
         assert!(line.contains("count=2"), "{line}");

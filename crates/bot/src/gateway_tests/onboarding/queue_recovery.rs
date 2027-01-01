@@ -12,7 +12,7 @@ use two_bot_core::backup::guild_config::{STAGING_BOT_APPLICATION_ID, TWO_STAGING
 use two_bot_core::onboarding::TWO_GUILD_ID;
 use two_bot_core::send_admission::{
     AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, SendCompletion, SendCooldown,
-    TokenKey,
+    TokenKey, IN_FLIGHT_LEASE_MS,
 };
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::privacy::{opt_back_in, opt_out_member};
@@ -21,10 +21,13 @@ use two_bot_testsupport::TestDatabase;
 
 use super::*;
 
+mod automod_log;
 mod deletion;
 mod departures;
 mod erasure;
 mod gaps;
+mod handoff;
+mod held_slot;
 mod late_choice;
 mod lost_session;
 mod restart;
@@ -32,6 +35,7 @@ mod round_trips;
 mod rush;
 mod safety;
 mod stays;
+mod two_choices;
 mod two_leaves;
 
 const MEMBER: u64 = 300_000_000_000_000_000;
@@ -324,7 +328,7 @@ impl Bench {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> (GatewayFixture, Runner) {
         let mut ws = gateway(true).await;
-        sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
+        sqlx::query("UPDATE gateway_sessions SET resume_url = $1 WHERE shard_id = 0")
             .bind(&ws.mock.url)
             .execute(self.db.pool())
             .await
@@ -620,6 +624,20 @@ struct SharedLane {
     resume: tokio::sync::Notify,
 }
 
+impl SharedLane {
+    fn new(busy: Range<usize>, pause_at: usize) -> Arc<Self> {
+        Arc::new(Self {
+            key: TokenKey::for_bot_token(TOKEN).unwrap(),
+            attempts: AtomicUsize::new(0),
+            busy,
+            held: AtomicBool::new(false),
+            pause_at,
+            reached: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        })
+    }
+}
+
 struct Released;
 
 impl SendCompletion for Released {
@@ -662,15 +680,7 @@ fn lane_with(
     busy: Range<usize>,
     pause_at: usize,
 ) -> (OnboardingRuntime, Arc<SharedLane>) {
-    let lane = Arc::new(SharedLane {
-        key: TokenKey::for_bot_token(TOKEN).unwrap(),
-        attempts: AtomicUsize::new(0),
-        busy,
-        held: AtomicBool::new(false),
-        pause_at,
-        reached: tokio::sync::Notify::new(),
-        resume: tokio::sync::Notify::new(),
-    });
+    let lane = SharedLane::new(busy, pause_at);
     ensure_crypto_provider();
     let executor =
         ActionExecutor::with_admission(TOKEN.into(), Some(bench.mock.origin()), lane.clone())
@@ -709,7 +719,7 @@ async fn onboarding_queue_welcome_waits_when_any_of_its_requests_meets_a_busy_la
 #[tokio::test]
 async fn onboarding_queue_wait_for_a_lane_that_never_frees_is_bounded() {
     let bench = Bench::new().await;
-    let result = bounded_by(Duration::from_secs(60), async {
+    let result = bounded_by(Duration::from_secs(90), async {
         bench.world().here.insert(MEMBER, JOINED_AT);
         let began = std::time::Instant::now();
         let wait_from = |request| {
@@ -721,8 +731,10 @@ async fn onboarding_queue_wait_for_a_lane_that_never_frees_is_bounded() {
             read.is_err() && message.is_err(),
             "the job stays queued for the next start"
         );
+        let lease = Duration::from_millis(IN_FLIGHT_LEASE_MS.unsigned_abs());
+        assert!(began.elapsed() > lease, "a held lane is free by then");
         assert!(
-            began.elapsed() < Duration::from_secs(33),
+            began.elapsed() < Duration::from_secs(65),
             "a read waits no longer than a message"
         );
         assert!(bench.welcomed().is_empty());

@@ -117,6 +117,7 @@ async fn a_choice_claimed_before_its_reply_token_is_registered_is_answered_once(
             signal: Arc::clone(&signal),
             loss: Arc::default(),
             drain_began: DrainBegan::default(),
+            drain_wake: Arc::default(),
             opening_confirmed,
         },
     ));

@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::{collections::HashSet, num::NonZeroU64};
 
 use music_worker_dave::Session;
@@ -40,7 +42,10 @@ const SITES: [&str; 22] = [
 
 /// Every DAVE refusal ends the voice session, so it says which check refused.
 pub(crate) fn refuse(site: usize) -> Failure {
-    tracing::warn!(site = SITES[site], "music dave refused");
+    tracing::warn!(
+        site = SITES.get(site).copied().unwrap_or("unknown"),
+        "music dave refused"
+    );
     cadence::CADENCE.set(cadence::Metric::DaveRefusedAt, site as u64);
     Failure::Dave
 }

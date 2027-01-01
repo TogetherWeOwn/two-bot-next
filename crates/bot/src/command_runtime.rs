@@ -60,17 +60,22 @@ use std::{
 use crate::member_runtime::MemberRuntime;
 use crate::reaction_queue::{Reaction, ReactionQueue, RETRY_EVERY};
 use crate::self_role_handlers::SelfRoleService;
+use futures_util::future::BoxFuture;
 use sqlx::{Pool, Postgres};
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 use twilight_gateway::Event;
 use twilight_model::{
     application::interaction::{
         application_command::CommandOptionValue, Interaction, InteractionData, InteractionType,
     },
     channel::message::{Message, MessageFlags},
-    gateway::{payload::incoming::GuildCreate, GatewayReaction},
+    gateway::payload::incoming::GuildCreate,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
+    id::{
+        marker::{ChannelMarker, GuildMarker, MessageMarker},
+        Id,
+    },
 };
 use two_bot::voice_rooms::voice_claims_custom_id;
 use two_bot_core::{
@@ -93,6 +98,7 @@ use two_bot_core::{
     },
     funnel::now_millis_for_test,
     help::{canonical_help_selector, unknown_help_branch_correction, unknown_help_correction},
+    lfg_store,
     moderation::ModerationAction,
     router::replies::{InteractionReply, EXPIRED_COMPONENT_REPLY},
     settings::LiveSettings,
@@ -114,7 +120,7 @@ use two_bot_discord::{
 use two_bot_discord::{
     executor::{InteractionAck, BLOCKED_RETRY_SLEEP_MS, MODERATION_TIMEOUT_MS},
     interactions::text_response,
-    repost::{release_sticky_post, FailedPost, NotPosted},
+    repost::{release_sticky_post, FailedPost, GoneSticky, NotPosted},
 };
 
 use crate::activation::BootActivation;
@@ -124,6 +130,7 @@ use crate::db_log::{
 use crate::interaction_admission::{
     accepts_busy_reply, is_privileged, UserSlots, BUSY_REPLY, PER_USER_IN_FLIGHT,
 };
+use crate::sticky_cleanup::StickyCleanup;
 
 /// Audit-log reason for retiring the previous sticky (legacy audits carry a
 /// free-text reason; kept short — `audit_reason` caps at 512 chars).
@@ -196,7 +203,10 @@ pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 /// burst can discard the other's automations.
 /// `TEXT_COMMANDS` takes every `!word` message. An answer keeps its slot while it
 /// waits for the send lane, so a burst of them must not use up `MESSAGES`.
-pub(crate) const DISPATCH_LIMITS: [usize; 7] = [16, 16, 2, 8, 8, 8, 64];
+/// `LFG_DELETES` runs one serialized coalescing drainer for deleted LFG post
+/// cleanup so deletion bursts and `lfg_posts` contention never touch `MESSAGES`
+/// and hold at most one feature-pool connection.
+pub(crate) const DISPATCH_LIMITS: [usize; 8] = [16, 16, 2, 8, 8, 8, 64, 1];
 pub(crate) const LANE_MESSAGES: usize = 0;
 pub(crate) const LANE_INTERACTIONS: usize = 1;
 const LANE_REGISTRY: usize = 2;
@@ -204,6 +214,58 @@ pub(crate) const LANE_PRIVILEGED: usize = 3;
 pub(crate) const LANE_BUSY: usize = 4;
 pub(crate) const LANE_REACTIONS: usize = 5;
 pub(crate) const LANE_TEXT_COMMANDS: usize = 6;
+pub(crate) const LANE_LFG_DELETES: usize = 7;
+
+const LFG_DELETE_QUEUE_LIMIT: usize = 8_192;
+const LFG_DELETE_BATCH_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct LfgDeleteQueue {
+    order: VecDeque<u64>,
+    by_channel: HashMap<u64, Vec<u64>>,
+    queued: usize,
+    active: bool,
+    generation: u64,
+}
+
+impl LfgDeleteQueue {
+    fn push(&mut self, channel: u64, messages: &[Id<MessageMarker>]) -> bool {
+        if self.queued.saturating_add(messages.len()) > LFG_DELETE_QUEUE_LIMIT {
+            return false;
+        }
+        let entry = self.by_channel.entry(channel).or_insert_with(|| {
+            self.order.push_back(channel);
+            Vec::with_capacity(messages.len())
+        });
+        entry.extend(messages.iter().map(|id| id.get()));
+        self.queued += messages.len();
+        true
+    }
+
+    fn pop_batch(&mut self, limit: usize) -> Option<(u64, Vec<u64>)> {
+        while let Some(channel) = self.order.pop_front() {
+            let Some(ids) = self.by_channel.get_mut(&channel) else {
+                continue;
+            };
+            if ids.len() <= limit {
+                if let Some(ids) = self.by_channel.remove(&channel) {
+                    self.queued -= ids.len();
+                    return Some((channel, ids));
+                }
+            } else {
+                let taken: Vec<u64> = ids.drain(..limit).collect();
+                self.queued -= taken.len();
+                self.order.push_back(channel);
+                return Some((channel, taken));
+            }
+        }
+        None
+    }
+}
+
+/// Restriction replies to other guilds in flight at once. They use no lane, so
+/// another guild cannot fill one or add to this guild's drop counters.
+const OTHER_GUILD_REPLIES: usize = 2;
 
 const _: () = assert!(
     PER_USER_IN_FLIGHT < DISPATCH_LIMITS[LANE_REACTIONS],
@@ -218,8 +280,11 @@ const SATURATION_LOG_WINDOW_SECS: u64 = 60;
 #[derive(Default)]
 struct DispatchTasks {
     stopped: bool,
+    sticky_cleanup: Option<tokio::task::AbortHandle>,
     help: help_ingress::HelpTasks,
+    lfg_deletes: LfgDeleteQueue,
     lanes: [Vec<tokio::task::AbortHandle>; DISPATCH_LIMITS.len()],
+    other_guild_replies: Vec<tokio::task::AbortHandle>,
     sticky_waits: HashMap<u64, StickyWait>,
     sticky_tasks: Vec<tokio::task::AbortHandle>,
     /// Per-lane drops (test-visible mirror of the global
@@ -302,6 +367,14 @@ enum StickyLook<'a> {
 }
 
 impl DispatchTasks {
+    /// Box only admitted work so all lanes share one Tokio task implementation.
+    fn start_worker(&mut self, lane: usize, work: BoxFuture<'static, ()>) {
+        let task = tokio::spawn(work);
+        self.lanes[lane].push(task.abort_handle());
+        #[cfg(test)]
+        crate::command_runtime_tests::capture_dispatch_worker(task);
+    }
+
     /// Record a refused event on `lanes`: increment each lane's drop counter
     /// (test-visible mirror of the global `two_bot_dispatch_drops_total{lane}`
     /// counter, incremented alongside) and emit at most one `warn!` per 60 s
@@ -311,7 +384,7 @@ impl DispatchTasks {
     fn record_drop(&mut self, lanes: &[usize], reason: &'static str, message: &'static str) {
         for &lane in lanes {
             self.drops[lane] = self.drops[lane].saturating_add(1);
-            let label = if lane == LANE_TEXT_COMMANDS {
+            let label = if lane == LANE_TEXT_COMMANDS || lane == LANE_LFG_DELETES {
                 LANE_MESSAGES
             } else {
                 lane
@@ -334,7 +407,7 @@ impl DispatchTasks {
 /// as a refused message.
 const _: () = assert!(
     two_bot_core::metrics::DISPATCH_LANES.len() == LANE_TEXT_COMMANDS
-        && DISPATCH_LIMITS.len() == LANE_TEXT_COMMANDS + 1
+        && DISPATCH_LIMITS.len() == LANE_LFG_DELETES + 1
 );
 
 /// Cancels admitted work on gateway exit, including supervisor cancellation.
@@ -353,10 +426,38 @@ impl Drop for CommandDispatchGuard {
             handle.abort();
         }
         tasks.sticky_waits.clear();
-        for lane in &mut tasks.lanes {
+        if let Some(cleanup) = tasks.sticky_cleanup.take() {
+            cleanup.abort();
+        }
+        for handle in tasks.other_guild_replies.drain(..) {
+            handle.abort();
+        }
+        // Admitted deletes only settle database state. Let the bounded queue
+        // drain across a gateway reconnect after closing admission above.
+        for (index, lane) in tasks.lanes.iter_mut().enumerate() {
+            if index == LANE_LFG_DELETES {
+                continue;
+            }
             for handle in lane.drain(..) {
                 handle.abort();
             }
+        }
+    }
+}
+
+struct LfgDeleteWorkerGuard {
+    runtime: Arc<CommandRuntime>,
+    generation: u64,
+}
+
+impl Drop for LfgDeleteWorkerGuard {
+    fn drop(&mut self) {
+        let mut tasks = two_bot_core::metrics::recover_drop_poison(
+            self.runtime.tasks.lock(),
+            "command_dispatch_guard",
+        );
+        if tasks.lfg_deletes.generation == self.generation {
+            tasks.lfg_deletes.active = false;
         }
     }
 }
@@ -404,11 +505,12 @@ pub struct CommandRuntime {
     pub(crate) preview_deployment: OnceLock<std::collections::HashMap<String, String>>,
     tasks: Mutex<DispatchTasks>,
     giveaways: crate::giveaway_runtime::GiveawayRuntime,
+    sticky_cleanup: Arc<StickyCleanup>,
     /// Interactions admitted per member; see [`crate::interaction_admission`].
     user_slots: UserSlots,
     /// Role-menu reactions waiting for a member slot, a lane slot or an earlier
     /// action on the same role. Locked before `tasks`, never after.
-    reactions: Mutex<ReactionQueue>,
+    reactions: tokio::sync::Mutex<ReactionQueue>,
     /// Shared self-role surface; production boot stays parked pending acceptance.
     self_roles: Option<Arc<SelfRoleService>>,
     leveling: LevelingRuntime,
@@ -514,10 +616,13 @@ impl CommandRuntime {
         );
         let giveaways =
             crate::giveaway_runtime::GiveawayRuntime::new(pool.clone(), executor.clone());
+        let sticky_cleanup =
+            StickyCleanup::new(pool.clone(), executor.clone(), guild_id.to_string());
         Arc::new_cyclic(|weak_self| Self {
             weak_self: Weak::clone(weak_self),
             refused_stickies: tokio::sync::Mutex::new(Instant::now()),
             giveaways,
+            sticky_cleanup: Arc::new(sticky_cleanup),
             pool,
             executor,
             interactions,
@@ -536,7 +641,7 @@ impl CommandRuntime {
             preview_deployment: OnceLock::new(),
             tasks: Mutex::new(DispatchTasks::default()),
             user_slots: UserSlots::default(),
-            reactions: Mutex::default(),
+            reactions: tokio::sync::Mutex::default(),
             self_roles,
             leveling,
             guild_id,
@@ -913,6 +1018,9 @@ impl CommandRuntime {
         received: Instant,
         observed_at: &str,
     ) -> bool {
+        if self.automations && matches!(event, Event::Ready(_) | Event::Resumed) {
+            self.run_sticky_cleanup(true);
+        }
         if self.dispatch_help(event, received) {
             return true;
         }
@@ -975,12 +1083,72 @@ impl CommandRuntime {
         self.dispatch_event(event, None, Some((received, observed_at)))
     }
 
+    /// Answer a moderation command invoked in a guild this bot does not serve
+    /// with the router's restriction reply, without a member slot, a lane, a
+    /// handler or a stored row. Every other event is ignored, and so is a
+    /// command that arrives while all reply slots are in use.
+    pub(crate) fn refuse_in_another_guild(self: &Arc<Self>, event: &Event, received: Instant) {
+        let Event::InteractionCreate(event) = event else {
+            return;
+        };
+        let interaction = &event.0;
+        let elsewhere = interaction
+            .guild_id
+            .is_some_and(|guild| guild.get() != self.guild_id);
+        let application = self.application_id.load(Ordering::Relaxed);
+        if !elsewhere || interaction.application_id.get() != application {
+            return;
+        }
+        let identities = self.executor.command_identities();
+        let Some(command) = identities.resolve_interaction(interaction) else {
+            return;
+        };
+        let RoutedInteraction::Slash { outcome, .. } =
+            route_interaction(&self.interactions.router, &command, None)
+        else {
+            return;
+        };
+        let restricted = SlashOutcome::Refuse {
+            refusal: RouterRefusal::GuildRestricted,
+        };
+        if outcome != restricted {
+            return;
+        }
+        let Some(response) = response_for_slash(&outcome) else {
+            return;
+        };
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        let replies = &mut tasks.other_guild_replies;
+        replies.retain(|reply| !reply.is_finished());
+        if replies.len() >= OTHER_GUILD_REPLIES || tasks.stopped {
+            return;
+        }
+        let executor = self.executor.clone();
+        let (id, token) = (interaction.id.get(), interaction.token.clone());
+        let reply = tokio::spawn(async move {
+            let sent = executor
+                .answer_interaction_since_receipt(id, &token, &response, received)
+                .await;
+            if let Err(error) = sent {
+                warn!(
+                    reason = discord_class(&error),
+                    "restriction reply to another guild failed"
+                );
+            }
+        });
+        tasks.other_guild_replies.push(reply.abort_handle());
+    }
+
     #[cfg(test)]
     pub(crate) fn dispatch_remaining(self: &Arc<Self>, event: &Event) {
         self.dispatch_received(event, true, Instant::now(), &two_bot_core::now_iso());
     }
 
     pub(crate) fn dispatch_guard(self: &Arc<Self>) -> CommandDispatchGuard {
+        // The scheduled ticker can post before the first READY or RESUMED.
+        if self.automations {
+            self.run_sticky_cleanup(true);
+        }
         CommandDispatchGuard(Arc::clone(self))
     }
 
@@ -990,6 +1158,20 @@ impl CommandRuntime {
     /// pacing lane, one governed admission for both surfaces.
     pub fn executor(&self) -> ActionExecutor {
         self.executor.clone()
+    }
+
+    fn run_sticky_cleanup(&self, bot_started: bool) {
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped {
+            return;
+        }
+        let running = tasks.sticky_cleanup.as_ref();
+        if running.is_some_and(|task| !task.is_finished()) {
+            self.sticky_cleanup.wake();
+        } else {
+            let task = tokio::spawn(Arc::clone(&self.sticky_cleanup).run(bot_started));
+            tasks.sticky_cleanup = Some(task.abort_handle());
+        }
     }
 
     fn spawn(
@@ -1017,10 +1199,7 @@ impl CommandRuntime {
             let handles = &mut tasks.lanes[lane];
             handles.retain(|handle| !handle.is_finished());
             if handles.len() < DISPATCH_LIMITS[lane] {
-                let task = tokio::spawn(work);
-                handles.push(task.abort_handle());
-                #[cfg(test)]
-                crate::command_runtime_tests::capture_dispatch_worker(task);
+                tasks.start_worker(lane, Box::pin(work));
                 return true;
             }
         }
@@ -1225,10 +1404,35 @@ impl CommandRuntime {
         tasks.lanes[lane].len()
     }
 
+    /// Test-only count of unfinished commands and replies.
+    #[cfg(test)]
+    pub(crate) fn work_in_flight(&self) -> usize {
+        let tasks = self.tasks.lock().expect("command task scope");
+        let running = tasks.lanes.iter().flatten();
+        let running = running.chain(&tasks.other_guild_replies);
+        running.filter(|handle| !handle.is_finished()).count()
+    }
+
     #[cfg(test)]
     pub(crate) fn sticky_channels(&self) -> usize {
         let tasks = self.tasks.lock().expect("command task scope");
         tasks.sticky_waits.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sticky_wait_handle(&self, channel: u64) -> tokio::task::AbortHandle {
+        let tasks = self.tasks.lock().expect("command task scope");
+        tasks
+            .sticky_waits
+            .get(&channel)
+            .and_then(|state| state.waiting.clone())
+            .expect("scheduled sticky wait")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sticky_cleanup_task(&self) -> Option<tokio::task::Id> {
+        let tasks = self.tasks.lock().expect("command task scope");
+        tasks.sticky_cleanup.as_ref().map(|task| task.id())
     }
 
     /// Test-only lane occupant: holds one slot for `duration` so the bound
@@ -1512,8 +1716,12 @@ impl CommandRuntime {
                     self.admit_interaction(interaction, receipt, ack)
                 }
             }
-            Event::ReactionAdd(reaction) => self.dispatch_self_role_reaction(&reaction.0, false),
-            Event::ReactionRemove(reaction) => self.dispatch_self_role_reaction(&reaction.0, true),
+            Event::MessageDelete(deleted) => {
+                self.close_deleted_lfg_posts(deleted.guild_id, deleted.channel_id, &[deleted.id])
+            }
+            Event::MessageDeleteBulk(deleted) => {
+                self.close_deleted_lfg_posts(deleted.guild_id, deleted.channel_id, &deleted.ids)
+            }
             Event::BanRemove(ban) if ban.guild_id.get() == self.guild_id => {
                 let Some(member) = self.member.clone() else {
                     return false;
@@ -1555,6 +1763,82 @@ impl CommandRuntime {
         }
     }
 
+    /// Nobody can join or leave an LFG post without its message. Left open, the
+    /// post stays in `/lfg-list` and counts against the server's limit.
+    fn close_deleted_lfg_posts(
+        self: &Arc<Self>,
+        guild: Option<Id<GuildMarker>>,
+        channel: Id<ChannelMarker>,
+        messages: &[Id<MessageMarker>],
+    ) -> bool {
+        if !self.interactions.router.serves_lfg()
+            || guild.map(Id::get) != Some(self.guild_id)
+            || messages.is_empty()
+        {
+            return false;
+        }
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped {
+            return false;
+        }
+        if !tasks.lfg_deletes.push(channel.get(), messages) {
+            tasks.record_drop(
+                &[LANE_LFG_DELETES],
+                "lfg delete queue full",
+                "command dispatch saturated; LFG deletion not admitted (sampled; see two_bot_dispatch_drops_total)",
+            );
+            return false;
+        }
+        if !tasks.lfg_deletes.active {
+            tasks.lfg_deletes.active = true;
+            tasks.lfg_deletes.generation = tasks.lfg_deletes.generation.wrapping_add(1);
+            let generation = tasks.lfg_deletes.generation;
+            tasks.lanes[LANE_LFG_DELETES].retain(|handle| !handle.is_finished());
+            let runtime = Arc::clone(self);
+            tasks.start_worker(
+                LANE_LFG_DELETES,
+                Box::pin(runtime.drain_deleted_lfg_posts(generation)),
+            );
+        }
+        true
+    }
+
+    async fn drain_deleted_lfg_posts(self: Arc<Self>, generation: u64) {
+        let _guard = LfgDeleteWorkerGuard {
+            runtime: Arc::clone(&self),
+            generation,
+        };
+        let guild = self.guild_id.to_string();
+        loop {
+            let batch = {
+                let mut tasks = self.tasks.lock().expect("command task scope");
+                match tasks.lfg_deletes.pop_batch(LFG_DELETE_BATCH_LIMIT) {
+                    Some(batch) => batch,
+                    None => {
+                        if tasks.lfg_deletes.generation == generation {
+                            tasks.lfg_deletes.active = false;
+                        }
+                        return;
+                    }
+                }
+            };
+            let (channel, ids) = batch;
+            let channel = channel.to_string();
+            let messages: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+            let at = two_bot_core::now_iso();
+            match lfg_store::close_deleted_lfg_posts(&self.pool, &guild, &channel, &messages, &at)
+                .await
+            {
+                Ok(0) => {}
+                Ok(closed) => info!(closed, "closed LFG posts whose message was deleted"),
+                Err(err) => warn!(
+                    reason = db_class(&err),
+                    "LFG post stays open although its message was deleted"
+                ),
+            }
+        }
+    }
+
     /// Ticket identity is independent of which runtime owns registry publication.
     fn dispatch_ticket_connection(self: &Arc<Self>, event: &Event) {
         let Some(tickets) = &self.tickets else {
@@ -1581,23 +1865,42 @@ impl CommandRuntime {
     /// A reaction that cannot start yet waits in the [`ReactionQueue`], because
     /// no busy reply exists on this path. One refused at the queue's limits is counted and log-sampled like a
     /// saturated lane.
-    fn dispatch_self_role_reaction(
+    pub(crate) async fn dispatch_self_role_reaction(
         self: &Arc<Self>,
-        reaction: &GatewayReaction,
-        remove: bool,
-    ) -> bool {
+        event: &Event,
+        session: &str,
+        sequence: u64,
+    ) -> Result<bool, sqlx::Error> {
+        let (reaction, remove) = match event {
+            Event::ReactionAdd(reaction) => (&reaction.0, false),
+            Event::ReactionRemove(reaction) => (&reaction.0, true),
+            _ => return Ok(false),
+        };
         if !self.interactions.router.gates().self_roles {
-            return true;
+            return Ok(true);
         }
         let Some(service) = &self.self_roles else {
-            return true;
+            return Ok(true);
         };
-        let Some(input) = service.reaction_input(reaction, remove) else {
-            return true;
+        let Some(input) = service.reaction_input(reaction, remove, session, sequence) else {
+            return Ok(true);
         };
         let user = reaction.user_id.get();
-        let mut queue = self.reactions.lock().expect("reaction queue");
-        let dropped = queue.push(Reaction { user, input });
+        let mut reaction = Reaction { user, input };
+        let mut queue = self.reactions.lock().await;
+        let dropped = match queue.replacement(&reaction) {
+            Err(()) => Some(reaction),
+            Ok(replaced) => {
+                if !service
+                    .enqueue_reaction(&mut reaction.input, replaced)
+                    .await
+                    .map_err(|_| sqlx::Error::Protocol("role reaction admission failed".into()))?
+                {
+                    return Ok(true);
+                }
+                queue.push(reaction)
+            }
+        };
         if dropped.is_some() {
             self.tasks.lock().expect("command task scope").record_drop(
                 &[LANE_REACTIONS],
@@ -1610,7 +1913,7 @@ impl CommandRuntime {
             queue.retrying = true;
             tokio::spawn(Arc::clone(self).retry_reactions());
         }
-        dropped.is_none()
+        Ok(dropped.is_none())
     }
 
     /// Start every waiting reaction that may run now. A stopped runtime starts
@@ -1644,7 +1947,7 @@ impl CommandRuntime {
     async fn retry_reactions(self: Arc<Self>) {
         loop {
             tokio::time::sleep(RETRY_EVERY).await;
-            let mut queue = self.reactions.lock().expect("reaction queue");
+            let mut queue = self.reactions.lock().await;
             self.start_reactions(&mut queue);
             if queue.is_empty() {
                 queue.retrying = false;
@@ -2644,98 +2947,43 @@ impl CommandRuntime {
                 if message_id.parse::<u64>().is_ok_and(|id| id != 0)
                     && message_id.bytes().all(|b| b.is_ascii_digit()) =>
             {
-                match store::record_sticky_post(
-                    &self.pool,
-                    &guild_id,
-                    &channel_id,
-                    &message_id,
-                    now_millis_for_test(),
-                    &claim_token,
-                )
-                .await
-                {
-                    Ok(true) => {
-                        if let Some(previous) = grant.previous_message_id {
-                            Self::log_failed_cleanup(
-                                self.executor
-                                    .delete_replaced_sticky(&channel_id, &previous, RETIRE_REASON)
-                                    .await,
-                            );
-                        }
-                        self.audit(
-                            &guild_id,
-                            None,
-                            StickyAuditAction::Run,
-                            Some(&channel_id),
-                            StickyAuditOutcome::Ok,
-                            None,
-                        )
-                        .await;
-                        ActivityOutcome::Reposted
+                let Some(runtime) = self.weak_self.upgrade() else {
+                    return ActivityOutcome::Held;
+                };
+                let posted_at = now_millis_for_test();
+                let settlement = {
+                    let mut tasks = self.tasks.lock().expect("command task scope");
+                    if tasks.stopped {
+                        return ActivityOutcome::Held;
                     }
-                    Ok(false) => {
-                        // The claim moved on between post and record: the
-                        // replacement we just posted is an orphan (legacy
-                        // deletes exactly this, then reports held). Proven
-                        // absence keeps that shape; an unconfirmed cleanup
-                        // re-arms the fence instead of authorizing a
-                        // duplicate, and a removed row stays absent.
-                        match self
-                            .delete_orphan(&channel_id, &message_id, &claim_token)
+                    let task = tokio::spawn(async move {
+                        runtime
+                            .finish_sticky_post(
+                                &channel_id,
+                                &message_id,
+                                &claim_token,
+                                posted_at,
+                                grant.previous_message_id,
+                            )
                             .await
-                        {
-                            Ok(_) => ActivityOutcome::Held,
-                            Err(err) => {
-                                let cause = discord_class(&err);
-                                self.fence_uncertain(&guild_id, &channel_id).await;
-                                self.diagnose_uncertain(&guild_id, &channel_id, cause).await;
-                                ActivityOutcome::Held
-                            }
-                        }
+                    });
+                    tasks.sticky_tasks.retain(|task| !task.is_finished());
+                    tasks.sticky_tasks.push(task.abort_handle());
+                    task
+                };
+                // Dropping the handle leaves the receipt with the task until gateway shutdown.
+                match tokio::time::timeout(Duration::from_secs(15), settlement).await {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(error)) => {
+                        warn!(%error, "sticky settlement stopped");
+                        ActivityOutcome::Held
                     }
-                    Err(err) => {
-                        // Record failed — the post may be live but unrecorded.
-                        // Only proven orphan absence reopens the window;
-                        // anything else re-arms the fence claim-blind: an
-                        // administrator reconfigure during the POST may have
-                        // disarmed the fence the claim armed.
-                        warn!(
-                            reason = db_class(&err),
-                            "sticky record failed; confirming orphan absence"
-                        );
-                        match self
-                            .delete_orphan(&channel_id, &message_id, &claim_token)
-                            .await
-                        {
-                            Ok(not_posted) => {
-                                self.release(&guild_id, &channel_id, not_posted).await;
-                                self.audit(
-                                    &guild_id,
-                                    None,
-                                    StickyAuditAction::Run,
-                                    Some(&channel_id),
-                                    StickyAuditOutcome::PostFailed,
-                                    Some("record failed"),
-                                )
-                                .await;
-                                ActivityOutcome::Held
-                            }
-                            Err(cleanup_err) => {
-                                self.fence_uncertain(&guild_id, &channel_id).await;
-                                self.diagnose_uncertain(
-                                    &guild_id,
-                                    &channel_id,
-                                    discord_class(&cleanup_err),
-                                )
-                                .await;
-                                ActivityOutcome::Held
-                            }
-                        }
-                    }
+                    Err(_) => ActivityOutcome::Held,
                 }
             }
             Ok(_) => {
-                self.fence_uncertain(&guild_id, &channel_id).await;
+                self.fence_uncertain(&guild_id, &channel_id, &claim_token)
+                    .await;
                 self.diagnose_uncertain(&guild_id, &channel_id, "receipt_id_unusable")
                     .await;
                 ActivityOutcome::Held
@@ -2763,7 +3011,8 @@ impl CommandRuntime {
                         .await;
                     }
                 } else {
-                    self.fence_uncertain(&guild_id, &channel_id).await;
+                    self.fence_uncertain(&guild_id, &channel_id, &claim_token)
+                        .await;
                     self.diagnose_uncertain(&guild_id, &channel_id, discord_class(&err))
                         .await;
                 }
@@ -2794,6 +3043,70 @@ impl CommandRuntime {
             *next_try = Instant::now() + pause;
         }
         outcome
+    }
+
+    async fn finish_sticky_post(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        claim_token: &str,
+        posted_at: i64,
+        previous_message_id: Option<String>,
+    ) -> ActivityOutcome {
+        let guild_id = self.guild_id.to_string();
+        match self
+            .sticky_cleanup
+            .save_post(channel_id, message_id, claim_token, posted_at)
+            .await
+        {
+            Ok(true) => {
+                if let Some(previous) = previous_message_id {
+                    let _ = self
+                        .delete_old_sticky(channel_id, &previous, RETIRE_REASON)
+                        .await;
+                }
+                self.audit(
+                    &guild_id,
+                    None,
+                    StickyAuditAction::Run,
+                    Some(channel_id),
+                    StickyAuditOutcome::Ok,
+                    None,
+                )
+                .await;
+                ActivityOutcome::Reposted
+            }
+            not_saved => {
+                // The post is a proven orphan (legacy deletes exactly
+                // this, then reports held). The store keeps it for
+                // cleanup and locks the sticky until it is gone, also
+                // after an administrator reconfigure during the POST.
+                // A removed row stays absent.
+                match self
+                    .delete_old_sticky(channel_id, message_id, ORPHAN_REASON)
+                    .await
+                {
+                    Ok(_) => {
+                        if not_saved.is_err() {
+                            self.audit(
+                                &guild_id,
+                                None,
+                                StickyAuditAction::Run,
+                                Some(channel_id),
+                                StickyAuditOutcome::PostFailed,
+                                Some("record failed"),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        let cause = discord_class(&err);
+                        self.diagnose_uncertain(&guild_id, channel_id, cause).await;
+                    }
+                }
+                ActivityOutcome::Held
+            }
+        }
     }
 
     /// `/sticky`: validate → upsert → audit → ephemeral confirmation.
@@ -2919,8 +3232,8 @@ impl CommandRuntime {
         }
     }
 
-    /// `/sticky-remove`: delete the row → best-effort delete the previous
-    /// Discord message → audit → ephemeral confirmation. A store failure
+    /// `/sticky-remove`: delete the row → delete the previous Discord
+    /// message → audit → ephemeral confirmation. A store failure
     /// audits a `rejected` row with the `db_class` token instead.
     async fn sticky_remove(&self, interaction: &Interaction) {
         let guild_id = self.guild_id.to_string();
@@ -2945,7 +3258,8 @@ impl CommandRuntime {
                     }
                 }
                 if let Some(previous) = previous_message_id {
-                    self.delete_quiet(&channel_id, &previous, REMOVE_REASON)
+                    let _ = self
+                        .delete_old_sticky(&channel_id, &previous, REMOVE_REASON)
                         .await;
                 }
                 self.audit(
@@ -2974,6 +3288,8 @@ impl CommandRuntime {
             Err(err) => {
                 two_bot_core::interaction_scope::record_failure("sticky_store");
                 warn!(reason = db_class(&err), "sticky delete failed");
+                // If only the answer was lost, the store keeps a message to delete.
+                self.run_sticky_cleanup(false);
                 self.audit(
                     &guild_id,
                     Some(&actor_id),
@@ -3469,23 +3785,19 @@ impl CommandRuntime {
         }
     }
 
-    /// Cleanup failures are logged, never fatal (legacy swallows them the same way).
-    fn log_failed_cleanup(deleted: Result<(), DiscordError>) {
-        if let Err(err) = deleted {
-            warn!(
-                reason = discord_class(&err),
-                "sticky cleanup delete failed; continuing"
-            );
-        }
-    }
-
-    /// Best-effort message delete in one attempt.
-    async fn delete_quiet(&self, channel_id: &str, message_id: &str, reason: &str) {
-        Self::log_failed_cleanup(
-            self.executor
-                .delete_message(channel_id, message_id, reason)
-                .await,
-        );
+    /// [`StickyCleanup::delete`]. What Discord does not confirm, the cleanup task goes on with.
+    async fn delete_old_sticky(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        reason: &str,
+    ) -> Result<GoneSticky, DiscordError> {
+        let tried = self
+            .sticky_cleanup
+            .delete(channel_id, message_id, reason)
+            .await;
+        self.run_sticky_cleanup(false);
+        tried
     }
 
     /// Release this attempt's claim after a definitive outcome; failure
@@ -3500,36 +3812,16 @@ impl CommandRuntime {
         }
     }
 
-    /// Confirming orphan delete: `Err` means the orphan may still be live, and
-    /// the caller keeps or re-arms the delivery fence.
-    async fn delete_orphan(
-        &self,
-        channel_id: &str,
-        message_id: &str,
-        claim_token: &str,
-    ) -> Result<NotPosted, DiscordError> {
-        let outcome = self
-            .executor
-            .delete_unrecorded_sticky(channel_id, message_id, ORPHAN_REASON, claim_token)
-            .await;
-        if let Err(err) = &outcome {
-            warn!(
-                reason = discord_class(err),
-                "sticky orphan cleanup unconfirmed; fencing delivery"
-            );
-        }
-        outcome
-    }
-
     /// Re-arm the delivery fence on any uncertain outcome — the claim's
     /// own fence may have been disarmed by an administrator reconfigure
     /// mid-flight; a no-op when the administrator removed the row. A
     /// failed write is logged — without a claim no further post is
     /// possible until the store recovers, and the next attempt re-fences
     /// if needed.
-    async fn fence_uncertain(&self, guild_id: &str, channel_id: &str) {
+    async fn fence_uncertain(&self, guild_id: &str, channel_id: &str, claim_token: &str) {
         if let Err(err) =
-            store::mark_sticky_delivery_uncertain(&self.pool, guild_id, channel_id).await
+            store::mark_sticky_delivery_uncertain(&self.pool, guild_id, channel_id, claim_token)
+                .await
         {
             warn!(
                 reason = db_class(&err),

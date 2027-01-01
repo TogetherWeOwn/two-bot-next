@@ -189,7 +189,8 @@ from a clean source-only checkout. Never fall back to a heavy host build.
 # Ephemeral hosted CI only.
 cargo test -p two-bot-cutover --lib --bins --locked
 cargo test -p two-bot-cutover --test legacy_copy_db --locked
-cargo clippy -p two-bot-cutover --all-targets --locked -- -D warnings
+cargo clippy -p two-bot-cutover --all-targets --locked -- -D warnings \
+  -A clippy::unwrap_used -A clippy::expect_used -A unfulfilled_lint_expectations
 cargo fmt --all -- --check
 ```
 

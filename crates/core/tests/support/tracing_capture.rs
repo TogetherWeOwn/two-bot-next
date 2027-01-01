@@ -12,7 +12,7 @@ struct SpanState {
 }
 
 #[derive(Default)]
-struct Inner {
+pub struct SharedLog {
     text: Mutex<String>,
     cases: Mutex<HashMap<String, String>>,
     spans: Mutex<HashMap<u64, SpanState>>,
@@ -20,29 +20,56 @@ struct Inner {
 }
 
 #[derive(Clone, Default)]
-pub struct Capture(Arc<Inner>);
+pub struct Capture(Arc<SharedLog>);
 
 impl Capture {
     pub fn text(&self) -> String {
-        self.text_for_case(None)
+        self.0.text.lock().unwrap().clone()
     }
+}
 
-    /// Return complete events attributed by entered spans, or all events for
-    /// `None`. Rendered message text cannot forge attribution, and embedded
-    /// newlines cannot separate sensitive text from its event's case.
-    pub fn text_for_case(&self, case: Option<&str>) -> String {
-        match case {
-            Some(case) => self
-                .0
-                .cases
-                .lock()
-                .unwrap()
-                .get(case)
-                .cloned()
-                .unwrap_or_default(),
-            None => self.0.text.lock().unwrap().clone(),
+pub struct Mark<'a> {
+    text: &'a Mutex<String>,
+    start: usize,
+}
+
+impl Mark<'_> {
+    pub fn text(&self) -> String {
+        self.text.lock().unwrap()[self.start..].to_owned()
+    }
+}
+
+impl SharedLog {
+    pub fn mark(&self) -> Mark<'_> {
+        Mark {
+            text: &self.text,
+            start: self.text.lock().unwrap().len(),
         }
     }
+
+    /// Return complete events attributed by entered spans. Rendered
+    /// message text cannot forge attribution, and embedded
+    /// newlines cannot separate sensitive text from its event's case.
+    #[allow(dead_code)]
+    pub fn text_for_case(&self, case: &str) -> String {
+        self.cases
+            .lock()
+            .unwrap()
+            .get(case)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn mark_returns_only_text_appended_after_a_utf8_boundary() {
+    let capture = Capture::default();
+    let log = &capture.0;
+    log.text.lock().unwrap().push_str("before café");
+    let mark = log.mark();
+    log.text.lock().unwrap().push_str("🎉 after");
+    assert_eq!(mark.text(), "🎉 after");
+    assert_eq!(capture.text(), "before café🎉 after");
 }
 
 thread_local! {
@@ -68,13 +95,13 @@ fn capture_case(fields: &str) -> Option<String> {
 /// offset) keeps callsite interest stable. All log-assertion tests in one
 /// binary must share this helper instead of installing their own global.
 #[allow(dead_code)]
-pub fn global() -> &'static Capture {
-    static GLOBAL: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();
+pub fn global() -> &'static SharedLog {
+    static GLOBAL: std::sync::OnceLock<Arc<SharedLog>> = std::sync::OnceLock::new();
     GLOBAL.get_or_init(|| {
         let capture = Capture::default();
         tracing::subscriber::set_global_default(capture.clone())
             .expect("install global tracing capture");
-        capture
+        capture.0
     })
 }
 

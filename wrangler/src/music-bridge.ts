@@ -9,6 +9,17 @@ function unavailable(): Response {
   return new Response(null, { status: 503, headers: { "cache-control": "no-store" } });
 }
 
+/** Only a failed Discord check carries this reason. Other upstream errors stay generic. */
+export function startRefusal(status: 403 | 503): Response {
+  const headers = new Headers({ "cache-control": "no-store" });
+  if (status === 503) headers.set("x-music-permission", "unverified");
+  return new Response(null, { status, headers });
+}
+
+export function permissionUnverified(response: Response): boolean {
+  return response.status === 503 && response.headers.get("x-music-permission") === "unverified";
+}
+
 export function musicEnabled(env: { TWO_MUSIC_ENABLED?: string }): boolean {
   return env.TWO_MUSIC_ENABLED === "1";
 }
@@ -39,6 +50,7 @@ export async function relayControl(send: (forward: Request) => Promise<Response>
     })]);
     if (upstream.status < 200 || upstream.status >= 300) {
       upstream.body?.cancel().catch(() => {});
+      if (permissionUnverified(upstream)) return startRefusal(503);
       return upstream.status >= 400 && upstream.status < 500
         ? new Response(null, { status: upstream.status, headers: { "cache-control": "no-store" } }) : unavailable();
     }

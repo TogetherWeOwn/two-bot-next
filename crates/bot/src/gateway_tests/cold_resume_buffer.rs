@@ -45,9 +45,9 @@ const LATE: RangeInclusive<u64> = 301..=304;
 /// Pressed after recovery.
 const FRESH: RangeInclusive<u64> = 501..=501;
 
-/// Onboarding menu choices. This one is made while the bot is down, and Discord
-/// takes [`SLOW`] to answer the first question the bot asks about its member.
+/// Onboarding menu choices. This one is made while the bot is down.
 const SLOW_CHOICE: u64 = 103;
+/// How long Discord takes for what is slow.
 const SLOW: Duration = Duration::from_secs(3);
 /// Right behind the buffered presses.
 const CHOICE: u64 = 206;
@@ -95,8 +95,11 @@ struct World {
     /// Discord got a RESUME, and does not answer it for as long as it hesitates.
     asked: bool,
     hesitates: bool,
-    /// Heartbeats that Discord answered.
-    heartbeats: usize,
+    /// Discord asks for a heartbeat behind the next events that it sends.
+    asks: bool,
+    /// The event up to which the bot had read, and when, by each of its heartbeats.
+    /// Of one that has to wait for its answer, only when it came.
+    heartbeats: Vec<(Option<u64>, tokio::time::Instant)>,
     /// What Discord sends on the first session does not reach the bot for as long
     /// as this lasts.
     in_transit: bool,
@@ -111,6 +114,12 @@ struct World {
     in_other: bool,
     /// Discord answers an acknowledgement this long after it got it.
     slow_acks: Duration,
+    /// Discord is slow to tell the bot about the members who made these choices.
+    slow_choices: Vec<u64>,
+    /// How Discord answers the next final reply, if not at once.
+    reply: Option<ScriptedResponse>,
+    /// The next RESUME gets only what the bot missed. The test sends RESUMED later.
+    resumed_later: bool,
     /// The bot's calls to Discord share one lane, as in production.
     one_lane: bool,
     /// What a process that died had claimed of the lane stays claimed for a minute. The
@@ -265,14 +274,23 @@ impl Discord {
             }
             if let Some((session, next)) = stream {
                 // Everything on offer goes out in one write.
-                let packets = self.see(|world| world.sessions[session][next..].to_vec());
+                let (packets, asks) = {
+                    let mut world = self.world.lock().unwrap();
+                    let packets = world.sessions[session][next..].to_vec();
+                    let asks = !packets.is_empty() && std::mem::take(&mut world.asks);
+                    (packets, asks)
+                };
                 let mut heartbeats = 0;
                 while session == 0 && !packets.is_empty() && self.see(|world| world.in_transit) {
                     tokio::select! {
                         _ = news.changed() => {}
                         // The answer to a heartbeat follows what was sent before it.
                         message = ws.next() => match message {
-                            Some(Ok(_)) => heartbeats += 1,
+                            Some(Ok(_)) => {
+                                heartbeats += 1;
+                                let now = tokio::time::Instant::now();
+                                self.change(|world| world.heartbeats.push((None, now)));
+                            }
                             _ => return,
                         }
                     }
@@ -281,6 +299,10 @@ impl Discord {
                     if ws.feed(Message::text(packet.to_string())).await.is_err() {
                         return;
                     }
+                }
+                if asks {
+                    let ask = Message::text("{\"op\":1,\"d\":null}".to_owned());
+                    let _ = ws.feed(ask).await;
                 }
                 for _ in 0..heartbeats {
                     let ack = Message::text("{\"op\":11,\"d\":null}".to_owned());
@@ -301,7 +323,8 @@ impl Discord {
                     let packet: Value = serde_json::from_str(text).unwrap();
                     if packet["op"] == 1 {
                         self.change(|world| {
-                            world.heartbeats += 1;
+                            let now = tokio::time::Instant::now();
+                            world.heartbeats.push((packet["d"].as_u64(), now));
                             if std::mem::take(&mut world.behind_answer) {
                                 world.say(0, 616);
                                 world.press(0, 301..=301);
@@ -369,7 +392,9 @@ impl Discord {
                 if session < world.oldest {
                     return None;
                 }
-                world.push(session, "RESUMED", json!({}));
+                if !std::mem::take(&mut world.resumed_later) {
+                    world.push(session, "RESUMED", json!({}));
+                }
                 if std::mem::take(&mut world.press_with_resumed) {
                     world.press(session, BUFFERED);
                     world.choose(session, CHOICE);
@@ -390,12 +415,41 @@ impl Discord {
         look(&self.world.lock().unwrap())
     }
 
-    fn press_fresh(&self) {
+    /// Returns the choice that was made with the RSVP. With one lane there is none: a
+    /// choice does not wait for its turn there yet, and would be lost (#3793).
+    fn press_fresh(&self) -> Option<u64> {
         self.change(|world| {
             let session = world.sessions.len() - 1;
             world.press(session, FRESH);
-            world.choose(session, FRESH_CHOICE);
-        });
+            let choice = (!world.one_lane).then_some(FRESH_CHOICE);
+            if let Some(id) = choice {
+                world.choose(session, id);
+            }
+            choice
+        })
+    }
+
+    /// Send events in one write, and ask how far the bot has read behind them. Returns
+    /// the last of them.
+    fn send_all(&self, session: usize, offer: impl FnOnce(&mut World)) -> u64 {
+        self.change(|world| {
+            offer(world);
+            world.asks = true;
+            world.sessions[session].len() as u64
+        })
+    }
+
+    /// When the bot had read everything up to this event of [`Self::send_all`].
+    fn read(&self, last: u64) -> Option<tokio::time::Instant> {
+        self.see(|world| {
+            let mut heartbeats = world.heartbeats.iter();
+            let found = heartbeats.find(|(read, _)| *read == Some(last));
+            found.map(|(_, at)| *at)
+        })
+    }
+
+    fn switched(&self) -> bool {
+        self.see(|world| world.written.get(1).is_some_and(|written| *written > 0))
     }
 
     fn identifies(&self) -> usize {
@@ -412,7 +466,8 @@ async fn rest(world: Arc<Mutex<World>>) -> MockRest {
             "GET" if path.contains("/members/") => {
                 let user = path.rsplit('/').next().unwrap();
                 let found = ScriptedResponse::json(200, json!({"user":{"id":user},"roles":[]}));
-                if user == member(SLOW_CHOICE) {
+                let world = world.lock().unwrap();
+                if world.slow_choices.iter().any(|id| user == member(*id)) {
                     return found.delayed(SLOW);
                 }
                 found
@@ -446,7 +501,10 @@ async fn rest(world: Arc<Mutex<World>>) -> MockRest {
                     )
                 }
             }
-            _ => ScriptedResponse::json(200, json!({"id":"99"})),
+            _ => {
+                let reply = world.lock().unwrap().reply.take();
+                reply.unwrap_or_else(|| ScriptedResponse::json(200, json!({"id":"99"})))
+            }
         }
     })
     .await
@@ -708,6 +766,21 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
+/// A clock moved by this in [`until_by_hand`] goes slower than a real one, and the busier
+/// the machine is, the slower.
+const STEP: Duration = Duration::from_millis(3);
+
+/// As above while the clock stands still, but for `step` every few milliseconds.
+async fn until_by_hand(what: &str, step: Duration, mut done: impl AsyncFnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !done().await {
+        assert!(started.elapsed().as_secs() < 60, "timed out: {what}");
+        let pause = || std::thread::sleep(Duration::from_millis(5));
+        tokio::task::spawn_blocking(pause).await.unwrap();
+        tokio::time::advance(step).await;
+    }
+}
+
 /// A first process that ran and stopped, with presses waiting at Discord.
 struct Down {
     db: TestDb,
@@ -850,15 +923,21 @@ impl Down {
             let order: Vec<_> = actors.iter().filter(|a| pressed.contains(*a)).collect();
             assert_eq!(order, pressed.iter().collect::<Vec<_>>());
         }
-        let recorded: Vec<String> = sqlx::query_scalar(
-            "SELECT member_id FROM events WHERE event_type = $1 ORDER BY member_id",
-        )
-        .bind(EVENT_CHANNEL_ROUTED)
-        .fetch_all(&self.db.pool)
-        .await
-        .unwrap();
-        assert_eq!(recorded, routed, "each routed choice is recorded once");
+        assert_eq!(
+            self.recorded().await,
+            routed,
+            "each routed choice is recorded once"
+        );
         self.acknowledged_in_time();
+    }
+
+    /// The members of the recorded choices.
+    async fn recorded(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT member_id FROM events WHERE event_type = $1 ORDER BY member_id")
+            .bind(EVENT_CHANNEL_ROUTED)
+            .fetch_all(&self.db.pool)
+            .await
+            .unwrap()
     }
 
     /// Discord drops a press that is not acknowledged within three seconds.
@@ -875,22 +954,47 @@ impl Down {
         });
     }
 
+    async fn finished_choices(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM gateway_onboarding_jobs WHERE state IN ('completed', 'interrupted')",
+        )
+        .fetch_one(&self.db.pool)
+        .await
+        .unwrap()
+    }
+
     /// The bot has finished with this many choices.
     async fn choices_finished(&self, count: i64) {
         tokio::time::timeout(Duration::from_secs(20), async {
-            while sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM gateway_onboarding_jobs WHERE state IN ('completed', 'interrupted')",
-            )
-            .fetch_one(&self.db.pool)
-            .await
-            .unwrap()
-                < count
-            {
+            while self.finished_choices().await < count {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the choices finish");
+    }
+
+    /// Discord replays one choice and does not say yet that the session is resumed. So
+    /// the bot works on the choice before it can open the new session.
+    async fn start_with_one_choice(&self, memory: &Memory) -> Bot {
+        self.only_these_presses();
+        self.discord.change(|world| {
+            world.one_lane = true;
+            world.resumed_later = true;
+            world.choose(0, CHOICE);
+        });
+        self.start(memory).await
+    }
+
+    /// The bot has opened the new session, and gets events from it.
+    async fn switched(&self) {
+        until("the new session", || self.discord.switched()).await;
+    }
+
+    async fn resumed_and_switched(&self) {
+        self.discord
+            .change(|world| world.push(0, "RESUMED", json!({})));
+        self.switched().await;
     }
 
     /// The start reads its checkpoint, and then every save waits for as long as
@@ -934,7 +1038,8 @@ impl Down {
 
     /// The bot reads an RSVP and a choice on the new session past a full queue, and
     /// that session is not saved until `until_saved` after they were made. `just_before`
-    /// runs right before that.
+    /// runs right before that. The clock stands still from the presses on, and only the
+    /// test moves it. So a busy machine takes nothing from the time a press has.
     async fn presses_wait_for_the_new_session(
         &self,
         memory: &Memory,
@@ -954,21 +1059,42 @@ impl Down {
             .execute(&mut *hold)
             .await
             .unwrap();
+        self.discord.change(|world| world.resumed_later = true);
         let bot = self.start(memory).await;
-        until("the new session", || self.discord.identifies() == 2).await;
-        let made = self.discord.change(|world| {
+        until("RESUME", || {
+            self.discord.see(|world| world.opened.len() == 2)
+        })
+        .await;
+        // The clock jumps, and no call to Discord may be on its way then.
+        let earlier: Vec<u64> = self
+            .discord
+            .see(|world| world.offered_at.keys().copied().collect());
+        until("the earlier presses are answered", || {
+            let answers = answers(&self.rest);
+            let answered = |id: &u64| answers.get(id).is_some_and(|answer| !answer.1.is_empty());
+            earlier.iter().all(answered)
+        })
+        .await;
+        self.resumed_and_switched().await;
+        tokio::time::pause();
+        let made = tokio::time::Instant::now();
+        let last = self.discord.send_all(1, |world| {
             for id in 0..2 * crate::dispatch::DISPATCH_BACKLOG as u64 {
                 world.say(1, 2_000 + id);
             }
             world.press(1, 302..=302);
             world.choose(1, 312);
-            tokio::time::Instant::now()
         });
-        tokio::time::sleep_until(made + until_saved - Duration::from_millis(100)).await;
+        until_by_hand("the bot has read them", Duration::ZERO, async || {
+            self.discord.read(last).is_some()
+        })
+        .await;
+        let rest = Duration::from_millis(100);
+        tokio::time::advance(until_saved - rest).await;
         just_before().await;
         assert!(!answers(&self.rest).contains_key(&302), "a crash loses it");
         assert!(!answers(&self.rest).contains_key(&312), "a crash loses it");
-        tokio::time::sleep_until(made + until_saved).await;
+        tokio::time::advance(rest).await;
         hold.rollback().await.unwrap();
         (bot, made)
     }
@@ -1122,11 +1248,13 @@ impl Down {
     ) {
         memory.recovered().await;
         wait_connected(&bot.state).await;
-        self.discord.press_fresh();
+        let fresh = self.discord.press_fresh();
         self.answered(FRESH).await;
-        self.answered(FRESH_CHOICE..=FRESH_CHOICE).await;
         let mut choices = choices.to_vec();
-        choices.push((FRESH_CHOICE, Choice::Routed));
+        if let Some(id) = fresh {
+            self.answered(id..=id).await;
+            choices.push((id, Choice::Routed));
+        }
         self.choices_finished(choices.len() as i64).await;
         self.trace(name).await;
         self.each_press_once(again, &choices).await;
@@ -1223,37 +1351,46 @@ async fn presses_that_arrive_with_a_warm_resume_are_answered_once() {
 }
 
 /// The bot is still working on a choice when it opens the new session, or, with
-/// a warm cache, while it keeps the old one. A lost connection ends that work.
+/// a warm cache, while it keeps the old one. A lost connection ends that work. The
+/// bot works on two choices at a time, so then both have to be slow: it is right to
+/// finish the other one before the connection ends.
 async fn a_choice_takes_long(warm: bool, lost: bool, name: &str) {
     let down = Down::new().await;
-    down.discord.change(|world| world.choose(0, SLOW_CHOICE));
+    let slow = &[SLOW_CHOICE, CHOICE][..1 + usize::from(lost)];
+    down.discord.change(|world| {
+        world.slow_choices = slow.to_vec();
+        world.choose(0, SLOW_CHOICE);
+    });
     let memory = if warm {
         down.memory.clone()
     } else {
         Memory::cold(&down.db)
     };
     let bot = down.start(&memory).await;
-    let asked = member(SLOW_CHOICE);
-    until("the bot starts on the slow choice", || {
+    // The first one must not be finished before the bot gets to the second.
+    tokio::time::pause();
+    until_by_hand("the bot starts on each slow choice", STEP, async || {
         let requests = down.rest.requests();
-        requests
-            .iter()
-            .any(|request| request.path.ends_with(&asked))
+        slow.iter().all(|id| {
+            let asked = member(*id);
+            requests
+                .iter()
+                .any(|request| request.path.ends_with(&asked))
+        })
     })
     .await;
     if !warm {
-        until("the new session", || {
-            down.discord
-                .see(|world| world.written.get(1).is_some_and(|written| *written > 0))
-        })
-        .await;
+        until_by_hand("the new session", STEP, async || down.discord.switched()).await;
     }
     let answers = answers(&down.rest);
-    assert_eq!(answers[&SLOW_CHOICE], (1, vec![]), "still at work");
+    for id in slow {
+        assert_eq!(answers[id], (1, vec![]), "still at work on {id}");
+    }
     if lost {
         down.discord
             .change(|world| world.end = Some(End::Reconnect));
     }
+    tokio::time::resume();
     let end = if lost {
         Choice::Cancelled
     } else {
@@ -1263,24 +1400,128 @@ async fn a_choice_takes_long(warm: bool, lost: bool, name: &str) {
     down.finish_with(bot, &memory, 0..=0, &choices, name).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_slow_choice_outlives_the_switch_to_a_new_session() {
     a_choice_takes_long(false, false, "slow choice, cold").await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_slow_choice_completes_on_a_warm_resume() {
     a_choice_takes_long(true, false, "slow choice, warm").await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_connection_lost_after_the_switch_cancels_waiting_choices() {
     a_choice_takes_long(false, true, "slow choice, cold, lost").await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_connection_lost_after_a_warm_resume_cancels_waiting_choices() {
     a_choice_takes_long(true, true, "slow choice, warm, lost").await;
+}
+
+/// The bot has recorded a choice, and only its answer is left. That has to wait for the
+/// send lane, and still does when the bot opens the new session (#3712).
+async fn an_answer_waits_for_the_lane(lost: bool, name: &str) {
+    let down = Down::alone().await;
+    let busy = "CREATE FUNCTION lane_busy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            UPDATE public.discord_send_admission SET hold_until_ms = 9e15;
+            RETURN NEW; END $$;
+        CREATE TRIGGER lane_busy AFTER INSERT ON events FOR EACH ROW
+            WHEN (NEW.event_type = 'channel_routed') EXECUTE FUNCTION lane_busy();";
+    sqlx::raw_sql(busy).execute(&down.db.pool).await.unwrap();
+    let memory = Memory::cold(&down.db);
+    let bot = down.start_with_one_choice(&memory).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while down.recorded().await != [member(CHOICE)] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the choice is recorded");
+    assert_eq!(down.discord.identifies(), 1, "before the switch");
+    down.resumed_and_switched().await;
+    memory.recovered().await;
+    assert_eq!(answers(&down.rest)[&CHOICE], (1, vec![]), "still waits");
+    if lost {
+        down.discord
+            .change(|world| world.end = Some(End::Reconnect));
+        down.choices_finished(1).await;
+    }
+    let free = "DROP TRIGGER lane_busy ON events;
+        UPDATE public.discord_send_admission SET hold_until_ms = 0;";
+    sqlx::raw_sql(free).execute(&down.db.pool).await.unwrap();
+    let end = if lost {
+        Choice::Cancelled
+    } else {
+        Choice::Routed
+    };
+    down.finish(bot, &memory, 0..=0, end, name).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_waits_for_the_lane_outlives_the_switch() {
+    an_answer_waits_for_the_lane(false, "waits for the lane").await;
+}
+
+/// The member gets no answer, so the record goes too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_lost_after_the_switch_ends_an_answer_that_waits_for_the_lane() {
+    an_answer_waits_for_the_lane(true, "waits for the lane, lost").await;
+}
+
+/// The answer to a choice is on its way to Discord, and has the lane, when the bot
+/// opens the new session.
+async fn an_answer_on_its_way(reply: ScriptedResponse) -> (Down, Memory, Bot) {
+    let down = Down::new().await;
+    down.discord
+        .change(|world| world.reply = Some(reply.delayed(SLOW)));
+    let memory = Memory::cold(&down.db);
+    let bot = down.start_with_one_choice(&memory).await;
+    down.answered(CHOICE..=CHOICE).await;
+    assert_eq!(down.discord.identifies(), 1, "before the switch");
+    down.resumed_and_switched().await;
+    let lane = send_lane(&down.db, &down.discord).admit().await;
+    assert!(lane.is_err(), "the answer still has the lane");
+    (down, memory, bot)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_on_its_way_outlives_the_switch() {
+    let (down, memory, bot) =
+        an_answer_on_its_way(ScriptedResponse::json(200, json!({"id":"99"}))).await;
+    // Until then a fresh press gets no turn on the lane.
+    down.choices_finished(1).await;
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "on its way")
+        .await;
+}
+
+/// The same as without a switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_fails_after_the_switch_stops_the_bot() {
+    let (down, _memory, bot) = an_answer_on_its_way(ScriptedResponse::status(500)).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(20), bot.runner)
+        .await
+        .expect("the bot stops");
+    let cause = stopped.unwrap().unwrap_err().to_string();
+    assert!(
+        cause.contains("onboarding worker failed (discord)"),
+        "{cause}"
+    );
+    down.close().await;
+}
+
+/// The lost connection has ended the choice, so its answer is no longer needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_fails_after_a_lost_connection_ends_only_its_choice() {
+    let (down, memory, bot) = an_answer_on_its_way(ScriptedResponse::status(500)).await;
+    down.discord
+        .change(|world| world.end = Some(End::Reconnect));
+    down.choices_finished(1).await;
+    memory.recovered().await;
+    wait_connected(&bot.state).await;
+    bot.stop().await;
+    down.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1417,6 +1658,35 @@ async fn a_crash_before_the_new_session_is_saved_abandons_no_acknowledged_press(
     );
     bot.stop().await;
     down.close().await;
+}
+
+/// The save is slow, and much more comes in behind a choice. The bot reads all of that in
+/// one go, and still lets the acknowledgement go out first. On one thread nothing else
+/// runs while it reads.
+#[tokio::test]
+async fn a_choice_is_acknowledged_while_the_bot_reads_on() {
+    let down = Down::alone().await;
+    down.only_these_presses();
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    let last = down.discord.send_all(0, |world| {
+        world.choose(0, CHOICE);
+        // As many as the bot reads past the full queue.
+        world.idle(0, crate::dispatch::DISPATCH_READ_AHEAD);
+    });
+    until("the bot has read everything", || {
+        down.discord.read(last).is_some()
+    })
+    .await;
+    down.acknowledged(CHOICE).await;
+    let (_, acknowledged) = answering(&down.rest).swap_remove(0);
+    assert!(
+        acknowledged.received_at < down.discord.read(last).unwrap(),
+        "the acknowledgement waited until there was nothing more to read"
+    );
+    hold.rollback().await.unwrap();
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "reads on")
+        .await;
 }
 
 /// More dispatches than the bot can keep up with do not hold up the new session.
@@ -1657,10 +1927,10 @@ async fn events_behind_the_answer(crowd: u64) {
 /// The first answer comes so late that the bot asks once more, after the time to
 /// catch up. It skips what is not a press then, but it does not leave while a press
 /// lies behind the second answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_press_behind_a_late_answer_is_still_answered() {
     let down = Down::alone().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     down.log_checkpoints().await;
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
@@ -1669,19 +1939,40 @@ async fn a_press_behind_a_late_answer_is_still_answered() {
         world.in_transit = true;
         world.say(0, 615);
     });
+    // Only the test moves the clock, so a busy machine does not take the bot past the
+    // time it has to look for presses.
+    tokio::time::pause();
+    let step = Duration::from_millis(1);
+    let asked = || {
+        down.discord
+            .see(|world| world.heartbeats.last().map(|(_, at)| *at))
+    };
+    let before = asked();
     hold.rollback().await.unwrap();
-    while down.saved_sequence().await < 11 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(crate::gateway::COLD_RESUME_CATCH_UP).await;
+    // The bot asks as soon as RESUMED is saved.
+    until_by_hand("the first question", Duration::ZERO, async || {
+        asked() > before
+    })
+    .await;
+    let late = asked().unwrap() + crate::gateway::COLD_RESUME_CATCH_UP;
+    // The clock jumps, and no call to Discord may be on its way then.
+    until_by_hand("the choice", step, async || {
+        down.finished_choices().await == 1
+    })
+    .await;
+    tokio::time::advance(late - tokio::time::Instant::now()).await;
     down.discord.change(|world| {
         world.in_transit = false;
         world.behind_answer = true;
     });
-    down.acknowledged(301).await;
+    until_by_hand("the acknowledgement of 301", step, async || {
+        answers(&down.rest).contains_key(&301)
+    })
+    .await;
+    tokio::time::resume();
     memory.recovered().await;
     assert_eq!(down.lost().await, [615, 616, 626].map(member));
-    assert!(logs.text().contains("skipped=3 unread=false"));
+    assert!(mark.text().contains("skipped=3 unread=false"));
     down.finish(bot, &memory, 0..=0, Choice::Routed, "late answer")
         .await;
 }
@@ -1709,18 +2000,40 @@ async fn new_presses_outlive_this_crash(old: u64, stuck: bool, slow_acks: Durati
     let unfinished = down.hold_rsvp(if stuck { 301 } else { 999 }).await;
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
+    // Behind a slow lane the time is short, and a busy machine must not take it away.
+    let slow = !slow_acks.is_zero();
+    let pass = async |time: Duration| {
+        let end = tokio::time::Instant::now() + time;
+        if slow {
+            let over = async || tokio::time::Instant::now() >= end;
+            until_by_hand("the time is over", STEP, over).await;
+        } else {
+            tokio::time::sleep_until(end).await;
+        }
+    };
+    if slow {
+        tokio::time::pause();
+    }
     down.discord.change(|world| {
         world.press(0, 301..=301);
         world.press(0, 311..=309 + old);
     });
     hold.rollback().await.unwrap();
-    until("the new session", || down.discord.identifies() == 2).await;
+    let switched = || down.discord.identifies() == 2;
+    if slow {
+        until_by_hand("the new session", STEP, async || switched()).await;
+    } else {
+        until("the new session", switched).await;
+    }
     down.discord.change(|world| world.press(1, 302..=302));
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    pass(Duration::from_millis(700)).await;
     down.discord.change(|world| world.press(1, 303..=303));
-    tokio::time::sleep(after).await;
+    pass(after).await;
     let case = format!("{old} old, stuck {stuck}, slow {slow_acks:?}, dies after {after:?}");
     let before = down.rsvps().await;
+    if slow {
+        tokio::time::resume();
+    }
     down.crash(bot, [unfinished]).await;
     let kept = down.rsvps().await;
     eprintln!(
@@ -1773,7 +2086,7 @@ async fn new_presses_outlive_a_crash_behind_six_old_presses_and_a_stuck_one() {
 
 /// The old presses still wait for their acknowledgements when the new ones come. None of
 /// them may take the lane from a new RSVP that is acknowledged and not saved.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn new_presses_outlive_a_crash_with_a_slow_lane() {
     for old in [1, 6, 12] {
         new_presses_outlive_this_crash(old, false, Duration::from_millis(150), 900).await;
@@ -1782,7 +2095,7 @@ async fn new_presses_outlive_a_crash_with_a_slow_lane() {
 
 /// The bot's calls share one lane, and Discord is slow. Old presses that still wait for
 /// their acknowledgement let new ones go first, and still get theirs in time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_new_press_goes_before_old_acknowledgements() {
     let down = Down::alone().await;
     down.only_these_presses();
@@ -1792,13 +2105,23 @@ async fn a_new_press_goes_before_old_acknowledgements() {
     });
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
+    // A busy machine must not make a press late.
+    tokio::time::pause();
     down.discord.change(|world| world.press(0, 311..=315));
     hold.rollback().await.unwrap();
-    until("the new session", || down.discord.identifies() == 2).await;
+    until_by_hand("the new session", STEP, async || {
+        down.discord.identifies() == 2
+    })
+    .await;
     // Together they keep the bot busy for more than a second.
     down.discord.change(|world| world.press(1, 302..=303));
-    down.answered(302..=303).await;
-    down.answered(311..=315).await;
+    until_by_hand("every final reply", STEP, async || {
+        let answers = answers(&down.rest);
+        let mut ids = (302..=303).chain(311..=315);
+        ids.all(|id| answers.get(&id).is_some_and(|answer| !answer.1.is_empty()))
+    })
+    .await;
+    tokio::time::resume();
     down.acknowledged_in_time();
     let pressed = down.discord.see(|world| world.offered_at[&302]);
     let sent = answering(&down.rest);
@@ -1886,12 +2209,27 @@ async fn a_changed_answer_behind_a_stuck_one_is_not_acknowledged() {
     });
     tokio::time::sleep(Duration::from_millis(3_500)).await;
     assert_eq!(answers(&down.rest)[&303], (1, vec![SAVED]));
+    // 302 has expired. A retry must still wait for 301, even though 302 is done.
+    down.discord.change(|world| {
+        world.answer(1, 304, 301, "declined");
+        world.press(1, 305..=305);
+    });
+    down.answered(305..=305).await;
+    assert!(!answers(&down.rest).contains_key(&304));
     unfinished.rollback().await.unwrap();
     down.answered(301..=301).await;
+    down.answered(304..=304).await;
     down.discord.change(|world| world.press(1, FRESH));
     down.answered(FRESH).await;
     assert_eq!(answers(&down.rest).get(&302), None);
-    let saved = down.rsvps().await;
+    let status: String = sqlx::query_scalar("SELECT status FROM event_rsvps WHERE user_id = $1")
+        .bind(member(301))
+        .fetch_one(&down.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "declined");
+    let mut saved = down.rsvps().await;
+    assert_eq!(saved.remove(&301), Some(2));
     assert!(saved.values().all(|writes| *writes == 1), "{saved:?}");
     bot.stop().await;
     down.close().await;
@@ -1899,7 +2237,7 @@ async fn a_changed_answer_behind_a_stuck_one_is_not_acknowledged() {
 
 /// The new session is saved 2.6 seconds after the presses, and Discord takes 0.6 more
 /// to answer. It got both acknowledgements in time, so both presses count.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_press_that_waited_long_is_still_acknowledged() {
     let down = Down::alone().await;
     let memory = Memory::cold(&down.db);
@@ -1909,6 +2247,12 @@ async fn a_press_that_waited_long_is_still_acknowledged() {
                 .change(|world| world.slow_acks = Duration::from_millis(600));
         })
         .await;
+    until_by_hand("both acknowledgements", Duration::ZERO, async || {
+        let answers = answers(&down.rest);
+        [302, 312].iter().all(|id| answers.contains_key(id))
+    })
+    .await;
+    tokio::time::resume();
     down.answered(302..=302).await;
     down.answered(312..=312).await;
     assert!(made.elapsed() > Duration::from_secs(3), "Discord was slow");
@@ -1921,14 +2265,13 @@ async fn a_press_that_waited_long_is_still_acknowledged() {
 
 /// As above, but the send lane is busy when the wait ends. A press gets it as long
 /// as Discord still takes an acknowledgement, and after that none is sent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_press_that_waited_uses_the_lane_only_until_discord_forgets_it() {
     for (free_at, sent) in [(2_700, true), (3_300, false)] {
         let down = Down::alone().await;
-        down.discord.change(|world| {
-            world.one_lane = true;
-            world.press_with_resumed = false;
-        });
+        // Nothing else may be in the lane, now that no time passes for it to finish.
+        down.only_these_presses();
+        down.discord.change(|world| world.one_lane = true);
         let memory = Memory::cold(&down.db);
         let lane = send_lane(&down.db, &down.discord);
         let mut held = None;
@@ -1937,21 +2280,34 @@ async fn a_press_that_waited_uses_the_lane_only_until_discord_forgets_it() {
                 held = Some(lane.admit().await.expect("a free lane"));
             })
             .await;
-        tokio::time::sleep_until(made + Duration::from_millis(free_at)).await;
+        tokio::time::advance(Duration::from_millis(free_at) - made.elapsed()).await;
         held.unwrap().complete(None).await.unwrap();
+        let callbacks = || {
+            answering(&down.rest)
+                .into_iter()
+                .filter(|(id, request)| {
+                    [302, 312].contains(id) && request.path.ends_with("/callback")
+                })
+                .map(|(id, _)| id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        if sent {
+            // The bot asks for the lane again and again, so the clock has to go on.
+            let step = Duration::from_millis(1);
+            until_by_hand("both acknowledgements", step, async || {
+                callbacks().len() == 2
+            })
+            .await;
+        }
+        tokio::time::resume();
         down.choices_finished(1).await;
         memory.recovered().await;
         down.saved(1).await;
         // Longer than any acknowledgement may still take.
         tokio::time::sleep_until(made + Duration::from_secs(6)).await;
-        let callbacks = answering(&down.rest)
-            .into_iter()
-            .filter(|(id, request)| [302, 312].contains(id) && request.path.ends_with("/callback"))
-            .map(|(id, _)| id)
-            .collect::<std::collections::BTreeSet<_>>();
         let expected: &[u64] = if sent { &[302, 312] } else { &[] };
         assert_eq!(
-            callbacks,
+            callbacks(),
             expected.iter().copied().collect(),
             "{free_at} ms"
         );
@@ -1967,7 +2323,7 @@ async fn a_press_that_waited_uses_the_lane_only_until_discord_forgets_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_skipped_return_does_not_hold_a_later_purge() {
     let down = Down::alone().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     let memory = Memory::cold(&down.db);
     // The last thing the bot saved of both servers is that it left them.
     for id in [HOME, OTHER] {
@@ -2019,7 +2375,7 @@ async fn a_skipped_return_does_not_hold_a_later_purge() {
         }
     );
     assert_eq!(watch.into_inner(), 0, "the bot was never out of either");
-    assert!(logs.text().contains("skipped=2 unread=false"));
+    assert!(mark.text().contains("skipped=2 unread=false"));
     assert_eq!(queued().await, [""; 0], "the new session's returns count");
     assert!(out().is_empty(), "the bot is in both");
 
@@ -2042,7 +2398,7 @@ async fn a_skipped_return_does_not_hold_a_later_purge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_connection_does_not_postpone_the_new_session() {
     let down = Down::alone().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     down.log_checkpoints().await;
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
@@ -2057,9 +2413,9 @@ async fn a_silent_connection_does_not_postpone_the_new_session() {
     memory.recovered().await;
     assert!(saved.elapsed() < Duration::from_secs(5), "{saved:?}");
     assert_eq!(down.lost().await, [member(616)]);
-    assert!(logs.text().contains("skipped=0 unread=true"));
+    assert!(mark.text().contains("skipped=0 unread=true"));
     let opened = down.discord.see(|world| *world.opened_at.last().unwrap());
-    let text = logs.text();
+    let text = mark.text();
     let unobserved = text.lines().filter_map(|line| {
         let (_, rest) = line.split_once("unobserved_ms=")?;
         rest.split(' ').next()?.parse().ok()
@@ -2079,7 +2435,7 @@ async fn a_silent_connection_does_not_postpone_the_new_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_that_do_not_fit_before_the_switch_are_counted() {
     let down = Down::alone().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     down.log_checkpoints().await;
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
@@ -2103,7 +2459,7 @@ async fn events_that_do_not_fit_before_the_switch_are_counted() {
     let rest: Vec<String> = (fit..2 * fit).map(|id| member(1_000 + id)).collect();
     assert_eq!(down.lost().await, rest);
     let counted = format!("skipped={fit} unread=false");
-    assert!(logs.text().contains(&counted), "{counted}");
+    assert!(mark.text().contains(&counted), "{counted}");
     down.finish(bot, &memory, 0..=0, Choice::Routed, "too much")
         .await;
 }
@@ -2113,7 +2469,7 @@ async fn events_that_do_not_fit_before_the_switch_are_counted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_between_the_two_sessions_never_arrive() {
     let down = Down::new().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     down.log_checkpoints().await;
     down.discord.change(|world| world.between_sessions = true);
     let memory = Memory::cold(&down.db);
@@ -2127,7 +2483,7 @@ async fn events_between_the_two_sessions_never_arrive() {
     });
     assert_eq!(down.lost().await, [member(615), member(625)]);
     assert!(!answers(&down.rest).contains_key(&301));
-    assert!(logs.text().contains("gateway_refresh_finished"));
+    assert!(mark.text().contains("gateway_refresh_finished"));
     down.discord.change(|world| {
         world.offered_at.remove(&301);
     });

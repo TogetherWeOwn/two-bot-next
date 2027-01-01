@@ -232,7 +232,9 @@ pub type GatewayPipeline<I = two_bot_discord::NoInvites> =
 pub async fn load_boot_session(
     store: &GatewaySessionStore,
 ) -> Result<Option<GatewaySession>, sqlx::Error> {
-    tokio::time::timeout(CHECKPOINT_IO_MAX, async {
+    // Next to another bot, the read can wait 15 seconds to see which session to go on with.
+    let wait = CHECKPOINT_IO_MAX + std::time::Duration::from_secs(15);
+    tokio::time::timeout(wait, async {
         let (saved, directive) = store.load_for_boot().await?;
         let decision = boot_decision_with_policy(
             saved.as_ref(),
@@ -371,6 +373,19 @@ async fn connection_lost(loss: &ConnectionLoss, since: u64) {
     }
 }
 
+/// A choice has lost its connection, or a shutdown has no more time for it.
+async fn choice_cut_short(
+    loss: &ConnectionLoss,
+    since: u64,
+    drain_began: &DrainBegan,
+    drain_wake: &tokio::sync::Notify,
+) {
+    tokio::select! {
+        () = connection_lost(loss, since) => {}
+        () = drain_over(drain_began, drain_wake) => {}
+    }
+}
+
 /// The transport generation that the last lost connection started. Work from an
 /// older generation ends with that connection. A planned new session also starts
 /// a generation, but loses nothing and is not recorded here.
@@ -378,6 +393,19 @@ async fn connection_lost(loss: &ConnectionLoss, since: u64) {
 struct ConnectionLoss {
     generation: AtomicU64,
     wake: tokio::sync::Notify,
+}
+
+async fn drain_over(drain_began: &DrainBegan, wake: &tokio::sync::Notify) {
+    loop {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(began) = drain_began.get() {
+            tokio::time::sleep_until(*began + DRAIN_SEND_MAX).await;
+            return;
+        }
+        notified.await;
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -630,7 +658,9 @@ pub(crate) fn onboarding_worker_failure(cause: OnboardingWorkerFailure) -> sqlx:
         OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Role) => {
             "onboarding worker failed (role); durable job retained for bounded restart recovery"
         }
-        OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Discord) => {
+        OnboardingWorkerFailure::Runtime(
+            crate::onboarding::RuntimeError::Discord | crate::onboarding::RuntimeError::LaneHeld,
+        ) => {
             "onboarding worker failed (discord); durable job retained for bounded restart recovery"
         }
         OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Store) => {
@@ -702,22 +732,14 @@ async fn transport_replaced(state: &RwLock<GatewayState>, generation: &AtomicU64
 /// never replays uncertain effects or releases ambiguous admission.
 struct RsvpCancelGuard {
     drain: Option<tokio::task::AbortHandle>,
-    acks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    acks: Arc<gateway_rsvp::AckTasks>,
 }
 
 impl Drop for RsvpCancelGuard {
     fn drop(&mut self) {
+        self.acks.close();
         if let Some(drain) = self.drain.as_ref() {
             drain.abort();
-        }
-        abort_rsvp_acks(&self.acks);
-    }
-}
-
-fn abort_rsvp_acks(acks: &Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>) {
-    if let Ok(owned) = acks.lock() {
-        for handle in owned.iter() {
-            handle.abort();
         }
     }
 }
@@ -731,17 +753,17 @@ fn abort_rsvp_acks(acks: &Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>) 
 /// returns its own outcome.
 async fn join_rsvp_drain(
     mut task: tokio::task::JoinHandle<()>,
-    acks: &Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    acks: &gateway_rsvp::AckTasks,
     max: std::time::Duration,
 ) -> Result<(), sqlx::Error> {
     match tokio::time::timeout(max, &mut task).await {
         Ok(result) => {
-            abort_rsvp_acks(acks);
+            acks.close();
             result.map_err(|_| sqlx::Error::InvalidArgument("interaction drain failed".into()))
         }
         Err(_) => {
+            acks.close();
             task.abort();
-            abort_rsvp_acks(acks);
             let _ = (&mut task).await;
             Err(sqlx::Error::InvalidArgument(
                 "interaction drain deadline exceeded".into(),
@@ -1389,6 +1411,15 @@ fn hides_member_events(event: &Event, guild: &str) -> bool {
         .is_some_and(|id| id.get().to_string() == guild)
 }
 
+/// Whether this tells the bot who is in its server.
+fn is_list_of(event: &Event, guild: &str) -> bool {
+    use twilight_model::gateway::payload::incoming::GuildCreate;
+    matches!(event, Event::GuildCreate(list) if matches!(
+        list.as_ref(),
+        GuildCreate::Available(server) if server.id.to_string() == guild
+    ))
+}
+
 struct PendingGatewayCommit {
     write: FunnelDispatch,
     deadline: std::time::Duration,
@@ -1716,6 +1747,8 @@ fn apply_dispatch<I: InviteSource>(
     let mut onboarding_job = None;
     let mut place = None;
     let mut discord_join = None;
+    let mut left_stay_ms = None;
+    let mut is_server_list = false;
     let disposition = automod.as_ref().and_then(|automod| {
         let (delivery, at) = match (edit, dispatch.as_deref()) {
             (Some(edit), _) => *edit,
@@ -1739,6 +1772,9 @@ fn apply_dispatch<I: InviteSource>(
     // write is idempotent, so a crash between the two replays
     // safely; a failed write never stalls this worker.
     let mut audit_events = Vec::new();
+    // Levels, facts and audit rows do not wait for the checkpoint either. None of them
+    // may come after an erasure that the checkpoint would refuse.
+    let mut record = Ok(None);
     let mut event_capture = None;
     let mut music_departure = None;
     let mut lifecycle = Vec::new();
@@ -1748,6 +1784,24 @@ fn apply_dispatch<I: InviteSource>(
         lifecycle.push(row);
     }
     if let Some(dispatch) = dispatch {
+        if let Some(runtime) = &command_runtime {
+            if matches!(
+                dispatch.event,
+                Event::ReactionAdd(_) | Event::ReactionRemove(_)
+            ) {
+                handle.block_on(checkpoint_io(
+                    worker_state,
+                    generation,
+                    checkpoints,
+                    deadline,
+                    runtime.dispatch_self_role_reaction(
+                        &dispatch.event,
+                        &checkpoint.session_id,
+                        checkpoint.sequence,
+                    ),
+                ))?;
+            }
+        }
         music_departure = music_departure_for(&dispatch.event, *MUSIC_LEAVE_FENCE);
         connected = match &dispatch.event {
             Event::Ready(_) if committed.is_none() => Some("ready"),
@@ -1780,6 +1834,15 @@ fn apply_dispatch<I: InviteSource>(
                 .joined_at
                 .map(|at| (member.user.id.get(), legacy_stamp(at)));
         }
+        // Before the pipeline forgets the member.
+        if let Event::MemberRemove(member) = &dispatch.event {
+            left_stay_ms = pipeline
+                .cache()
+                .member(member.guild_id, member.user.id)
+                .and_then(|member| member.joined_at())
+                .map(|at| at.as_micros() / 1000);
+        }
+        is_server_list = is_list_of(&dispatch.event, store.guild_id());
         audit_events = crate::audit_gateway::translate(
             &dispatch.event,
             pipeline.cache(),
@@ -1841,7 +1904,18 @@ fn apply_dispatch<I: InviteSource>(
             &dispatch.event,
             automod_enabled,
         );
-        if !requests.is_empty() {
+        if !requests.is_empty() || pipeline.has_waiting_facts() || !audit_events.is_empty() {
+            record = handle
+                .block_on(checkpoint_io(
+                    worker_state,
+                    generation,
+                    checkpoints,
+                    deadline,
+                    store.hold_record(),
+                ))
+                .map(Some);
+        }
+        if !requests.is_empty() && record.is_ok() {
             let drain_outcome = handle.block_on(checkpoint_io(
                 worker_state,
                 generation,
@@ -1898,7 +1972,11 @@ fn apply_dispatch<I: InviteSource>(
         // precedent): warn and continue; the scorecard fails closed on
         // missing coverage.
         let dropped = pipeline.dropped_facts();
-        let drained = handle.block_on(tokio::time::timeout(deadline, pipeline.drain_facts()));
+        let drained = if record.is_ok() {
+            handle.block_on(tokio::time::timeout(deadline, pipeline.drain_facts()))
+        } else {
+            Ok(Ok(0))
+        };
         // A failed or cancelled write can throw away the oldest waiting facts.
         // A later success cannot bring them back.
         if let Some(liveness) = presence_outcome.filter(|_| pipeline.dropped_facts() != dropped) {
@@ -1907,7 +1985,8 @@ fn apply_dispatch<I: InviteSource>(
         count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
         match drained {
             Ok(Ok(_)) => {
-                if let Some(liveness) = presence_outcome {
+                // Without the record, the facts still wait.
+                if let Some(liveness) = presence_outcome.filter(|_| record.is_ok()) {
                     liveness.fact_capture.stored(checkpoint.updated_at_ms);
                 }
             }
@@ -1941,9 +2020,18 @@ fn apply_dispatch<I: InviteSource>(
             false
         };
     }
-    if !audit_events.is_empty() {
-        let pending = std::mem::take(&mut audit_events);
-        handle.block_on(crate::audit_gateway::record_all(&pending));
+    match record {
+        Ok(held) => {
+            if !audit_events.is_empty() {
+                let pending = std::mem::take(&mut audit_events);
+                handle.block_on(crate::audit_gateway::record_all(&pending));
+            }
+            // The checkpoint below notices an erasure from here on by itself.
+            if let Some(held) = held {
+                let _ = handle.block_on(tokio::time::timeout(deadline, held.rollback()));
+            }
+        }
+        Err(error) => dispatch_error = dispatch_error.or(Some(error)),
     }
     let durable_job = match onboarding_job
         .as_ref()
@@ -1984,6 +2072,8 @@ fn apply_dispatch<I: InviteSource>(
     } else {
         let batch = FunnelBatch {
             discord_join,
+            left_stay_ms,
+            is_server_list,
             ..pipeline.handlers().store().take_batch()
         };
         let capture = match (event_capture, extra_capture) {
@@ -2178,6 +2268,13 @@ pub struct ShardState {
 }
 
 impl ShardState {
+    pub(crate) fn for_deployment(readiness: Arc<RwLock<GatewayState>>, guild: u64) -> Self {
+        Self {
+            guild_dispatch_capture: DispatchCapture::from_env(guild),
+            ..Self::from(readiness)
+        }
+    }
+
     pub fn intents(&self, mut base: Intents) -> Intents {
         if self.snapshot_owner.is_some() || self.feeds_site || self.capture_guild.is_some() {
             base.insert(Intents::GUILD_SCHEDULED_EVENTS);
@@ -2338,7 +2435,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let (sender, task, acks) = gateway_rsvp::start(Arc::clone(runtime));
             (Some(sender), Some(task), acks)
         }
-        None => (None, None, Arc::new(std::sync::Mutex::new(Vec::new()))),
+        None => (None, None, gateway_rsvp::AckTasks::new()),
     };
     let _rsvp_cancel = RsvpCancelGuard {
         drain: rsvp_drain.as_ref().map(|task| task.abort_handle()),
@@ -2446,6 +2543,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 let work: Result<Option<ReceivedWork>, sqlx::Error> = async {
                     let mut reconnect_failures = 0u32;
                     loop {
+                        // While there is more to read, this never waits. Without a break the
+                        // acknowledgement of the last press would wait until the end.
+                        tokio::task::coop::consume_budget().await;
                         // A steady stream of dispatches must not hide the save.
                         if let Some(resume) = bootstrap.as_mut() {
                             if resume.saved().now_or_never() == Some(false) {
@@ -2820,6 +2920,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if is_foreign_outage_or_presence(event) {
                                 return true;
                             }
+                            // A moderation command still gets its private refusal.
+                            if let Some(runtime) = &runtime {
+                                runtime.refuse_in_another_guild(event, received_at);
+                            }
                             // Discord delivers every guild on the shard, and the
                             // checkpoint refuses another guild's effects. Keep this
                             // sequence in the ordered checkpoint stream without
@@ -2991,7 +3095,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                                     None => runtime.acknowledge(&resolved, received_at).await,
                                                 };
                                                 let _ = send.send(confirmed);
-                                            });
+                                            }.boxed());
                                             Some(receive)
                                         } else {
                                             *choice = Choice::Refused;
@@ -3000,7 +3104,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                                 tokio::spawn(async move {
                                                     let _place = place;
                                                     runtime.refuse(&resolved, received_at).await;
-                                                });
+                                                }.boxed());
                                             }
                                             None
                                         }
@@ -3091,6 +3195,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let writer_signal = Arc::clone(&queue_signal);
     let writer_onboarding = onboarding.clone();
     let drain_began = DrainBegan::default();
+    let drain_wake = Arc::new(tokio::sync::Notify::new());
     let drain_signal = Arc::clone(&queue_signal);
     let queue_worker = onboarding.clone().map(|runtime| {
         onboarding_queue(
@@ -3104,10 +3209,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 signal: Arc::clone(&queue_signal),
                 loss: Arc::clone(&loss),
                 drain_began: Arc::clone(&drain_began),
+                drain_wake: Arc::clone(&drain_wake),
                 opening_confirmed: opening_rx,
             },
         )
     });
+    // Dropped with the runner, which rolls an unfinished try back.
+    let mut late = tokio::task::JoinSet::new();
+    late.spawn(late_messages(store.clone()));
     let dispatch_subscriber = tracing::dispatcher::get_default(Clone::clone);
     let dispatch_span = tracing::Span::current();
     let dispatch = crate::dispatch::dispatch_reading_ahead(
@@ -3189,7 +3298,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if let Some(cursor) = cursor.filter(|_| !activity.is_empty()) {
                                 store.commit_activity(&cursor, activity).await?;
                             }
-                            store.clear().await
+                            store.session_ended().await
                         },
                     ));
                     if cleared.is_err() {
@@ -3223,13 +3332,17 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     refreshed,
                 } => {
                     if unverified {
-                        handle.block_on(checkpoint_io(
-                            &worker_state,
-                            &generation,
-                            &checkpoints,
-                            deadline,
-                            store.unverify(),
-                        ))?;
+                        handle
+                            .block_on(checkpoint_io(
+                                &worker_state,
+                                &generation,
+                                &checkpoints,
+                                deadline,
+                                store.unverify(),
+                            ))
+                            .inspect_err(|_| {
+                                two_bot_core::metrics::global().checkpoint_failure("commit");
+                            })?;
                     }
                     let returned = foreign_return
                         .as_deref()
@@ -3403,6 +3516,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         result.is_ok() && error.lock().expect("gateway error lock").is_none();
                     if writer_drained_cleanly {
                         let _ = drain_began.set(tokio::time::Instant::now());
+                        drain_wake.notify_waiters();
                         drain_signal.notify_one();
                         let drained = tokio::time::timeout(
                             crate::dispatch::DISPATCH_DRAIN_MAX,
@@ -3481,6 +3595,47 @@ async fn commit_shutdown_cursor(store: &GatewaySessionStore, liveness: &Checkpoi
     );
 }
 
+/// At the start and every 30 seconds: retry the late messages that a commit had to leave
+/// aside, also those of the process before. Every 5 seconds: see to the bots from before
+/// this one.
+async fn late_messages(store: GatewaySessionStore) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut round = 0_u64;
+    loop {
+        tick.tick().await;
+        if let Err(error) = store
+            .mind_older_bots(two_bot_core::funnel::now_millis_for_test())
+            .await
+        {
+            tracing::warn!(
+                msg = "older_bots_failed",
+                reason = crate::db_log::db_class(&error),
+                "an older bot may stop saving"
+            );
+        }
+        round += 1;
+        if round % 6 != 1 {
+            continue;
+        }
+        match store.settle_late_messages().await {
+            Ok(0) => {}
+            Ok(waiting) => tracing::warn!(
+                msg = "late_messages_waiting",
+                waiting,
+                "late messages wait for their milestones"
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    msg = "late_messages_failed",
+                    reason = crate::db_log::db_class(&error),
+                    "late messages were not retried"
+                );
+            }
+        }
+    }
+}
+
 /// Durable onboarding job worker: claims committed jobs, runs them through the
 /// shared executor with bounded concurrency and records completion. Returns
 /// on a fatal error (the runner then fails closed), or once the writer drain
@@ -3497,6 +3652,7 @@ struct OnboardingQueueSignals {
     signal: Arc<tokio::sync::Notify>,
     loss: Arc<ConnectionLoss>,
     drain_began: DrainBegan,
+    drain_wake: Arc<tokio::sync::Notify>,
     opening_confirmed: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -3509,6 +3665,8 @@ async fn onboarding_queue(
     live_interactions: LiveInteractions,
     mut signals: OnboardingQueueSignals,
 ) -> Result<(), sqlx::Error> {
+    use tokio::sync::oneshot::{self, error::TryRecvError};
+
     // Claim nothing until the opening is confirmed. A cooperative shutdown
     // before Hello leaves the durable jobs for the next boot instead of waiting
     // out the drain budget. A closed sender (reception ended) waits for the
@@ -3552,6 +3710,9 @@ async fn onboarding_queue(
     // One welcome or goodbye at a time, in order. Discord takes one request at a
     // time, so a second would only starve on the send lane.
     let mut delivery = None;
+    // The end of the last choice of each member. The next one waits for it: of two choices,
+    // the later one must count.
+    let mut choosing: HashMap<_, oneshot::Receiver<()>> = HashMap::new();
     let mut queue_dirty = true;
     let mut queue_tick = tokio::time::interval(std::time::Duration::from_millis(50));
     queue_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3593,36 +3754,115 @@ async fn onboarding_queue(
                     if live.is_none() {
                         delivery = Some(saved.id);
                     }
+                    let member = live.as_ref().and_then(|live| live.interaction.author_id());
+                    let turn = member.map(|member| {
+                        let (running, ended) = oneshot::channel();
+                        choosing.retain(|_, ended| ended.try_recv() == Err(TryRecvError::Empty));
+                        (running, choosing.insert(member, ended))
+                    });
                     let runtime = Arc::clone(&runtime);
                     let loss = Arc::clone(&signals.loss);
                     let drain_began = Arc::clone(&signals.drain_began);
+                    let drain_wake = Arc::clone(&signals.drain_wake);
                     feature_jobs.spawn(async move {
-                        let interrupted =
+                        let (_running, earlier) = turn.unzip();
+                        // Not part of the 90 s below: the earlier choice can take most of
+                        // them, and running out of them stops the gateway.
+                        if let (Some(live), Some(earlier)) = (&live, earlier.flatten()) {
+                            tokio::select! {
+                                biased;
+                                () = choice_cut_short(
+                                    &loss,
+                                    live.generation,
+                                    &drain_began,
+                                    &drain_wake,
+                                ) => return Ok((saved.id, true)),
+                                _ = earlier => {}
+                            }
+                        }
+                        let mut committed = None;
+                        let reply_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let result =
                             tokio::time::timeout(std::time::Duration::from_secs(90), async {
                                 if let Some(live) = live {
-                                    tokio::select! {
+                                    let _place = live.place;
+                                    let cancelled = async {
+                                        choice_cut_short(
+                                            &loss,
+                                            live.generation,
+                                            &drain_began,
+                                            &drain_wake,
+                                        )
+                                        .await;
+                                        if reply_dispatched.load(Ordering::Acquire) {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    };
+                                    let outcome = tokio::select! {
                                         biased;
-                                        _ = connection_lost(&loss, live.generation) => return Ok(true),
+                                        () = cancelled => None,
                                         result = async {
-                                            let _place = live.place;
                                             if live.ticket.await.unwrap_or(false) {
-                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await.map(|()| true)
+                                                runtime
+                                                    .handle_acknowledged_tracked(
+                                                        &live.interaction,
+                                                        saved.occurred_at_ms,
+                                                        &mut committed,
+                                                        Arc::clone(&reply_dispatched),
+                                                    )
+                                                    .await
+                                                    .map(|()| true)
                                             } else {
                                                 runtime.unconfirmed_interaction(&live.interaction).await
                                             }
-                                        } => if !result? {
+                                        } => Some(result),
+                                    };
+                                    match outcome {
+                                        None => {
+                                            if !reply_dispatched.load(Ordering::Acquire) {
+                                                if let Some(rows) = committed.take() {
+                                                    runtime.retract_committed_picker(rows).await;
+                                                }
+                                            }
+                                            return Ok(true);
+                                        }
+                                        Some(Ok(true)) => {}
+                                        Some(Ok(false)) => {
                                             warn!(job_id = saved.id, "onboarding interaction expired before its acknowledgement; member must reselect");
                                             return Ok(true);
-                                        },
+                                        }
+                                        Some(Err(crate::onboarding::RuntimeError::LaneHeld)) => {
+                                            warn!(job_id = saved.id, "onboarding interaction not answered while the send lane is held; member must reselect");
+                                            return Ok(true);
+                                        }
+                                        Some(Err(_))
+                                            if loss.generation.load(Ordering::Acquire)
+                                                > live.generation =>
+                                        {
+                                            return Ok(true);
+                                        }
+                                        Some(Err(error)) => return Err(error),
                                     }
                                 } else {
                                     runtime.deliver(job, &saved, drain_began).await?;
                                 }
                                 Ok::<_, crate::onboarding::RuntimeError>(false)
                             })
-                            .await
-                            .map_err(|_| OnboardingWorkerFailure::Timeout)?
-                            .map_err(OnboardingWorkerFailure::Runtime)?;
+                            .await;
+                        let interrupted = match result {
+                            Ok(Ok(interrupted)) => interrupted,
+                            Ok(Err(error)) => {
+                                return Err(OnboardingWorkerFailure::Runtime(error));
+                            }
+                            Err(_) => {
+                                if !reply_dispatched.load(Ordering::Acquire) {
+                                    if let Some(rows) = committed.take() {
+                                        runtime.retract_committed_picker(rows).await;
+                                    }
+                                }
+                                return Err(OnboardingWorkerFailure::Timeout);
+                            }
+                        };
                         Ok::<_, OnboardingWorkerFailure>((saved.id, interrupted))
                     });
                 } else {
@@ -4554,21 +4794,25 @@ mod tests {
     /// Wedged acknowledgement stand-in: records its effect only after the
     /// test lock is released, like store work waiting past the drain
     /// deadline. Returns the effect flag, its release, and the task.
-    fn wedged_acknowledgement() -> (
+    fn wedged_acknowledgement(
+        scope: &gateway_rsvp::AckTasks,
+    ) -> (
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::sync::Arc<tokio::sync::Notify>,
         tokio::task::JoinHandle<()>,
     ) {
         let effect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let waiter = tokio::spawn({
-            let effect = std::sync::Arc::clone(&effect);
-            let release = std::sync::Arc::clone(&release);
-            async move {
-                release.notified().await;
-                effect.store(true, std::sync::atomic::Ordering::Release);
-            }
-        });
+        let waiter = scope
+            .spawn({
+                let effect = std::sync::Arc::clone(&effect);
+                let release = std::sync::Arc::clone(&release);
+                async move {
+                    release.notified().await;
+                    effect.store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .unwrap();
         (effect, release, waiter)
     }
 
@@ -4576,9 +4820,16 @@ mod tests {
     /// drain and acknowledgement tasks instead of detaching them.
     #[tokio::test]
     async fn rsvp_cancel_guard_aborts_owned_work_on_drop() {
-        let (effect, release, waiter) = wedged_acknowledgement();
-        let scope: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(vec![waiter.abort_handle()]));
+        let scope = gateway_rsvp::AckTasks::new();
+        let (effect, release, waiter) = wedged_acknowledgement(&scope);
+        let (finished, predecessor) = tokio::sync::oneshot::channel::<()>();
+        let late = tokio::spawn({
+            let scope = Arc::clone(&scope);
+            async move {
+                predecessor.await.unwrap();
+                scope.spawn(async {}).is_none()
+            }
+        });
         let drain = tokio::spawn(async move {
             std::future::pending::<()>().await;
         });
@@ -4588,7 +4839,12 @@ mod tests {
                 acks: std::sync::Arc::clone(&scope),
             };
         }
+        // A waiter already running when cancellation began sees its predecessor
+        // finish and tries to start a late acknowledgement.
         release.notify_waiters();
+        finished.send(()).unwrap();
+        assert!(late.await.unwrap(), "late callback started after shutdown");
+        scope.close();
         assert!(waiter.await.unwrap_err().is_cancelled());
         assert!(drain.await.unwrap_err().is_cancelled());
         assert!(
@@ -4791,6 +5047,7 @@ mod tests {
         use two_bot_discord::automod_activation::{
             AutomodActivation, AutomodFacts, FetchedMessage,
         };
+        use two_bot_discord::automod_lane::LaneWait;
         use two_bot_discord::ActionExecutor;
 
         ensure_crypto_provider();
@@ -4819,6 +5076,9 @@ mod tests {
         impl AutomodClaimLedger for AcceptLedger {
             type Claim = UnitClaim;
             type Error = String;
+            fn author_on_record(&self, _author_id: &str) -> bool {
+                true
+            }
             async fn ledger_claim(
                 &self,
                 _: &DeliveryKey,
@@ -4858,10 +5118,21 @@ mod tests {
 
         struct NeverFacts;
         impl AutomodFacts for NeverFacts {
-            async fn fetch_message(&self, _: &str, _: &str, _: &str) -> Option<FetchedMessage> {
+            async fn fetch_message(
+                &self,
+                _: &LaneWait<'_>,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&[String]>,
+            ) -> Option<FetchedMessage> {
                 None
             }
-            async fn target_facts(&self, _: &MessageSubject) -> Option<TargetFacts> {
+            async fn target_facts(
+                &self,
+                _: &LaneWait<'_>,
+                _: &MessageSubject,
+            ) -> Option<TargetFacts> {
                 None
             }
         }
@@ -4931,10 +5202,21 @@ mod tests {
         };
         struct NeverFactsAgain;
         impl AutomodFacts for NeverFactsAgain {
-            async fn fetch_message(&self, _: &str, _: &str, _: &str) -> Option<FetchedMessage> {
+            async fn fetch_message(
+                &self,
+                _: &LaneWait<'_>,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&[String]>,
+            ) -> Option<FetchedMessage> {
                 None
             }
-            async fn target_facts(&self, _: &MessageSubject) -> Option<TargetFacts> {
+            async fn target_facts(
+                &self,
+                _: &LaneWait<'_>,
+                _: &MessageSubject,
+            ) -> Option<TargetFacts> {
                 None
             }
         }

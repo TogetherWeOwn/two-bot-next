@@ -676,17 +676,33 @@ pub async fn insert_draw(
 /// exists therefore always leaves the giveaway in the announcement sweep, so the
 /// reroll is announced and audited from the stored row and never lost behind
 /// the previous round's `announced_at`. Collides on the draw PK exactly like
-/// [`insert_draw`] (23505 for the losing racer).
+/// [`insert_draw`] (23505 for the losing racer). Returns [`sqlx::Error::RowNotFound`]
+/// if a winner or the replaced member lost their entry during verification.
 pub async fn insert_reroll_draw(
     pool: &Pool<Postgres>,
     input: &NewDraw,
 ) -> Result<GiveawayDrawRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // Erasure locks giveaway_draws before giveaway_entries. Take the insert's
+    // lock first so we never hold an entry while waiting for erasure.
+    sqlx::query("LOCK TABLE giveaway_draws IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
     let draw = sqlx::query_as::<_, GiveawayDrawRow>(
-        "INSERT INTO giveaway_draws
+        "WITH named(user_id) AS (
+             SELECT user_id FROM jsonb_array_elements_text($8) AS winners(user_id)
+              WHERE user_id !~ '^0+$' -- Erased slots preserve post boundaries but name nobody.
+             UNION SELECT split_part($9, ':', 2) WHERE $9 LIKE 'single:%'
+         ), present AS (
+             SELECT e.user_id FROM giveaway_entries e JOIN named USING (user_id)
+              WHERE e.guild_id = $1 AND e.giveaway_id = $2
+              ORDER BY e.user_id FOR KEY SHARE OF e
+         )
+         INSERT INTO giveaway_draws
            (guild_id, giveaway_id, draw_no, drawn_at, eligible_count,
             eligible_hash, seed, winner_ids, reroll_kind)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+          WHERE (SELECT count(*) FROM named) = (SELECT count(*) FROM present)
          RETURNING guild_id, giveaway_id, draw_no, drawn_at, eligible_count,
                    eligible_hash, seed, winner_ids, reroll_kind",
     )

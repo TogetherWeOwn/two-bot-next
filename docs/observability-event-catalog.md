@@ -56,6 +56,7 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `onboarding intake full; choice refused` | `crates/bot/src/onboarding.rs` (`refuse`) | A member had too many choices open, or all members together did. One line for each rush; `told` says whether Discord took the answer |
 | `onboarding interaction interrupted; member must reselect` | `crates/bot/src/gateway.rs` (`onboarding_queue`) | Durable onboarding job recovered without callback credentials; kept as interruption receipt |
 | `onboarding interaction expired before its acknowledgement; member must reselect` | `crates/bot/src/gateway.rs` (`onboarding_queue`) | Discord took no acknowledgement of a choice in time and has no response to edit (404, code 10015). Nothing was applied; the job (`job_id`) is closed as `interrupted` and the gateway keeps running |
+| `onboarding interaction not answered while the send lane is held; member must reselect` | `crates/bot/src/gateway.rs` (`onboarding_queue`) | The send lane refused the answer to a choice: for 2.5 seconds if its acknowledgement was not confirmed, otherwise for 62. No answer was sent; the job (`job_id`) is closed as `interrupted` and the gateway keeps running |
 | `onboarding message outcome unknown; not sent again` | `crates/cutover/src/gateway_session.rs` (`recover_onboarding_jobs`) | A start found a welcome or goodbye whose send had begun; the job (`job_id`) is closed as `interrupted`, because the message may have arrived |
 | `queued onboarding message not sent` | `crates/bot/src/onboarding.rs` (`QueueRow::withheld`) | A queued welcome or goodbye was completed without its message; `reason` says what could not be proven about the job (`job_id`). See the [onboarding guide](onboarding-operator-guide.md#failure-signals-and-triage) |
 | `invite counter read unavailable; retaining snapshot` | `crates/bot/src/gateway.rs` (`HttpInvites::current`) | REST invite read failed; persisted baseline kept instead of an empty listing |
@@ -204,7 +205,9 @@ Source: `RestAutomodFacts::get` in `crates/discord/src/automod_activation.rs`.
 | `automod_facts_read_failed` | `crates/discord/src/automod_activation.rs` (`RestAutomodFacts::get`) | WARN | `step`: `guild`, `bot_member`, `target_member` or `message`; `cause`: the fixed vocabulary from `DiscordError::cause()` in `crates/discord/src/executor.rs` | A strict Discord facts read failed; the caller still returns unavailable facts and preserves the existing fail-closed decision. Enrichment's author-member read uses `target_member`. |
 
 Only `Err` emits: successful reads and 404 (`Ok(None)`) stay silent and do not
-consume the warning window. The first failure emits immediately, then at most
+consume the warning window. A read that the busy send lane refused emits only when
+its [wait](automod-operator-guide.md#while-the-send-lane-is-busy) is over, with the
+cause `admission_blocked`. The first failure emits immediately, then at most
 one warning per 60 seconds per facts resolver, shared across all steps and
 guilds. This constant-memory sampler also bounds each guild's warnings; a
 failure in one guild can suppress another guild's warning in the same window.
@@ -396,7 +399,7 @@ entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 | `self_role_recovery` | `self_role_handlers.rs` (`recovery_job`) | Self-role repair sweep every 30 s; a successful sweep need not settle every pending repair; failure-only alerting, no `job_stale` paging |
 | `member_unban_sweep` | `member_runtime.rs` (`sweep_job`) | Member unban sweep every 30 s with an attempt timeout that may outlive its cadence; a successful sweep need not complete any unban; failure-only alerting |
 | `automod_expiry` | `automod_gateway.rs` (`expiry_job`) | Automod repeat-history expiry tick every 60 s; a gateway without built activation is a no-op success, and real expiry work runs only with the automod gate on; failure-only alerting |
-| `lfg_sweep` | `lfg_jobs.rs` (`register`) | Bounded LFG lifecycle sweep every 60 s under announcement/identity gates; at most 20 candidates, row-local failures continue, and success does not prove every row or message refresh settled; 60 s `job_stale` cadence |
+| `lfg_sweep` | `lfg_jobs.rs` (`register`) | Bounded LFG lifecycle sweep every 60 s under announcement or LFG pilot gates and the identity fence; at most 20 candidates, row-local failures continue, and success does not prove every row or message refresh settled; 60 s `job_stale` cadence |
 | `voice_heat` | `voice_snapshot.rs` (`heat::job`) | Private five-minute sampler; shares the retention pool only with execute admission and gateway prerequisites. Gaps still flush completed hours. No new reader access; staleness uses `job_unknown_stale` |
 | `retention` | `retention_jobs.rs` (`job`) | Retention pass every 15 min (`dry_run` or `execute` mode); a database failure aborts the pass and retries next cadence; formerly counted under `other` |
 | `event_social` | `event_social.rs` (`publisher_job`) | Event-social discovery and webhook delivery every 60 s; formerly counted under `other` |
@@ -548,15 +551,51 @@ continue to use `receiver_bind_failed`.
 
 | Event | Callsite (stable anchor) | Level | Fields | Meaning |
 | --- | --- | --- | --- | --- |
-| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: cumulative unanswered interactions for this responder instance | All 16 responder permits are occupied. The refused interaction sends no callback and runs no command. For a voice-room interaction, all 8 busy replies are occupied too, and each one also logs `interaction_completed` with `error_class` `voice_dropped`. |
-| `voice busy reply failed; not retried` | `crates/bot/src/voice_rooms.rs` (`VoiceResponder::refuse_busy`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `error`: the bounded `RoomHttpError` text | All 16 responder permits were occupied and Discord did not confirm the one busy reply. The command did not run. |
+| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: calls to `record_drop` by this responder instance so far | The bot refused an interaction and attempted no busy reply. The interaction ran no command and got no callback. A voice control gets here when all 16 responder permits and all 8 busy places are taken (`voice_dropped`). A lobby control gets here when it is refused a permit and 8 refused lobby controls are already waiting or sending (`lobby_dropped`). The 16 permits need not all be taken for a lobby control. |
+| `voice busy reply failed; not retried` | `crates/bot/src/voice_rooms.rs` (`reply_busy`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `error`: the bounded `RoomHttpError` text | The bot attempted one busy reply and the attempt returned an error. The member may or may not have received the reply. The command did not run. The interaction was a refused voice control (`voice_busy`), a refused lobby control (`lobby_full`), or a lobby control that held a permit, but the send lane stayed blocked or the time to start its callback had passed (`lobby_late`). The 16 permits need not all be taken for a lobby control. |
 
-The counter increments on every unanswered interaction. The warning is sampled
+`dropped` counts only the interactions that finish as `voice_dropped` or
+`lobby_dropped`. An interaction that finishes as `voice_unsent` or `lobby_unsent` does
+not increment it, and neither does a reply that Discord did not confirm. To count
+those, use the `error_class` of `interaction_completed` and the second row's warning.
+
+Sampling applies to the first row's warning, not to the count. The bot logs that warning
 at most once per 60-second wall-clock window per responder, shared across guilds and
 interaction kinds; suppressed warnings do not extend the window. `dropped`
 is a log field, not a metrics series. No interaction token, command arguments,
 member name or response body is logged. This execution bound is distinct from
 the shared router's lane, which continues to own `/kick`.
+
+Three separate limits apply to lobby controls:
+
+- **Lobby cap.** Lobby controls may hold 12 of the 16 responder permits. The bot refuses
+  a lobby control when lobby controls hold 12 permits or when all 16 are taken.
+- **Refused lobby controls.** At most 8 refused lobby controls may wait for a busy place
+  or send their busy reply at once. The bot drops the next one (`lobby_dropped`).
+- **Busy places.** At most 8 busy replies may be in flight at once. Voice and lobby
+  controls share these places.
+
+A refused voice control takes a busy place at once or is dropped (`voice_dropped`). A
+lobby control takes a busy place only when all of these conditions hold:
+
+- The bot refused no voice control in the last 150 ms.
+- The bot refused no lobby control in the last 150 ms, or the press is at least 500 ms
+  old.
+- More than 4 places are free, or the press is at least 2 seconds old and any place is
+  free.
+
+A lobby control that holds a permit follows the same conditions if the send lane stays
+blocked or the time to start its callback has passed. It does not count toward the 8
+refused ones. Any other callback failure gets no busy reply and finishes as
+`lobby_delivery`. An admission storage failure is one example: the callback is not sent.
+
+These conditions make it more likely that a refused
+voice control finds a free place. They do not reserve one, so lobby replies can still
+hold all 8 places.
+
+A busy reply must start before the press is 2.5 seconds old. If it cannot, the bot sends
+nothing. A lobby control then finishes as `lobby_unsent`, whether or not it got a place.
+A voice control that got a place finishes as `voice_unsent`.
 
 ## Voice structured fields (gateway sink, adjacent)
 
