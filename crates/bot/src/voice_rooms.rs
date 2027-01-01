@@ -9505,6 +9505,10 @@ impl ActorScheduler {
         self.dispatch_ready && self.inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS
     }
 
+    fn end_drain(&mut self) {
+        self.inbox_turns = VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS;
+    }
+
     #[cfg(test)]
     fn next_turn(&self, inbox_ready: bool, timer_ready: bool) -> Option<ActorBranch> {
         for branch in self.turn_order() {
@@ -10064,11 +10068,19 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     )
     .await;
     stall.snapshot(worker, last_progress);
+    let mut drain_started: Option<tokio::time::Instant> = None;
     loop {
         let turn = next_actor_turn(&scheduler, &mut inbox, &mut timer).await;
         match turn.branch {
             ActorBranch::Inbox => {
                 let Some(command) = turn.command else { break };
+                let draining =
+                    scheduler.next_branch == ActorBranch::Timer && scheduler.drain_before_timer();
+                if draining {
+                    drain_started.get_or_insert_with(tokio::time::Instant::now);
+                } else {
+                    drain_started = None;
+                }
                 backpressure.release_for(&command);
                 last_active = tokio::time::Instant::now();
                 if resting.send_replace(false) {
@@ -10100,7 +10112,13 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     last_progress = tokio::time::Instant::now();
                 }
                 stall.snapshot(worker, last_progress);
-                if scheduler.record_inbox(accepted) {
+                let mut yield_turn = scheduler.record_inbox(accepted);
+                if draining && drain_started.is_some_and(|at| at.elapsed() >= tick_every) {
+                    scheduler.end_drain();
+                    drain_started = None;
+                    yield_turn = true;
+                }
+                if yield_turn {
                     tokio::task::yield_now().await;
                 }
             }
@@ -10181,6 +10199,7 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 worker.refresh_template_names(now_ms);
                 stall.snapshot(worker, last_progress);
                 scheduler.record_timer(worker.has_pending_dispatch());
+                drain_started = None;
             }
             ActorBranch::Maintenance => {
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -10211,6 +10230,7 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     .await;
                 }
                 scheduler.record_maintenance();
+                drain_started = None;
                 let now = tokio::time::Instant::now();
                 if !worker.is_resting() {
                     last_active = now;

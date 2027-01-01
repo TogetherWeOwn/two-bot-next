@@ -1,28 +1,24 @@
 //! Acceptance tests: the guild voice actor makes dispatch and maintenance
 //! progress under continuous inbox traffic.
 //!
-//! The actor loop uses a biased `select!` with `inbox.recv()` first, ahead of
-//! the ready dispatch branch, the timer tick and the maintenance branch. While
-//! the inbox stays ready it wins every iteration, so sustained benign
-//! voice-state/display churn can starve already-ready create/move dispatch and
-//! due timer/maintenance even while command receipt keeps updating the
-//! progress stamp. The dispatch budget only decrements when dispatch runs, so
-//! it does not bound command-drain turns.
+//! Historically the actor loop used a biased `select!` with `inbox.recv()`
+//! first, ahead of dispatch, timer and maintenance, so sustained churn could
+//! starve ready work even while command receipt updated the progress stamp.
 //!
-//! Builder contract (this file is preserved verbatim; see the manifest on the
-//! acceptance card):
+//! `ActorScheduler` now rotates through the four branches (Inbox, Dispatch,
+//! Maintenance, Timer) in a fair ring with a bounded pre-timer inbox drain
+//! (capped by both `VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS` and `tick_every`):
 //!
 //! - Bound consecutive inbox-drain turns with a deterministic fair scheduling
 //!   policy so already-ready dispatch and due timer/maintenance each get a
 //!   turn under continuously ready inbox traffic. Do not rely on random
 //!   `select!` fairness as the only oracle: these tests use FIFO Status and
 //!   creator probes as deterministic turn counters, never timing races.
-//! - The bound lives in one source of truth: a single constant in
-//!   `voice_rooms.rs` (for example `VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS`)
-//!   with a value from 1 through 32 inclusive. The behaviour tests below pin
-//!   at most 32 inbox turns before any ready non-inbox branch runs, and at
-//!   most 64 for a chained timer-then-dispatch or timer-then-maintenance
-//!   round.
+//! - The turn bound lives in one source of truth: a single constant in
+//!   `voice_rooms.rs` (`VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS`, value 1..=32).
+//!   The exhaustive state-space test pins worst-case waits across all
+//!   reachable states: at most 3 inbox, 66 dispatch, 66 maintenance, and
+//!   99 timer turns.
 //! - Preserve command arrival order (FIFO), current-live-state and stale-ticket
 //!   fencing, and the no-maintenance-between-create-and-priority-move
 //!   invariant. Stop/shutdown stays responsive; no in-flight Discord mutation
@@ -611,7 +607,7 @@ async fn slow_joins(
 #[tokio::test(start_paused = true)]
 async fn room_access_replies_during_slow_joins() {
     for displays in [0, 230] {
-        let (runtime, _, handle) = slow_joins(5, displays).await;
+        let (runtime, trace, handle) = slow_joins(5, displays).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         let started = tokio::time::Instant::now();
         let reply = runtime
@@ -625,6 +621,10 @@ async fn room_access_replies_during_slow_joins() {
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(runtime);
         handle.await.unwrap();
+        assert!(
+            trace.lock().unwrap().iter().any(|entry| entry == "create"),
+            "expected a delayed create to run during room-access test ({displays} displays)"
+        );
     }
 }
 
@@ -636,7 +636,15 @@ async fn closing_during_slow_joins_finishes_only_the_in_flight_create() {
     let started = tokio::time::Instant::now();
     handle.await.unwrap();
     assert_eq!(started.elapsed(), Duration::from_millis(290));
-    assert!(trace.lock().unwrap().iter().any(|entry| entry == "create"));
+    let calls = trace.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|entry| entry == "create"),
+        "calls: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|entry| entry.starts_with("move")),
+        "shutdown must not dispatch queued moves: {calls:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -684,7 +692,7 @@ async fn slow_joins_leave_inbox_capacity_for_the_next_member() {
 async fn slow_joins_keep_fifo_probe_latency_within_base() {
     for (joins, displays, budget_ms) in [(0, 0, 0), (5, 0, 300), (5, 230, 2000)] {
         for offset in [10, 25, 50, 75, 100, 125, 150, 200, 250] {
-            let (runtime, _, handle) = slow_joins(joins, displays).await;
+            let (runtime, trace, handle) = slow_joins(joins, displays).await;
             tokio::time::sleep(Duration::from_millis(offset)).await;
             let actor = runtime.live_actor(GUILD).unwrap();
             let started = tokio::time::Instant::now();
@@ -715,6 +723,12 @@ async fn slow_joins_keep_fifo_probe_latency_within_base() {
             drop(actor);
             drop(runtime);
             handle.await.unwrap();
+            if joins > 0 {
+                assert!(
+                    trace.lock().unwrap().iter().any(|entry| entry == "create"),
+                    "expected a delayed create to run ({joins} joins, {displays} displays, offset {offset} ms)"
+                );
+            }
         }
     }
 }
