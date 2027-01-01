@@ -1260,7 +1260,7 @@ enum ReceivedWork {
         /// A MESSAGE_UPDATE decoded from its raw dispatch before Twilight's
         /// parse, with its receipt stamp. Only set while automod is active.
         edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
-        lifecycle_message: Option<LifecycleMessage>,
+        lifecycle_message: Option<Box<LifecycleMessage>>,
         extra_capture: Option<Box<GatewayCapture>>,
         checkpoint: GatewaySession,
         /// Member events may be missing before this dispatch.
@@ -1610,7 +1610,7 @@ fn apply_dispatch<I: InviteSource>(
     writer_signal: Arc<tokio::sync::Notify>,
     dispatch: Option<Box<ReceivedDispatch>>,
     edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
-    lifecycle_message: Option<LifecycleMessage>,
+    lifecycle_message: Option<Box<LifecycleMessage>>,
     extra_capture: Option<Box<GatewayCapture>>,
     checkpoint: GatewaySession,
     deadline: std::time::Duration,
@@ -1683,7 +1683,7 @@ fn apply_dispatch<I: InviteSource>(
     let mut music_departure = None;
     let mut lifecycle = Vec::new();
     let mut award_saved = false;
-    if let Some((guild, mut row)) = lifecycle_message {
+    if let Some((guild, mut row)) = lifecycle_message.map(|msg| *msg) {
         crate::gateway_lifecycle_capture::attribute_message(&mut row, pipeline.cache(), guild);
         lifecycle.push(row);
     }
@@ -2708,7 +2708,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             .filter(|_| !duplicate_refused)
                             .and_then(|(guild, kind)| {
                                 crate::gateway_lifecycle_capture::message(guild, kind, &text)
-                                    .map(|row| (guild, row))
+                                    .map(|row| Box::new((guild, row)))
                             });
                         let captured_edit = !duplicate_refused && activity_kind.is_some_and(|kind|
                             lifecycle_message.is_none()
