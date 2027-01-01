@@ -1335,6 +1335,16 @@ impl CommandRuntime {
     }
 
     #[cfg(test)]
+    pub(crate) fn sticky_wait_handle(&self, channel: u64) -> tokio::task::AbortHandle {
+        let tasks = self.tasks.lock().expect("command task scope");
+        tasks
+            .sticky_waits
+            .get(&channel)
+            .and_then(|state| state.waiting.clone())
+            .expect("scheduled sticky wait")
+    }
+
+    #[cfg(test)]
     pub(crate) fn sticky_cleanup_task(&self) -> Option<tokio::task::Id> {
         let tasks = self.tasks.lock().expect("command task scope");
         tasks.sticky_cleanup.as_ref().map(|task| task.id())
