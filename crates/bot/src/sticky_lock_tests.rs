@@ -94,6 +94,7 @@ async fn a_new_process_ends_the_lock_that_the_old_one_left() {
     })
     .await;
     old.abort();
+    assert!(old.await.unwrap_err().is_cancelled());
     drop(world.bot.dispatch_guard());
     assert_eq!(world.live(), [FIRST, post]);
     assert!(lock(world.pool()).await.unwrap().0);
@@ -111,10 +112,11 @@ async fn a_clean_up_never_ends_the_lock_of_something_else() {
     let open = || Some((false, None));
     let unknown = || Some((true, None));
     let newer = || Some((true, Some("newer".to_owned())));
-    let cases: [(&[Step], &[Step], _); 13] = [
+    let cases: [(&[Step], &[Step], _); 14] = [
         (&[Text], &[], open()),
         (&[Text], &[Text], open()),
         (&[Text], &[Unknown], unknown()),
+        (&[Text], &[Unknown, Unknown], unknown()),
         (&[Text], &[Unknown, Text], open()),
         (&[Text], &[Text, Claim], newer()),
         (&[Text], &[Remove], None),

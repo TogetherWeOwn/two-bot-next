@@ -58,7 +58,10 @@
 mod moderation;
 mod windows;
 
-pub use moderation::{sweep as run_moderation_retention, ModerationSweep};
+pub use moderation::{
+    schema_violations as moderation_retention_schema_violations, sweep as run_moderation_retention,
+    sweep_at as run_moderation_retention_at, ModerationSweep,
+};
 pub use windows::V12Cutover;
 use windows::{AUDIT, DETAIL, RAW};
 
@@ -156,6 +159,8 @@ pub struct RetentionReport {
     pub attendance_raw_deleted: u64,
     /// Expired Spark events and closed lobby beacons.
     pub voice_seeding_detail_expired: u64,
+    /// Community activity records and host check-ins expired by `occurred_at`.
+    pub community_facts_expired: u64,
     /// Expired audit-cache rows:
     /// `operational_audit_log` rows plus `event_store` cached Discord
     /// audit entries by `event_time`.
@@ -250,6 +255,7 @@ impl RetentionReport {
             + self.voice_raw_deleted
             + self.attendance_raw_deleted
             + self.voice_seeding_detail_expired
+            + self.community_facts_expired
             + self.audit_cache_deleted
             + self.analytics_raw_deleted
             + self.stream_live_delivered_expired
@@ -566,6 +572,7 @@ async fn run_retention_inner(
                 voice_raw_deleted = report.voice_raw_deleted,
                 attendance_raw_deleted = report.attendance_raw_deleted,
                 voice_seeding_detail_expired = report.voice_seeding_detail_expired,
+                community_facts_expired = report.community_facts_expired,
                 audit_cache_deleted = report.audit_cache_deleted,
                 analytics_raw_deleted = report.analytics_raw_deleted,
                 stream_live_delivered_expired = report.stream_live_delivered_expired,
@@ -737,6 +744,7 @@ async fn run_retention_core(
             .await?;
             let voice_seeding_detail_expired =
                 voice_seeding_detail_expiry(&mut tx, mode, effective).await?;
+            let community_facts_expired = count_community_facts(&mut tx, effective).await?;
             let audit = count_audit_cache(&mut tx, effective).await?;
             let live_expired =
                 count_expired_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
@@ -764,6 +772,7 @@ async fn run_retention_core(
                 voice_raw_deleted: voice,
                 attendance_raw_deleted: attendance as u64,
                 voice_seeding_detail_expired,
+                community_facts_expired,
                 audit_cache_deleted: audit,
                 analytics_raw_deleted: 0,
                 stream_live_delivered_expired: live_expired,
@@ -852,6 +861,13 @@ async fn run_retention_core(
             .rows_affected();
             let voice_seeding_detail_expired =
                 voice_seeding_detail_expiry(&mut tx, mode, effective).await?;
+            let community_facts_expired =
+                sqlx::query(window_query("DELETE FROM", "community_facts"))
+                    .bind(ANALYTICS_RAW_RETENTION_DAYS)
+                    .bind(effective)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
             let audit = sqlx::query(window_query("DELETE FROM", "operational_audit_log"))
                 .bind(AUDIT_CACHE_RETENTION_DAYS)
                 .bind(effective)
@@ -918,6 +934,7 @@ async fn run_retention_core(
                     "retention user deletions deferred by unresolved replay guard or schema coverage"
                 );
             }
+            crate::member_erasure::release_kept_unbans(&mut tx).await?;
             let mut guilds: Vec<QueuedPurge> = sqlx::query_as(
                 "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT AS waited_secs, removal_id::text
                  FROM retention_guild_purge_queue WHERE NOT starts_with(guild_id, 'returned:')
@@ -1024,6 +1041,7 @@ async fn run_retention_core(
                 voice_raw_deleted: voice,
                 attendance_raw_deleted: attendance,
                 voice_seeding_detail_expired,
+                community_facts_expired,
                 audit_cache_deleted: audit,
                 analytics_raw_deleted: 0,
                 stream_live_delivered_expired: live_expired,
@@ -1835,6 +1853,7 @@ async fn complete_request(
             crate::member_erasure::REPLAY_GUARD_REFUSAL.into(),
         ));
     }
+    crate::member_erasure::restart_giveaway_draws(tx, guild_id, user_id).await?;
     let erasure = crate::member_erasure::plan();
     for entry in &erasure.tables {
         if entry.table == "retention_deletion_requests" {
@@ -1851,8 +1870,10 @@ async fn complete_request(
             .execute(&mut **tx)
             .await?;
     }
+    crate::member_erasure::redact_giveaway_draws(tx, guild_id, user_id).await?;
     crate::privacy::steam_import::fence_erased_link(tx, guild_id, user_id).await?;
     crate::music_member::fence_erased_member(tx, guild_id, user_id).await?;
+    crate::member_erasure::mark_kept_unbans(tx, guild_id, user_id).await?;
     let receipt_id = format!("rcpt-{request_id}");
     let row: Option<(i64, i64)> = sqlx::query_as(
         "UPDATE retention_deletion_requests SET status = 'completed', completed_at = clock_timestamp(), receipt_id = $2 \
@@ -2006,6 +2027,10 @@ fn guild_projection_time_exclusions(table: &str, first_placeholder: usize) -> Ve
             ),
             AUDIT_CACHE_RETENTION_DAYS,
         )],
+        "community_facts" => vec![(
+            window_predicate(table, &format!("${first_placeholder}"), "NULL"),
+            ANALYTICS_RAW_RETENTION_DAYS,
+        )],
         "event_voice_sessions" => vec![(
             format!("joined_at < now() - make_interval(hours => ${first_placeholder} * 24)"),
             ATTENDANCE_SESSION_RETENTION_DAYS,
@@ -2049,6 +2074,20 @@ fn window_predicate(table: &str, days: &str, effective: &str) -> String {
         "events" => {
             let age = RAW.predicate("occurred_at", "occurred_at", &daily, effective);
             format!("event_type IN ({FUNNEL_VOICE_EVENT_TYPES}) AND {age}")
+        }
+        // A host check-in is a detailed attendance record. Every other fact copies a raw
+        // server event. `community_facts_census.rs` counts by this rule: change both together.
+        "community_facts" => {
+            let time = "occurred_at::timestamptz";
+            let raw = RAW.predicate(time, time, &daily, effective);
+            let detail_bound =
+                format!("now() - make_interval(hours => {DETAIL_RETENTION_DAYS} * 24)");
+            let detail = DETAIL.predicate(time, time, &detail_bound, effective);
+            format!(
+                "CASE WHEN NOT pg_input_is_valid(occurred_at, 'timestamptz') THEN FALSE
+                WHEN event_type = 'event_attended' THEN {detail}
+                ELSE {raw} END"
+            )
         }
         "operational_audit_log" => {
             let cohort = "LEAST(occurred_at, created_at)";
@@ -2412,6 +2451,18 @@ async fn count_voice_raw(
         .fetch_one(&mut **tx)
         .await?;
     Ok(funnel as u64)
+}
+
+async fn count_community_facts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    effective: Option<OffsetDateTime>,
+) -> Result<u64, sqlx::Error> {
+    let facts: i64 = sqlx::query_scalar(window_query("SELECT count(*) FROM", "community_facts"))
+        .bind(ANALYTICS_RAW_RETENTION_DAYS)
+        .bind(effective)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(facts as u64)
 }
 
 async fn count_audit_cache(

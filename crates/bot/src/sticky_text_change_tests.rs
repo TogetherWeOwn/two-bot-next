@@ -88,16 +88,34 @@ async fn nothing_is_posted_without_a_free_sticky() {
 /// A database that refuses every save must not make the bot post and delete for ever.
 #[tokio::test]
 async fn a_refused_save_waits_for_the_next_message() {
-    let world = World::new([]).await;
-    sqlx::raw_sql(
-        "CREATE FUNCTION refuse() RETURNS trigger AS $$
-         BEGIN RAISE EXCEPTION 'refused'; END; $$ LANGUAGE plpgsql;
-         CREATE TRIGGER refuse BEFORE UPDATE OF last_message_id ON sticky_messages
-         FOR EACH ROW EXECUTE FUNCTION refuse();",
-    )
-    .execute(world.pool())
-    .await
-    .unwrap();
-    assert_eq!(world.say().await, ActivityOutcome::Held);
-    world.end(&["rules", "chat"], 1).await;
+    let immediate = async {
+        let world = World::new([]).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION refuse() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'refused'; END; $$ LANGUAGE plpgsql;
+             CREATE TRIGGER refuse BEFORE UPDATE OF last_message_id ON sticky_messages
+             FOR EACH ROW EXECUTE FUNCTION refuse();",
+        )
+        .execute(world.pool())
+        .await
+        .unwrap();
+        assert_eq!(world.say().await, ActivityOutcome::Held);
+        world.end(&["rules", "chat"], 1).await;
+    };
+    let deferred = async {
+        let world = World::with_deletes([rate_limited(1.0)]).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION refuse() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'refused'; END; $$ LANGUAGE plpgsql;
+             CREATE TRIGGER refuse BEFORE UPDATE OF last_message_id ON sticky_messages
+             FOR EACH ROW EXECUTE FUNCTION refuse();",
+        )
+        .execute(world.pool())
+        .await
+        .unwrap();
+        assert_eq!(world.say().await, ActivityOutcome::Held);
+        world.wait_for(&["rules", "chat"]).await;
+        world.end(&["rules", "chat"], 1).await;
+    };
+    tokio::join!(immediate, deferred);
 }

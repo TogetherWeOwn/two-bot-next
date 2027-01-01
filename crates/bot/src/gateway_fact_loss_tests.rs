@@ -93,6 +93,15 @@ impl Bot {
 
     /// The next event of the same Discord session, through the real worker.
     async fn deliver(&mut self, received: &str, deadline: std::time::Duration) {
+        self.try_deliver(received, deadline)
+            .expect("a failed fact write never stops the worker");
+    }
+
+    fn try_deliver(
+        &mut self,
+        received: &str,
+        deadline: std::time::Duration,
+    ) -> Result<(), sqlx::Error> {
         self.sequence += 1;
         let checkpoint = GatewaySession {
             session_id: "fixture-session".into(),
@@ -107,7 +116,7 @@ impl Bot {
                 &tokio::runtime::Handle::current(),
                 &RwLock::new(GatewayState::Armed),
                 &AtomicU64::new(0),
-                &AtomicU64::new(0),
+                &Default::default(),
                 &self.pipeline,
                 &self.store,
                 None,
@@ -129,7 +138,6 @@ impl Bot {
                 Some(&*self.liveness),
             )
         })
-        .expect("a failed fact write never stops the worker");
     }
 
     /// Run the job on `monday` and read the coverage of the week before it.
@@ -232,5 +240,21 @@ async fn facts_evicted_by_a_cancelled_write_after_the_week_closed_still_count() 
     assert_eq!(bot.score("2026-10-05").await, "incomplete");
     bot.deliver("2026-10-12T00:00:30.000Z", PATIENT).await;
     assert_eq!(bot.score("2026-10-12").await, "complete");
+    bot.db.close().await.expect("drop database");
+}
+
+/// The record changed from outside, as after an erasure, so the facts are not written.
+#[tokio::test(flavor = "multi_thread")]
+async fn facts_that_wait_for_a_changed_record_are_not_stored_yet() {
+    let Some(mut bot) = Bot::start().await else {
+        return;
+    };
+    bot.queue(3, "2026-09-27T23:00:00.000Z");
+    bot.sql("UPDATE gateway_sessions SET verified_checkpoint = NULL")
+        .await;
+    bot.try_deliver("2026-09-28T00:00:30.000Z", PATIENT)
+        .expect_err("the record changed");
+    assert_eq!(bot.stored().await, 0);
+    assert_eq!(bot.score("2026-09-28").await, "incomplete");
     bot.db.close().await.expect("drop database");
 }

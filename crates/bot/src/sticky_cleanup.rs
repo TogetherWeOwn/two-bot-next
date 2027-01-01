@@ -33,7 +33,7 @@ const LANE_PAUSE: (Duration, Duration) = (Duration::from_secs(3), Duration::from
 const DATABASE_PAUSE: Duration = Duration::from_secs(60);
 /// The task looks at the table at least this often. A row can come from a scheduled job, or
 /// from the last save of a process that has stopped.
-const LOOK_AGAIN: Duration = Duration::from_secs(15);
+const LOOK_AGAIN: Duration = Duration::from_secs(3);
 /// Pause before the bot asks the database again what became of a claim or a posted sticky. It
 /// doubles up to the second value.
 pub(crate) const SAVE_PAUSE: (Duration, Duration) =
@@ -140,20 +140,22 @@ impl StickyCleanup {
         tried
     }
 
-    /// Note what a try to delete a kept message brought. `Ok(None)` means that it is gone.
+    /// Note what a try to delete a kept message brought. `Ok(Ok(lost_claim))` means it is gone,
+    /// and `lost_claim` indicates whether deleting this orphan should trigger a repost.
     async fn settle(
         &self,
         channel_id: &str,
         message_id: &str,
         tried: &Result<GoneSticky, DiscordError>,
-    ) -> Result<Option<CleanupFailure>, sqlx::Error> {
+    ) -> Result<Result<bool, CleanupFailure>, sqlx::Error> {
         let error = match tried {
             Ok(gone) => {
-                if finish_sticky_cleanup(&self.pool, &self.guild_id, gone).await? {
+                let finished = finish_sticky_cleanup(&self.pool, &self.guild_id, gone).await?;
+                if finished.was_left_behind {
                     self.audit(channel_id, StickyAuditOutcome::Ok, message_id)
                         .await;
                 }
-                return Ok(None);
+                return Ok(Ok(finished.should_repost));
             }
             Err(error) => error,
         };
@@ -173,7 +175,7 @@ impl StickyCleanup {
             self.audit(channel_id, outcome, &format!("{message_id} {cause}"))
                 .await;
         }
-        Ok(Some(failure))
+        Ok(Err(failure))
     }
 
     async fn audit(&self, channel_id: &str, outcome: StickyAuditOutcome, reason: &str) {
@@ -193,11 +195,14 @@ impl StickyCleanup {
 
     pub(crate) async fn run(self: Arc<Self>, runtime: Weak<CommandRuntime>, bot_started: bool) {
         if bot_started {
-            if let Err(err) = store::retry_refused_cleanups(&self.pool, &self.guild_id).await {
+            let mut pause = SAVE_PAUSE.0;
+            while let Err(err) = store::retry_refused_cleanups(&self.pool, &self.guild_id).await {
                 warn!(
                     reason = db_class(&err),
-                    "refused sticky cleanups wait for another start"
+                    "refused sticky cleanups could not resume; retrying"
                 );
+                tokio::time::sleep(pause).await;
+                pause = DATABASE_PAUSE.min(pause * 2);
             }
         }
         loop {
@@ -229,12 +234,12 @@ impl StickyCleanup {
             let settled = self
                 .settle(&old.channel_id, &old.message_id, &tried)
                 .await?;
-            if settled.is_none() {
+            if settled == Ok(true) {
                 if let Some(runtime) = runtime.upgrade() {
                     runtime.sticky_cleaned_up(&old.channel_id, &old.message_id);
                 }
             }
-            if settled == Some(CleanupFailure::NotTaken) {
+            if settled == Err(CleanupFailure::NotTaken) {
                 // The lane is closed for every other message too.
                 tokio::time::sleep(lane_pause).await;
                 lane_pause = LANE_PAUSE.1.min(lane_pause * 2);

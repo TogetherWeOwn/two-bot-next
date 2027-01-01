@@ -1,6 +1,5 @@
 from datetime import datetime, timezone
 import io
-import json
 import sys
 import unittest
 from pathlib import Path

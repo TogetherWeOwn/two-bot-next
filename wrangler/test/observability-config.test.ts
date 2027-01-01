@@ -200,9 +200,27 @@ test("the automation gate stays staging-only", () => {
 });
 
 test("Music credentials and per-guild identity settings are never committed vars", () => {
-  const secret = /^(MUSIC_CONTROL_HMAC|MUSIC_SMOKE_AUTH|NNTUNE_API_KEY|NNTUNE_API_BASE|MUSIC_GUILD_ID|MUSIC_BOT_(TOKEN|APP|PUBKEY)_\d+)$/;
+  const secret = /^(MUSIC_CONTROL_HMAC|MUSIC_SMOKE_AUTH|NNTUNE_API_KEY|NNTUNE_API_BASE|MUSIC_GUILD_ID|MUSIC_BOT_(TOKEN|PUBKEY)_\d+)$/;
   for (const [section, vars] of varSections(MUSIC_CONFIG)) {
     assert.deepEqual(Object.keys(vars).filter((name) => secret.test(name)), [], `${section}: set these as Worker secrets`);
+  }
+});
+
+// The Discord apps that may be committed. Discord named each one for the token its slot uses: see docs/production-deploy.md.
+const MUSIC_APPS: Record<string, Record<string, unknown>> = {
+  "[env.production.vars]": { MUSIC_BOT_APP_1: "1087892796129685564" },
+};
+
+test("only production commits Music app IDs, and each player slot has its own", () => {
+  const sections = varSections(MUSIC_CONFIG);
+  const committed = sections
+    .map(([section, vars]) => [section, Object.fromEntries(Object.entries(vars).filter(([name]) => name.startsWith("MUSIC_BOT_APP_")))] as const)
+    .filter(([, apps]) => Object.keys(apps).length);
+  assert.deepEqual(Object.fromEntries(committed), MUSIC_APPS, "MUSIC_BOT_APP_<slot>: ask Discord which app the slot's token uses, then change MUSIC_APPS too");
+  const pool = Number(Object.fromEntries(sections)["[env.production.vars]"]?.MUSIC_POOL_SIZE);
+  assert.ok(Number.isInteger(pool), "[env.production.vars]: MUSIC_POOL_SIZE must be a whole number");
+  for (let slot = 1; slot <= pool; slot++) {
+    assert.ok(MUSIC_APPS["[env.production.vars]"]?.[`MUSIC_BOT_APP_${slot}`], `MUSIC_BOT_APP_${slot}: every production slot needs its app ID`);
   }
 });
 
