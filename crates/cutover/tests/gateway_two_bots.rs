@@ -405,3 +405,40 @@ async fn delayed_membership_saves_preserve_the_current_stay() {
     assert_eq!(proof, None);
     db.close().await.expect("drop only the owned test database");
 }
+
+#[tokio::test]
+async fn delayed_leave_does_not_hide_a_return_or_its_leave() {
+    let Some(db) = database().await else { return };
+    let [_old, mut new] = two_bots(db.pool(), GUILD).await;
+    new.list(T - 100).await;
+    new.member(Join, T, T + 10, None).await.unwrap();
+    new.member(Leave, 0, T + 950, Some(T)).await.unwrap();
+    new.member(Join, T + 900, T + 960, None).await.unwrap();
+    let back = stored(db.pool(), GUILD).await;
+    new.member(Leave, 0, T + 980, Some(T + 900)).await.unwrap();
+    let gone = stored(db.pool(), GUILD).await;
+    db.close().await.unwrap();
+    assert_eq!((back, gone), ((2, 1, 3, Some(T + 900)), (2, 2, 4, None)));
+}
+
+#[tokio::test]
+async fn resumed_bot_recognizes_an_unknown_stay_leave_saved_during_restart() {
+    let Some(db) = database().await else { return };
+    let [mut old, new] = two_bots(db.pool(), GUILD).await;
+    drop(new);
+    assert!(old.member(Leave, 0, T, None).await.unwrap());
+    let mut resumed = Bot::new(db.pool(), GUILD, "new");
+    let checkpoint = resumed.store.load_for_boot().await.unwrap().0.unwrap();
+    assert_eq!(checkpoint.session_id, resumed.session);
+    resumed.sequence = checkpoint.sequence;
+    resumed.member(Leave, 0, T + 6_200, None).await.unwrap();
+    let found = stored(db.pool(), GUILD).await;
+    // A recorded return makes another unknown-stay leave distinct.
+    resumed
+        .member(Join, T + 6_300, T + 6_310, None)
+        .await
+        .unwrap();
+    assert!(resumed.member(Leave, 0, T + 6_400, None).await.unwrap());
+    db.close().await.unwrap();
+    assert_eq!(found, (0, 1, 1, None));
+}

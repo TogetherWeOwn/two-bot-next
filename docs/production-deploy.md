@@ -153,7 +153,10 @@ A row of `backfill_cursors` whose `family` begins with `gateway-list:` says when
 the list, and in which session. It names no member. The next bot that is second replaces it.
 While two bots run, a leave in `events` has `stayBeganMs` in its `metadata`: when the member had
 joined, if the bot knows it. That tells one leave that both bots got from two leaves with a quick
-return in between.
+return in between. If the older bot lacks the stay start, it records `olderBotLeave` instead.
+The newest bot can then recognize a replay without a known start for up to 15 minutes,
+unless a recorded join separates the leaves. A return that neither bot recorded remains
+ambiguous.
 
 So bots from #3507 on keep the first three messages of a member in the order they were sent, also
 when two run at once.

@@ -13,7 +13,7 @@
 use sqlx::{PgConnection, Postgres, Transaction};
 use time::OffsetDateTime;
 use two_bot_core::gateway_funnel::FunnelBatch;
-use two_bot_core::gateway_session::GatewaySession;
+use two_bot_core::gateway_session::{GatewaySession, SESSION_MAX_AGE_MS};
 use two_bot_core::{EventType, FunnelEvent};
 
 use super::funnel_commit::is_message_milestone;
@@ -102,6 +102,10 @@ pub(super) fn only_messages(batch: &mut FunnelBatch) {
     without_lists(batch);
 }
 
+fn older_bot_leave() -> serde_json::Value {
+    serde_json::json!({ "olderBotLeave": true })
+}
+
 fn stay_pattern() -> String {
     format!("\"{STAY_BEGAN}\":([0-9]+)")
 }
@@ -135,9 +139,12 @@ impl GatewaySessionStore {
         let is_leave = event.event_type == EventType::MemberLeave;
         if let Some(began_ms) = batch.left_stay_ms.filter(|_| is_leave) {
             event.metadata = Some(serde_json::json!({ STAY_BEGAN: began_ms }));
+        } else if is_leave && turn != Turn::Newest {
+            // A restarted newest bot may receive this leave long after normal skew.
+            event.metadata = Some(older_bot_leave());
         }
         let is_stored = if is_leave {
-            self.other_bot_stored_leave(tx, event, batch.left_stay_ms)
+            self.other_bot_stored_leave(tx, event, batch.left_stay_ms, turn == Turn::Newest)
                 .await?
         } else {
             let has_discord_time = batch.discord_join.is_some();
@@ -169,7 +176,8 @@ impl GatewaySessionStore {
     }
 
     /// Whether another bot stored this join already. It has the time that Discord gave. If
-    /// Discord gave none, it has the time at which each bot got it.
+    /// Discord gave none, it has the time at which each bot got it. A known stay
+    /// can end before a return even if the leave reaches us after the return.
     async fn other_bot_stored_join(
         &self,
         tx: &mut PgConnection,
@@ -190,13 +198,17 @@ impl GatewaySessionStore {
                    AND NOT EXISTS (
                        SELECT FROM events AS leave
                        WHERE guild_id = $1 AND member_id = $2 AND event_type = 'member_leave'
-                         AND occurred_at > LEAST(stored.occurred_at, $3::timestamptz)
-                         AND occurred_at < GREATEST(stored.occurred_at, $3::timestamptz)))",
+                         AND ((occurred_at > LEAST(stored.occurred_at, $3::timestamptz)
+                               AND occurred_at < GREATEST(stored.occurred_at, $3::timestamptz))
+                              OR (stored.occurred_at <> $3::timestamptz
+                                  AND to_timestamp(substring(metadata FROM $5)::double precision / 1000)
+                                      = LEAST(stored.occurred_at, $3::timestamptz)))))",
         )
         .bind(&self.guild_id)
         .bind(join.member_id.map(|id| id.to_string()))
         .bind(&join.occurred_at)
         .bind(skew_ms as f64)
+        .bind(stay_pattern())
         .fetch_one(tx)
         .await
     }
@@ -207,16 +219,19 @@ impl GatewaySessionStore {
     /// it is the same one if it ended the same stay. If a bot does not know when the stay
     /// began, a leave shortly before or after counts, unless the member joined in between.
     /// Even within the join timestamp tolerance, a recorded return between the two
-    /// leaves identifies distinct stays.
+    /// leaves identifies distinct stays. On resume the older bot may have saved a
+    /// leave outside normal receipt skew. Only extend matching for that direction
+    /// during the resume window, without a recorded return.
     async fn other_bot_stored_leave(
         &self,
         tx: &mut PgConnection,
         leave: &FunnelEvent,
         began_ms: Option<i64>,
+        newest: bool,
     ) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
             "WITH stored AS (
-                 SELECT occurred_at AS at, $3::timestamptz AS new_at,
+                 SELECT id AS leave_id, metadata, occurred_at AS at, $3::timestamptz AS new_at,
                         to_timestamp($4::double precision / 1000) AS new_began,
                         to_timestamp(substring(metadata FROM $5)::double precision / 1000) AS began
                  FROM events
@@ -234,9 +249,15 @@ impl GatewaySessionStore {
                                AND occurred_at > LEAST(began, new_began)
                                AND occurred_at <= GREATEST(began, new_began)
                                AND occurred_at <= GREATEST(at, new_at)
-                               AND occurred_at > LEAST(at, new_at))
-                     ELSE at BETWEEN new_at - $7 * interval '1 millisecond'
-                                 AND new_at + $7 * interval '1 millisecond'
+                               AND (occurred_at > LEAST(at, new_at) OR id > leave_id))
+                     ELSE (at BETWEEN new_at - $7 * interval '1 millisecond'
+                                  AND new_at + $7 * interval '1 millisecond'
+                           OR ($8 AND new_began IS NULL AND metadata = $9
+                               AND at BETWEEN new_at - $10 * interval '1 millisecond' AND new_at
+                               AND NOT EXISTS (
+                                   SELECT FROM events
+                                   WHERE guild_id = $1 AND member_id = $2
+                                     AND event_type = 'member_join' AND id > leave_id)))
                          AND at >= COALESCE(new_began, at)
                          AND new_at >= COALESCE(began, new_at)
                          AND NOT EXISTS (
@@ -254,6 +275,9 @@ impl GatewaySessionStore {
         .bind(stay_pattern())
         .bind(JOIN_SKEW_MS as f64)
         .bind(RECEIPT_SKEW_MS as f64)
+        .bind(newest)
+        .bind(older_bot_leave().to_string())
+        .bind(SESSION_MAX_AGE_MS as f64)
         .fetch_one(tx)
         .await
     }
