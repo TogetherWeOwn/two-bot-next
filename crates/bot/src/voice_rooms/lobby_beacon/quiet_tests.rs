@@ -163,7 +163,8 @@ impl Lobby {
         assert!(self.service.dispatch(
             &interaction,
             &identities,
-            &ResponderAdmission::new(),
+            &Arc::new(ResponderAdmission::new()),
+            &Arc::new(RoomHttp::for_loopback_test(1).expect("loopback transport")),
             received
         ));
         let reply = async {

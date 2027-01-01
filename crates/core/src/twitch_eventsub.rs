@@ -1,5 +1,6 @@
 //! Twitch EventSub webhook transport core (pure: no I/O, no clock, no secrets
 //! beyond the opaque [`WebhookSecret`]).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //!
 //! Transport decision: **webhook**. A webhook subscription authenticates with
 //! an app access token (client-credentials flow), so there is no user token to
@@ -206,6 +207,10 @@ pub fn verify_delivery(
         .strip_prefix(SIGNATURE_PREFIX)
         .and_then(|hex_part| hex::decode(hex_part).ok())
         .ok_or(EventSubError::BadSignature)?;
+    #[expect(
+        clippy::expect_used,
+        reason = "HMAC-SHA256 accepts keys of any length; InvalidLength is unreachable"
+    )]
     let mut mac = <Hmac<Sha256>>::new_from_slice(secret.expose().as_bytes())
         .expect("HMAC accepts any key length");
     mac.update(headers.message_id.as_bytes());

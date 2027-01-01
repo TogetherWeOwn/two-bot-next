@@ -5,6 +5,9 @@ import tempfile
 import tomllib
 import unittest
 
+from share_test_programs import ROOT
+from side_by_side import EXCLUSIVE
+
 SCRIPT = Path(__file__).with_name("share_test_programs.py")
 
 
@@ -53,6 +56,11 @@ class ShareTestProgramsTests(unittest.TestCase):
     def test_a_program_with_its_own_lock_stays_separate(self):
         self.share({"database_roles.rs": "#[test] fn works() {}\n"})
         self.assertEqual(self.layout(), ({"database_roles"}, set()))
+
+    def test_every_program_with_a_lock_exists(self):
+        for package, name in EXCLUSIVE:
+            manifest = ROOT / "crates" / package.removeprefix("two-bot-") / "Cargo.toml"
+            self.assertIn(f'name = "{name}"', manifest.read_text(), package)
 
     def test_a_helper_module_counts_as_part_of_the_file(self):
         self.share({

@@ -3317,7 +3317,11 @@ activity keeps counting until the server owner decides.
 2. If the request is declined, tell the member the reason and that they can reply for another
    review or email legal@two.gg. Change nothing in the bot. Their activity keeps counting.
 3. If it is approved, opt the member out. This deletes their stored analytics and
-   stops new ones. Without `--actor` and `--execute` it only shows the state.
+   stops new ones. Without `--actor` and `--execute` it only shows the state. If that is
+   already `opted out`, run the second command all the same. It stores that the opt-out was
+   decided now, so that an import after a rollback does not end it. An older version of the
+   command does not store that. During a rollback, see
+   [Requests during a rollback](rollback-delta.md#requests-during-a-rollback).
 
    ```sh
    cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
@@ -3721,11 +3725,49 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   action ran but before its sequence was saved, that action can run twice.
 - **Session replaced:** events the bot had not read can be lost. After a restart,
   so can events it had read but not saved. This happens when Discord refuses
-  RESUME. The bot can also ask for a new session after an accepted RESUME
-  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)).
+  RESUME.
+- **New session after an accepted RESUME:** a restart does this to rebuild its caches
+  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)). It first
+  processes everything Discord sent before the resume was saved; the answer to an
+  extra heartbeat marks the end. From the replay until the new session's server
+  snapshot is saved and the queue is empty, a full queue does not pause reading: the
+  bot holds up to 1,024 more events, in order and in memory. Voice waits until
+  everything before that snapshot is saved, so at most 256 events after the resume go
+  first, not counting presses, poll votes and presence updates. Beyond that, or 1.5
+  seconds after the bot saw that the resume was saved, whichever comes first, it takes
+  only presses and poll votes, and skips the rest. It opens the new session once
+  Discord marks the end, and at the latest 2.5 seconds after it saw that save, however
+  early it began to skip. `gateway_refresh_lost_events` gives the number of skipped
+  events, and `two_bot_gateway_missed_events_total` counts them. What members do
+  between the two sessions never arrives. `gateway_refresh_finished` gives the time in
+  which that can have happened (`unobserved_ms`). It starts at the last heartbeat that
+  Discord answered, or, if it answered none (`unread=true`), when the bot connected:
+  that is an upper limit, not the length of an outage. `unfinished_rsvps` in
+  `gateway_refresh_started` counts the RSVPs that the bot has taken and not finished.
+  Those that it has acknowledged are lost without a message if the bot dies then. So
+  is an acknowledged press from the new session that is not finished, if the bot dies
+  before the start of that session is saved: the next start resumes the old one. The
+  bot therefore does not acknowledge a press that it only reached by reading past a
+  full queue until the new session is saved or the press has a place in the queue. It
+  sends no acknowledgement once three seconds have passed since it read the press, and
+  Discord tells the member that it failed. Without a full queue the bot acknowledges
+  presses as it reads them. RSVPs finish one after another. Those from the old session
+  have a line of their own. They start no call to Discord and no write while one from
+  the new session is unfinished, for up to five seconds each time, so one of them that
+  hangs does not hold up a new one. All calls to Discord share one lane, so a new RSVP
+  can still wait for the one old call that is on its way when it arrives, unless that
+  call only reads. No old acknowledgement gets its turn while a new RSVP is
+  unfinished. In rare cases one that already had its turn, and waited for the lane,
+  still goes first. If new ones keep the bot busy for three seconds, the old presses
+  that still wait fail, and Discord tells the members. The exception is a member who
+  pressed on both sessions: the new press is acknowledged only once the old one is
+  finished, and fails if that takes longer than three seconds. If the bot dies while a
+  call to Discord is on its way, the lane stays claimed for up to a minute, and
+  presses fail for that long after the restart. That is more likely while old RSVPs
+  are being finished.
 
-No counter reports that last loss. `two_bot_gateway_missed_events_total` finds
-gaps only inside one session, so it stays flat when the session is replaced.
+Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
+only gaps inside one session and those skipped events.
 `two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
 `two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
 loss possible but does not prove it. A restart resets all three. Report possible
@@ -3852,6 +3894,21 @@ Source: [`automation_quota.rs`](../crates/core/src/automation_quota.rs),
 [`scheduled_store.rs`](../crates/core/src/scheduled_store.rs),
 [`feeds_store.rs`](../crates/core/src/feeds_store.rs),
 [`lfg_store.rs`](../crates/core/src/lfg_store.rs).
+
+### Recurring schedule times
+
+A recurring post keeps the times it was set for. A late run does not move later
+posts. After an outage the missed post goes out once, and other missed ones are
+skipped. After Discord confirms a send, the bot chooses the scheduled time nearest
+to one interval after confirmation. A tie goes to the later slot, leaving more
+than half an interval before the next post. Times are fixed in UTC. A
+daily post moves by an hour on local clocks when daylight saving changes.
+
+A claim or retry overwrites `next_run_at`, so `slot_at` holds the scheduled time
+until the run completes. Migration 0518 clears the slot when a release writes
+the definition's `updated_at`, even if the replacing clock is behind.
+A schedule that had already moved before migration 0518 keeps its current time.
+Replace it to set a new one.
 
 ### Scheduled delivery uncertainty
 
@@ -4296,6 +4353,46 @@ activity can try again. A lane refusal is such a proof. The sticky first waits u
 2.5 seconds for the lane, and then tries again every five seconds without new activity.
 So does a sticky POST that got a 429, once Discord's delay is over. A 403 or another
 refusal waits for the next message.
+
+<a id="old-sticky-messages"></a>
+A repost, `/sticky-remove` and a post that lost its claim leave an old message behind. The
+same statement that replaces or removes the sticky keeps its ID in `sticky_old_messages`.
+The bot deletes that row once Discord confirms the delete or no longer knows the message.
+Until then it tries again without further chat, also after a restart. The cleanup worker
+checks for work from scheduled posts at least every three seconds while idle:
+
+| Answer to the delete | Next try | `sticky.cleanup` in `automation_audit_log` |
+|---|---|---|
+| The lane was closed, or a 429 | After 3 seconds, then up to a minute apart. The lane stays closed for as long as Discord asked | `pending` |
+| 5xx, a timeout or a broken connection | After a minute, because such an answer closes the lane that long. Then twice as long each time, up to an hour | `pending` |
+| 403 or another refusal | After a restart, or once the bot could delete another message in the channel | `rejected` |
+
+The reason names the message and the cause. After a pending or rejected delete succeeds, the bot
+records `ok`. A successful first delete has no cleanup audit row.
+`SELECT * FROM sticky_old_messages` shows what is left. If a moderator deletes the message,
+the next try ends it.
+
+The bot deletes a post only if the database has confirmed that it is not the current
+sticky. If the save of a post brings an error, the bot saves it again. If that brings no
+answer either, the bot reads the sticky under a lock, and from then on a late save of that
+post changes nothing. While the database cannot be reached, the log has
+`sticky post not settled; asking again before any delete`, and both copies stay.
+After 15 seconds the message handler returns while the gateway keeps trying to save the receipt.
+If the gateway stops before the database receives it, the receipt is lost and the sticky stays
+locked until an administrator reconfigures it.
+
+A post that did not become the sticky locks it, so the bot does not post a third copy. This
+happens when the text changed during the post, or when the database refused the save. Then
+`delivery_uncertain` is true in `sticky_messages`:
+
+| `claim_token` | What the bot waits for |
+|---|---|
+| `orphans` and message IDs | The delete of these messages. The last one lifts the lock, also after a restart. After a 403, delete them by hand and run `/sticky` |
+| Empty, or anything else for more than a minute | An administrator. A post may be in the channel that the bot does not know, because it got no clear answer or stopped before it could save the post. Delete the newer copy by hand and run `/sticky` again |
+
+`/sticky` lifts both locks at once. Builds from before this lock do not know `orphans`: they
+keep the sticky locked until `/sticky`.
+
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 

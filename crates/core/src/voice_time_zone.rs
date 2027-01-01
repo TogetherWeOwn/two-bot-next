@@ -1,5 +1,6 @@
 //! Guild time zone for the voice name time tokens (`@@hour@@`, `@@weekday@@`,
 //! `@@month@@`, `@@daypart@@` and the date and time-of-day conditions).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //!
 //! `settings.time_zone` accepts `UTC`/`GMT`, a fixed offset (`UTC+3`,
 //! `GMT-5`, `+05:30`, `-0800`) or one of the IANA names listed in this
@@ -119,6 +120,18 @@ pub fn offset_minutes(zone: &str, unix_seconds: i64) -> Option<i32> {
                 0
             },
     )
+}
+
+/// `America/Chicago` offset from UTC in minutes east at `unix_seconds`.
+#[must_use]
+pub fn chicago_offset_minutes(unix_seconds: i64) -> i32 {
+    const STANDARD: i32 = -360;
+    STANDARD
+        + if in_daylight(Rule::UnitedStates, STANDARD, unix_seconds) {
+            60
+        } else {
+            0
+        }
 }
 
 /// Whether `zone` is accepted by [`offset_minutes`].

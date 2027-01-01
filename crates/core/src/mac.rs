@@ -51,6 +51,10 @@ pub fn moderation_audit_entry_id(guild_id: &str, token: &str) -> String {
 /// Marker MAC (legacy `markerMac`): first 16 hex chars of
 /// `hmac_sha256(secret, "moderation-audit-mac:v1:{guild}:{token}:{action}:{actor}")`.
 fn marker_mac(secret: &str, guild_id: &str, token: &str, action: &str, actor_id: &str) -> String {
+    #[expect(
+        clippy::expect_used,
+        reason = "HMAC-SHA256 accepts keys of any length; InvalidLength is unreachable"
+    )]
     let mut mac =
         <Hmac<Sha256>>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
     mac.update(

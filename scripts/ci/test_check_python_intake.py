@@ -1,12 +1,7 @@
 import importlib.util
-from contextlib import redirect_stdout
-from io import StringIO
 from pathlib import Path
 import subprocess
-import sys
-import tempfile
 import unittest
-from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("check_python_intake", Path(__file__).with_name("check-python-intake.py"))
 guard = importlib.util.module_from_spec(SPEC)
