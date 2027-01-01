@@ -207,9 +207,11 @@ pub async fn release_sticky_post(
 pub struct CleanupFinished {
     /// True if the row had already failed an earlier delete attempt.
     pub was_left_behind: bool,
-    /// True if this orphan came from a post that lost its claim (e.g. text changed
-    /// during the POST) rather than a refused save, so the channel should repost.
-    pub lost_claim: bool,
+    /// True unless this orphan was recorded specifically from a refused save
+    /// (unprefixed message ID in `orphans ...`), so lost-claim orphans and
+    /// edits during deferred cleanup still trigger a repost while refused saves
+    /// do not loop.
+    pub should_repost: bool,
 }
 
 pub async fn finish_sticky_cleanup(
@@ -219,7 +221,7 @@ pub async fn finish_sticky_cleanup(
 ) -> Result<CleanupFinished, sqlx::Error> {
     let mut tx = pool.begin().await?;
     // The sticky comes first, as in every other statement that needs both tables.
-    let lost_claim: bool = sqlx::query_scalar(
+    let refused_save: bool = sqlx::query_scalar(
         "WITH before AS (
            SELECT claim_token FROM sticky_messages
             WHERE guild_id = $1 AND channel_id = $2 AND claim_token LIKE 'orphans %'
@@ -236,7 +238,7 @@ pub async fn finish_sticky_cleanup(
          )
          SELECT EXISTS (
            SELECT FROM before
-            WHERE ('repost:' || $3) = ANY(string_to_array(claim_token, ' '))
+            WHERE $3 = ANY(string_to_array(claim_token, ' '))
          )",
     )
     .bind(guild_id)
@@ -262,7 +264,7 @@ pub async fn finish_sticky_cleanup(
     tx.commit().await?;
     Ok(CleanupFinished {
         was_left_behind,
-        lost_claim,
+        should_repost: !refused_save,
     })
 }
 

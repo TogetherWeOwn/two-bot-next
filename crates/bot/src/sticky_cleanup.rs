@@ -154,7 +154,7 @@ impl StickyCleanup {
                     self.audit(channel_id, StickyAuditOutcome::Ok, message_id)
                         .await;
                 }
-                return Ok(Ok(finished.lost_claim));
+                return Ok(Ok(finished.should_repost));
             }
             Err(error) => error,
         };

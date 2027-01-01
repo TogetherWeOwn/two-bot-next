@@ -360,6 +360,45 @@ struct TestServices {
     member: Option<Arc<MemberRuntime>>,
 }
 
+#[derive(Clone, Copy)]
+enum SettlementHandoff {
+    Waiting,
+    CallerGone,
+    Settled(bool),
+}
+
+struct SettlementGuard {
+    handoff: Arc<Mutex<SettlementHandoff>>,
+    runtime: Arc<CommandRuntime>,
+    channel_id: String,
+    message_id: String,
+    armed: bool,
+}
+
+impl Drop for SettlementGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self
+            .handoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *state {
+            SettlementHandoff::Settled(true) => {
+                *state = SettlementHandoff::CallerGone;
+                drop(state);
+                self.runtime
+                    .sticky_cleaned_up(&self.channel_id, &self.message_id);
+            }
+            SettlementHandoff::Waiting => {
+                *state = SettlementHandoff::CallerGone;
+            }
+            SettlementHandoff::Settled(false) | SettlementHandoff::CallerGone => {}
+        }
+    }
+}
+
 enum StickyLook<'a> {
     First,
     AfterWait,
@@ -2963,42 +3002,6 @@ impl CommandRuntime {
                     return ActivityOutcome::Held;
                 };
                 let posted_at = now_millis_for_test();
-                #[derive(Clone, Copy)]
-                enum SettlementHandoff {
-                    Waiting,
-                    CallerGone,
-                    Settled(bool),
-                }
-                struct SettlementGuard {
-                    handoff: Arc<Mutex<SettlementHandoff>>,
-                    runtime: Arc<CommandRuntime>,
-                    channel_id: String,
-                    message_id: String,
-                    armed: bool,
-                }
-                impl Drop for SettlementGuard {
-                    fn drop(&mut self) {
-                        if !self.armed {
-                            return;
-                        }
-                        let mut state = self
-                            .handoff
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        match *state {
-                            SettlementHandoff::Settled(true) => {
-                                *state = SettlementHandoff::CallerGone;
-                                drop(state);
-                                self.runtime
-                                    .sticky_cleaned_up(&self.channel_id, &self.message_id);
-                            }
-                            SettlementHandoff::Waiting => {
-                                *state = SettlementHandoff::CallerGone;
-                            }
-                            SettlementHandoff::Settled(false) | SettlementHandoff::CallerGone => {}
-                        }
-                    }
-                }
                 let handoff = Arc::new(Mutex::new(SettlementHandoff::Waiting));
                 let mut guard = SettlementGuard {
                     handoff: Arc::clone(&handoff),
