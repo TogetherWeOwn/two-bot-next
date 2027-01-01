@@ -86,10 +86,6 @@ struct Connection {
 
 impl Connection {
     /// The real shard runner with every collector on. The mock sends READY and a leave, then `dispatches`.
-    async fn open(pool: &PgPool, dispatches: Vec<(&'static str, Value)>) -> Self {
-        Self::open_with_lifecycle(pool, dispatches, true).await
-    }
-
     async fn open_with_lifecycle(
         pool: &PgPool,
         dispatches: Vec<(&'static str, Value)>,
