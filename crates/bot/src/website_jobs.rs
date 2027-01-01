@@ -1,7 +1,10 @@
 //! Runtime adapters for the three existing website-contract domains, plus the
 //! `guild_settings` hot-reload poll registered alongside them (TOG-10898).
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
 
 use serde_json::Value;
 use sqlx::PgPool;
@@ -13,14 +16,16 @@ use two_bot_core::{
     backup::guild_config::LIVE_GUILD_ID,
     build_community_snapshot, build_counter_reading,
     database_tls::{self, TlsPolicy},
-    diagnose_rank_roles, match_rank_roles, normalize_events, now_iso, read_raid_windows,
+    diagnose_rank_roles,
+    event_reminder_store::EventStart,
+    format_iso_millis, match_rank_roles, normalize_events, now_iso, read_raid_windows,
     replace_events,
     website_store::write_rank_snapshot_at,
-    write_counter, Config, JobGate, RankKey, RankRole, RankRungProblem, RawScheduledEvent,
-    RosterMember, ScheduledEventsSkip, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS,
-    RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
+    write_counter, Config, EventStatus, JobGate, RankKey, RankRole, RankRungProblem,
+    RawScheduledEvent, RosterMember, ScheduledEvent, ScheduledEventsSkip, WebsiteStoreError,
+    LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
 };
-use two_bot_discord::executor::ActionExecutor;
+use two_bot_discord::executor::{ActionExecutor, DiscordError};
 use two_bot_discord::internal_events::canonical_snowflake;
 
 use crate::{
@@ -73,6 +78,9 @@ mod events_dispatch_tests;
 #[path = "website_cadence_sim_tests.rs"]
 mod cadence_sim_tests;
 
+// Leave time for the reads and publication after a predecessor's 60 s lease.
+const WEBSITE_JOB_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Clone, Copy)]
 pub enum Kind {
     Counter,
@@ -81,6 +89,27 @@ pub enum Kind {
 }
 
 impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Counter => NAMES[0],
+            Self::Rank => NAMES[1],
+            Self::Events => NAMES[2],
+        }
+    }
+
+    fn read<T>(self, result: Result<Option<T>, DiscordError>) -> Result<T, ErrorClass> {
+        result
+            .map_err(|error| {
+                tracing::warn!(
+                    job = self.name(),
+                    cause = error.cause(),
+                    "periodic job Discord read failed"
+                );
+                ErrorClass::Rest
+            })?
+            .ok_or(ErrorClass::Rest)
+    }
+
     /// Whole-tick Events entry point with [`JobGate`] single-flight: a tick
     /// that cannot acquire the gate skips at once (`Ok`, no fetch, no
     /// publish, no queue, no error); otherwise the guard is held across the
@@ -185,10 +214,108 @@ impl CounterRoster {
     }
 }
 
-/// The shared counter/rank lane and the watch that says if its roster is current.
+/// The newest event list that Discord gave, to the poll or for a reminder. The stored events
+/// can be older, because saving a list can fail.
+#[derive(Clone, Default)]
+pub(crate) struct NewestEvents(Arc<EventReads>);
+
+#[derive(Default)]
+struct EventReads {
+    newest: std::sync::Mutex<EventList>,
+    /// How many requests for the list Discord still has to answer.
+    open: watch::Sender<usize>,
+}
+
+/// A request for the list, until its answer is in `NewestEvents` or can't come anymore.
+struct OpenRead(NewestEvents);
+
+impl Drop for OpenRead {
+    fn drop(&mut self) {
+        self.0 .0.open.send_modify(|open| *open -= 1);
+    }
+}
+
+#[derive(Default)]
+struct EventList {
+    sent_at: Option<Instant>,
+    /// `sent_at` in milliseconds on the system clock, which the stored events use.
+    read_at: i64,
+    scheduled: Vec<EventStart>,
+}
+
+impl NewestEvents {
+    fn list(&self) -> std::sync::MutexGuard<'_, EventList> {
+        self.0.newest.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open_read(&self) -> OpenRead {
+        self.0.open.send_modify(|open| *open += 1);
+        OpenRead(self.clone())
+    }
+
+    /// Whether Discord still has to answer a request for the list. A read normally has the send
+    /// lane until then, but a reply to a member can take the lane from it.
+    pub(crate) fn has_open_read(&self) -> bool {
+        *self.0.open.borrow() > 0
+    }
+
+    /// Wait for the answer to every request for the list. Each one has a few seconds at most.
+    pub(crate) async fn every_read_is_answered(&self) {
+        let mut open = self.0.open.subscribe();
+        let _ = open.wait_for(|open| *open == 0).await;
+    }
+
+    /// Keep a list, unless there is one that was asked for later. A request can wait for the
+    /// send lane while a later one overtakes it, so only the time at which it was sent counts.
+    /// Gives back that time for the stored events, or `None` if the list was not kept.
+    fn learn(&self, sent_at: Instant, events: &[ScheduledEvent]) -> Option<String> {
+        let sent = time::OffsetDateTime::now_utc() - sent_at.elapsed();
+        let read_at = sent.unix_timestamp() * 1000 + i64::from(sent.millisecond());
+        self.learn_at(sent_at, read_at, events)
+    }
+
+    pub(crate) fn learn_at(
+        &self,
+        sent_at: Instant,
+        mut read_at: i64,
+        events: &[ScheduledEvent],
+    ) -> Option<String> {
+        let mut list = self.list();
+        if list.sent_at.is_some_and(|newest| sent_at < newest) {
+            return None;
+        }
+        // The system clock can have been set back since.
+        read_at = read_at.max(list.read_at + 1);
+        let scheduled = events
+            .iter()
+            .filter(|event| event.status == EventStatus::Scheduled)
+            .map(|event| (event.id.clone(), event.starts_at.clone()));
+        *list = EventList {
+            sent_at: Some(sent_at),
+            read_at,
+            scheduled: scheduled.collect(),
+        };
+        Some(format_iso_millis(read_at))
+    }
+
+    /// Whether an event that was read at `read_at` still counts: either this list is not newer,
+    /// or it has the event at the same start.
+    pub(crate) fn agrees_with(&self, event: &EventStart, read_at: &str) -> bool {
+        let list = self.list();
+        *read_at >= *format_iso_millis(list.read_at) || list.scheduled.contains(event)
+    }
+
+    pub(crate) fn scheduled(&self) -> Vec<EventStart> {
+        self.list().scheduled.clone()
+    }
+}
+
+/// The shared counter/rank lane and the watch that says if its roster is current, and the
+/// newest event list.
 pub(crate) struct ObservationLane {
     roster: Mutex<Option<CounterRoster>>,
     watch: &'static RosterWatch,
+    pub(crate) events: NewestEvents,
 }
 
 impl ObservationLane {
@@ -196,6 +323,7 @@ impl ObservationLane {
         Self {
             roster: Mutex::new(initial),
             watch,
+            events: NewestEvents::default(),
         }
     }
 
@@ -214,36 +342,47 @@ impl Default for ObservationLane {
 /// Page the roster, stamping the watch generation first so a member change
 /// during the scan leaves the result stale. `None`: truncated at the budget.
 async fn scan_roster(
-    rank_started_at: Option<String>,
+    kind: Kind,
+    tick_started_at: String,
     rest: &ActionExecutor,
     guild: &str,
     lane: &ObservationLane,
 ) -> Result<Option<CounterRoster>, ErrorClass> {
     let generation = lane.watch.generation();
-    let started_at = Instant::now();
-    match roster(rest, guild, BOT_FLOOR_MAX_PAGES).await? {
-        RosterScan::Complete(members) => Ok(Some(CounterRoster {
-            guild: guild.to_owned(),
-            started_at,
-            // A counter hands off its completed scan. A rank tick owns its
-            // observation from before its first read.
-            observed_at: rank_started_at.unwrap_or_else(now_iso),
-            generation,
-            members,
-        })),
-        RosterScan::Truncated => {
-            let job = if rank_started_at.is_some() {
-                "rank"
-            } else {
-                "counter"
-            };
-            tracing::warn!(
-                job,
-                "roster truncated at the page budget; publication skipped"
-            );
-            Ok(None)
+    let mut started_at = None;
+    let mut after = 0;
+    let mut members = Vec::new();
+    for _ in 0..BOT_FLOOR_MAX_PAGES {
+        let path = format!("/guilds/{guild}/members?limit=1000&after={after}");
+        let (page, sent_at) = kind.read(
+            rest.get_job_json_once_by(&path, rest.boot_lane_deadline())
+                .await,
+        )?;
+        let first_send = *started_at.get_or_insert(sent_at);
+        let page = roster_page(&page, &mut after)?;
+        let complete = page.len() < 1000;
+        members.extend(page);
+        if complete {
+            return Ok(Some(CounterRoster {
+                guild: guild.to_owned(),
+                started_at: first_send,
+                // A counter hands off its completed scan. A rank tick owns its
+                // observation from before its first read.
+                observed_at: match kind {
+                    Kind::Rank => tick_started_at,
+                    _ => now_iso(),
+                },
+                generation,
+                members,
+            }));
         }
     }
+    // A full final page cannot prove completion. Never publish a partial roster.
+    tracing::warn!(
+        job = kind.name(),
+        "roster truncated at the page budget; publication skipped"
+    );
+    Ok(None)
 }
 
 /// Shared REST/DB context: website jobs also read `observation`; the community
@@ -254,8 +393,11 @@ pub(crate) struct Context {
     pub(crate) pool: OnceCell<PgPool>,
     pub(crate) rest: ActionExecutor,
     pub(crate) guild: String,
-    observation: ObservationLane,
+    pub(crate) observation: ObservationLane,
     events_gate: JobGate,
+    /// Events whose reminder was due when the event list could not be read. No other read is
+    /// made for them.
+    pub(crate) unread_events: Mutex<Vec<EventStart>>,
 }
 
 impl Context {
@@ -281,7 +423,7 @@ impl Context {
     /// never touches the gate. The scheduler closure calls this instead of
     /// branching itself, so the routing stays unit-testable next to the tick
     /// it guards.
-    async fn run_tick(
+    pub(crate) async fn run_tick(
         &self,
         kind: Kind,
         shutdown: &watch::Receiver<bool>,
@@ -330,6 +472,7 @@ impl Context {
             guild,
             observation: ObservationLane::default(),
             events_gate: JobGate::default(),
+            unread_events: Default::default(),
         }
     }
 }
@@ -435,6 +578,7 @@ pub async fn serve(
                     guild: guild.to_string(),
                     observation: ObservationLane::with_watch(None, RosterWatch::global()),
                     events_gate: JobGate::default(),
+                    unread_events: Default::default(),
                 });
                 for (name, (kind, cadence, startup_jitter)) in NAMES
                     .into_iter()
@@ -447,11 +591,7 @@ pub async fn serve(
                         cadence,
                         cadence_source: None,
                         startup_jitter,
-                        timeout: Duration::from_secs(if matches!(kind, Kind::Counter) {
-                            45
-                        } else {
-                            120
-                        }),
+                        timeout: WEBSITE_JOB_TIMEOUT,
                         action: Arc::new(move || {
                             let context = context.clone();
                             let shutdown = shutdown.clone();
@@ -467,7 +607,8 @@ pub async fn serve(
                         }),
                     });
                 }
-                let scheduled = scheduled_jobs::register(context.clone(), &activation);
+                let scheduled =
+                    scheduled_jobs::register(context.clone(), shutdown.subscribe(), &activation);
                 let scheduled_parked = scheduled.is_none();
                 registered.extend(scheduled);
                 if let Some(job) = crate::giveaway_runtime::register(context.clone(), &activation) {
@@ -516,6 +657,10 @@ pub async fn serve(
     }
 
     let member_count_cache = voice_cache.clone();
+    registered.extend(crate::retention_unqueued::register(
+        config,
+        Arc::clone(&membership),
+    ));
     if let RetentionRegistration::Active(job, heat) = retention_registration(config, membership) {
         if let Some((pool, guild)) = heat {
             registered.push(heat::job(pool, guild, voice_cache, gateway.gateway.clone()));
@@ -663,6 +808,7 @@ async fn registered_statuses(
         crate::event_social::NAME,
         crate::retention_alerts::NAME,
         crate::member_count::NAME,
+        crate::retention_unqueued::NAME,
     ] {
         if registered.iter().any(|job| job.name == name) {
             names.push(name);
@@ -765,19 +911,6 @@ pub(crate) async fn get(rest: &ActionExecutor, path: &str) -> Result<Value, Erro
         .ok_or(ErrorClass::Rest)
 }
 
-/// [`get`] plus the raw wire-body length, for callers enforcing a wire-body
-/// cap. The length is measured over the collected response bytes, never over
-/// a re-serialization of the parsed value.
-async fn get_with_body_len(
-    rest: &ActionExecutor,
-    path: &str,
-) -> Result<(Value, usize), ErrorClass> {
-    rest.get_json_with_body_len(path)
-        .await
-        .map_err(|_| ErrorClass::Rest)?
-        .ok_or(ErrorClass::Rest)
-}
-
 fn snowflake(value: &Value) -> Result<u64, ErrorClass> {
     value
         .as_str()
@@ -822,36 +955,6 @@ fn roster_page(page: &Value, after: &mut u64) -> Result<Vec<RosterMember>, Error
         members.push(parsed);
     }
     Ok(members)
-}
-
-pub(crate) enum RosterScan {
-    Complete(Vec<RosterMember>),
-    Truncated,
-}
-
-/// Discord's paginated roster is the denominator, never approximate counts.
-/// A full final page cannot prove completion; never expose a partial roster.
-pub(crate) async fn roster(
-    rest: &ActionExecutor,
-    guild: &str,
-    max_pages: usize,
-) -> Result<RosterScan, ErrorClass> {
-    let mut after = 0;
-    let mut members = Vec::new();
-    for _ in 0..max_pages {
-        let page = rest
-            .get_json_once(&format!("/guilds/{guild}/members?limit=1000&after={after}"))
-            .await
-            .map_err(|_| ErrorClass::Rest)?
-            .ok_or(ErrorClass::Rest)?;
-        let page = roster_page(&page, &mut after)?;
-        let complete = page.len() < 1000;
-        members.extend(page);
-        if complete {
-            return Ok(RosterScan::Complete(members));
-        }
-    }
-    Ok(RosterScan::Truncated)
 }
 
 /// Legacy BOT_FLOOR_MAX_PAGES: ten full pages plus one termination probe.
@@ -1088,16 +1191,29 @@ fn snapshot_age_exceeded(observed: time::OffsetDateTime, now: time::OffsetDateTi
     now - observed > MAX_SCHEDULED_EVENTS_SNAPSHOT_AGE
 }
 
-/// One Events snapshot attempt with the observation stamp injected.
-/// Production stamps `observed_at` from the real clock in [`snapshot_once`]
-/// immediately before the GET; age-bound tests inject a fixed stamp here
-/// instead of waiting for a slow response.
+/// One Events snapshot attempt.
 ///
 /// Whole-response gates, in order: the raw wire-body cap (including unknown
 /// fields and JSON-insignificant bytes), shape/normalization, then snapshot
 /// age before storage. Older-than-five-minute observations skip the whole
 /// replacement, including empty snapshots, with `StaleSnapshot`. The store's
 /// independent epoch claim still rejects older-than-committed observations.
+pub(crate) async fn snapshot_events(
+    pool: &PgPool,
+    rest: &ActionExecutor,
+    guild: &str,
+    newest: &NewestEvents,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(), ErrorClass> {
+    match read_events(rest, guild, newest).await? {
+        Some((read_at, events)) => save_events(pool, guild, shutdown, &read_at, &events).await,
+        None => Ok(()),
+    }
+}
+
+/// [`snapshot_events`] for a test that has no reminders. It sets the time of the read, so that
+/// it does not have to wait for a slow answer.
+#[cfg(test)]
 pub(crate) async fn snapshot_events_once(
     pool: &PgPool,
     rest: &ActionExecutor,
@@ -1105,21 +1221,56 @@ pub(crate) async fn snapshot_events_once(
     shutdown: &watch::Receiver<bool>,
     observed_at: &str,
 ) -> Result<(), ErrorClass> {
-    let (response, body_len) = get_with_body_len(
-        rest,
-        &format!("/guilds/{guild}/scheduled-events?with_user_count=true"),
-    )
-    .await?;
-    if body_len > MAX_SCHEDULED_EVENTS_BODY_BYTES {
+    let read = read_events(rest, guild, &NewestEvents::default()).await?;
+    let (_, events) = read.expect("the only list");
+    save_events(pool, guild, shutdown, observed_at, &events).await
+}
+
+/// The events in the body of an answer from Discord.
+fn event_list(body: &[u8], guild: &str) -> Result<Vec<ScheduledEvent>, ErrorClass> {
+    if body.len() > MAX_SCHEDULED_EVENTS_BODY_BYTES {
         return Err(ErrorClass::Rest);
     }
-    let raw = response
-        .as_array()
-        .ok_or(ErrorClass::Rest)?
+    let list: Vec<Value> = serde_json::from_slice(body).map_err(|_| ErrorClass::Rest)?;
+    let raw = list
         .iter()
         .map(|value| raw_event(value, guild))
         .collect::<Result<Vec<_>, _>>()?;
-    let events = normalize_events(&raw).ok_or(ErrorClass::Rest)?;
+    normalize_events(&raw).ok_or(ErrorClass::Rest)
+}
+
+/// Discord's current event list and when it was read, or `None` if `newest` has a list that was
+/// asked for later. `newest` gets the answer also when nobody waits for this read anymore, and
+/// knows until then that it is missing. An error means that there is no usable answer.
+pub(crate) async fn read_events(
+    rest: &ActionExecutor,
+    guild: &str,
+    newest: &NewestEvents,
+) -> Result<Option<(String, Vec<ScheduledEvent>)>, ErrorClass> {
+    let answer = Arc::new(std::sync::Mutex::new(Err(ErrorClass::Rest)));
+    let (heard, newest, server) = (answer.clone(), newest.clone(), guild.to_owned());
+    let rest = rest.hearing(move |sent_at| {
+        let (open, heard, server) = (newest.open_read(), heard.clone(), server.clone());
+        Box::new(move |body| {
+            let read = event_list(body, &server)
+                .map(|events| Some((open.0.learn(sent_at, &events)?, events)));
+            *heard.lock().unwrap_or_else(PoisonError::into_inner) = read;
+        })
+    });
+    let path = format!("/guilds/{guild}/scheduled-events?with_user_count=true");
+    Kind::Events.read(rest.get_job_json_by(&path, rest.boot_lane_deadline()).await)?;
+    let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::replace(&mut *answer, Err(ErrorClass::Rest))
+}
+
+/// Replace the stored events with a list that was read at `observed_at`.
+pub(crate) async fn save_events(
+    pool: &PgPool,
+    guild: &str,
+    shutdown: &watch::Receiver<bool>,
+    observed_at: &str,
+    events: &[ScheduledEvent],
+) -> Result<(), ErrorClass> {
     if publication_stopped(shutdown) {
         return Ok(());
     }
@@ -1134,7 +1285,7 @@ pub(crate) async fn snapshot_events_once(
         );
         return Ok(());
     }
-    match replace_events(pool, guild, observed_at, &events).await {
+    match replace_events(pool, guild, observed_at, events).await {
         Ok(None) => Ok(()),
         Ok(Some(skip)) => {
             tracing::warn!(
@@ -1158,25 +1309,20 @@ async fn snapshot_once(
     rank_config: RankLadderConfig<'_>,
 ) -> Result<(), ErrorClass> {
     if matches!(kind, Kind::Events) {
-        let fetched_at = now_iso();
-        return snapshot_events_once(pool, rest, guild, shutdown, &fetched_at).await;
+        return snapshot_events(pool, rest, guild, &observation.events, shutdown).await;
     }
     let mut lane = observation.lock().await;
     if publication_stopped(shutdown) {
         return Ok(());
     }
     let previous = lane.take();
-    let rank_started_at = matches!(kind, Kind::Rank).then(now_iso);
+    let tick_started_at = now_iso();
     let Some(windows) = read_raid_windows(pool, guild)
         .await
         .map_err(|_| ErrorClass::Database)?
     else {
         tracing::info!(
-            job = if matches!(kind, Kind::Counter) {
-                "counter"
-            } else {
-                "rank"
-            },
+            job = kind.name(),
             "raid history ungrounded; publication skipped"
         );
         return Ok(());
@@ -1194,7 +1340,7 @@ async fn snapshot_once(
         Some(previous) if previous.is_current(guild, Instant::now(), generation, max_age) => {
             previous
         }
-        _ => match scan_roster(rank_started_at, rest, guild, observation).await? {
+        _ => match scan_roster(kind, tick_started_at, rest, guild, observation).await? {
             Some(scanned) => scanned,
             None => return Ok(()),
         },
@@ -1215,7 +1361,10 @@ async fn snapshot_once(
         *lane = Some(observed);
         return Ok(());
     }
-    let guild_object = get(rest, &format!("/guilds/{guild}")).await?;
+    let (guild_object, _) = kind.read(
+        rest.get_job_json_by(&format!("/guilds/{guild}"), rest.boot_lane_deadline())
+            .await,
+    )?;
     let ladder = rank_config.resolve(guild, &guild_object)?;
     let snapshot =
         build_community_snapshot(&observed.members, &ladder, &windows).ok_or(ErrorClass::Rest)?;

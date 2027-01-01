@@ -444,17 +444,19 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
             .channels
             .clone();
         let mut slot = self.wired.lock().await;
-        match slot.as_ref() {
-            Some(wired) if wired.channels == current => {}
+        let wired = match slot.as_ref() {
+            Some(wired) if wired.channels == current => Arc::clone(wired),
             Some(wired) => {
                 let guild = self.guild.clone();
-                *slot = Some(Arc::new(Self::build_wired(
+                let built = Arc::new(Self::build_wired(
                     wired.pool.clone(),
                     wired.mirror.clone(),
                     wired.bot_user_id.clone(),
                     current,
                     &guild,
-                )));
+                ));
+                *slot = Some(Arc::clone(&built));
+                built
             }
             None => {
                 let Parts {
@@ -463,16 +465,18 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
                     bot_user_id,
                 } = (self.connect)().await?;
                 let guild = self.guild.clone();
-                *slot = Some(Arc::new(Self::build_wired(
+                let built = Arc::new(Self::build_wired(
                     pool,
                     mirror,
                     bot_user_id,
                     current,
                     &guild,
-                )));
+                ));
+                *slot = Some(Arc::clone(&built));
+                built
             }
-        }
-        Ok(slot.as_ref().expect("wired set above").clone())
+        };
+        Ok(wired)
     }
 
     /// Durably record one event (route + insert) for the next sweep to

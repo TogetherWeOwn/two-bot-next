@@ -13,8 +13,12 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[lints]
-workspace = true
+# Test-only support crate: keep console and unsafe_code lints, allow test unwrap/expect.
+[lints.rust]
+unsafe_code = "deny"
+[lints.clippy]
+print_stdout = "deny"
+dbg_macro = "deny"
 
 [dependencies]
 anyhow.workspace = true

@@ -22,13 +22,16 @@ import sys
 def read(paths):
     files, current = collections.defaultdict(dict), None
     for path in paths.split(","):
-        for line in open(path):
-            if line.startswith("SF:"):
-                # A file that a test pulls in by path is listed as crates/x/tests/../src/y.rs.
-                current = files[posixpath.normpath(line[3:].strip())]
-            elif line.startswith("DA:"):
-                number, hits = line[3:].split(",")[:2]
-                current[int(number)] = current.get(int(number), 0) + int(hits)
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("SF:"):
+                    # A file that a test pulls in by path is listed as crates/x/tests/../src/y.rs.
+                    current = files[posixpath.normpath(line[3:].strip())]
+                elif line.startswith("DA:"):
+                    if current is None:
+                        raise ValueError(f"{path}: DA record before SF header")
+                    number, hits = line[3:].split(",")[:2]
+                    current[int(number)] = current.get(int(number), 0) + int(hits)
     return files
 
 

@@ -1,5 +1,6 @@
 //! Template-assistant request builder and bounded reply parser (spec V12,
 //! `docs/voice-rooms.md`).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //!
 //! Pure core: no HTTP client, endpoint configuration, credentials or monthly
 //! cap logic (the V12a ledger owns the cap). The caller sends
@@ -251,6 +252,10 @@ impl AssistantRequest {
             no_game_label: &self.no_game_label,
             locale: &self.locale,
         };
+        #[expect(
+            clippy::expect_used,
+            reason = "UserPayload contains only UTF-8 strings and slices of UTF-8 strings"
+        )]
         let user = serde_json::to_string(&payload).expect("string-only payload serializes");
         let body = ChatCompletionsBody {
             model: model.as_str(),
@@ -265,6 +270,10 @@ impl AssistantRequest {
                 },
             ],
         };
+        #[expect(
+            clippy::expect_used,
+            reason = "ChatCompletionsBody contains only UTF-8 string fields and a fixed-size array"
+        )]
         serde_json::to_string(&body).expect("string-only body serializes")
     }
 }

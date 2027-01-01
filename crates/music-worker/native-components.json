@@ -19,7 +19,8 @@
     "licenses": [{"license": {"id": "BSD-2-Clause"}}],
     "pedigree": {
       "patches": [
-        {"type": "unofficial", "diff": {"url": "crates/music-worker/native/mlspp-ratchet-tree-limit.patch"}}
+        {"type": "unofficial", "diff": {"url": "crates/music-worker/native/mlspp-ratchet-tree-limit.patch"}},
+        {"type": "unofficial", "diff": {"url": "crates/music-worker/native/mlspp-unmerged-leaf-decap.patch"}}
       ]
     }
   },

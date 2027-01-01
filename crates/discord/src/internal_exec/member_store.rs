@@ -105,17 +105,22 @@ impl ActionExecutor {
         authenticated_payload: &[u8],
         config: &MemberActionConfig<'_>,
     ) -> Result<MemberExecution, ActionError> {
+        enum ValidatedMemberAction<'a> {
+            Role(RoleAssignRequest<'a>),
+            AddMember(GuildAddMemberRequest<'a>),
+        }
+
         let body = &parse_body_object(authenticated_payload)?;
         let action = require_field_str(body, "action")?;
-        let (user, role_request, member_request) = match action {
+        let validated = match action {
             "role.assign" => {
                 let request = RoleAssignRequest::validate(body, config.role_keys)?;
                 numeric_id(request.role_id())?;
-                (request.discord_id(), Some(request), None)
+                ValidatedMemberAction::Role(request)
             }
             "guild.add_member" if config.allow_add_member => {
                 let request = GuildAddMemberRequest::validate(body)?;
-                (request.discord_id(), None, Some(request))
+                ValidatedMemberAction::AddMember(request)
             }
             _ => {
                 return Err(ActionError::new(
@@ -124,6 +129,10 @@ impl ActionExecutor {
                     "action_disabled",
                 ))
             }
+        };
+        let user = match &validated {
+            ValidatedMemberAction::Role(request) => request.discord_id(),
+            ValidatedMemberAction::AddMember(request) => request.discord_id(),
         };
         numeric_id(user)?;
         numeric_id(config.guild_id)?;
@@ -136,15 +145,17 @@ impl ActionExecutor {
                     "bad_idempotency_key",
                 )
             })?;
+        let resolved_role_id = match &validated {
+            ValidatedMemberAction::Role(request) => {
+                Some(DiscordId::new(request.role_id()).map_err(storage_error)?)
+            }
+            ValidatedMemberAction::AddMember(_) => None,
+        };
         let subject = AuditSubject {
             guild_id: Some(DiscordId::new(config.guild_id).map_err(storage_error)?),
             target_id: Some(DiscordId::new(user).map_err(storage_error)?),
             actor_id: None,
-            resolved_role_id: role_request
-                .as_ref()
-                .map(|request| DiscordId::new(request.role_id()))
-                .transpose()
-                .map_err(storage_error)?,
+            resolved_role_id,
         };
         let claim = match store
             .claim(&identity, &subject)
@@ -162,17 +173,16 @@ impl ActionExecutor {
                 ))
             }
         };
-        let result = if let Some(request) = role_request {
-            self.assign_internal_role_once(config.guild_id, config.bot_user_id, &request)
-                .await
-        } else {
-            let token = require_field_str(body, "access_token")?;
-            self.add_internal_member_once(
-                config.guild_id,
-                &member_request.expect("validated member action"),
-                token,
-            )
-            .await
+        let result = match validated {
+            ValidatedMemberAction::Role(request) => {
+                self.assign_internal_role_once(config.guild_id, config.bot_user_id, &request)
+                    .await
+            }
+            ValidatedMemberAction::AddMember(request) => {
+                let token = require_field_str(body, "access_token")?;
+                self.add_internal_member_once(config.guild_id, &request, token)
+                    .await
+            }
         };
         match result {
             Ok(outcome) => {

@@ -31,6 +31,7 @@
 //! Winners are news for 72 hours. After that, neither an undrawn giveaway nor
 //! an unsent winners post goes out until staff say so.
 
+use crate::temporal::Moment;
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Pool, Postgres};
 
@@ -675,17 +676,33 @@ pub async fn insert_draw(
 /// exists therefore always leaves the giveaway in the announcement sweep, so the
 /// reroll is announced and audited from the stored row and never lost behind
 /// the previous round's `announced_at`. Collides on the draw PK exactly like
-/// [`insert_draw`] (23505 for the losing racer).
+/// [`insert_draw`] (23505 for the losing racer). Returns [`sqlx::Error::RowNotFound`]
+/// if a winner or the replaced member lost their entry during verification.
 pub async fn insert_reroll_draw(
     pool: &Pool<Postgres>,
     input: &NewDraw,
 ) -> Result<GiveawayDrawRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // Erasure locks giveaway_draws before giveaway_entries. Take the insert's
+    // lock first so we never hold an entry while waiting for erasure.
+    sqlx::query("LOCK TABLE giveaway_draws IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
     let draw = sqlx::query_as::<_, GiveawayDrawRow>(
-        "INSERT INTO giveaway_draws
+        "WITH named(user_id) AS (
+             SELECT user_id FROM jsonb_array_elements_text($8) AS winners(user_id)
+              WHERE user_id !~ '^0+$' -- Erased slots preserve post boundaries but name nobody.
+             UNION SELECT split_part($9, ':', 2) WHERE $9 LIKE 'single:%'
+         ), present AS (
+             SELECT e.user_id FROM giveaway_entries e JOIN named USING (user_id)
+              WHERE e.guild_id = $1 AND e.giveaway_id = $2
+              ORDER BY e.user_id FOR KEY SHARE OF e
+         )
+         INSERT INTO giveaway_draws
            (guild_id, giveaway_id, draw_no, drawn_at, eligible_count,
             eligible_hash, seed, winner_ids, reroll_kind)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+          WHERE (SELECT count(*) FROM named) = (SELECT count(*) FROM present)
          RETURNING guild_id, giveaway_id, draw_no, drawn_at, eligible_count,
                    eligible_hash, seed, winner_ids, reroll_kind",
     )
@@ -1069,6 +1086,7 @@ pub async fn admit_entry_at(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Closed);
     };
     if row.status != "open"
@@ -1076,6 +1094,7 @@ pub async fn admit_entry_at(
         || row.claim_token.is_some()
         || row.message_id == "pending"
     {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Closed);
     }
     // Role ids originate as typed, nonzero Discord Role options. Deserialize
@@ -1090,16 +1109,19 @@ pub async fn admit_entry_at(
             .iter()
             .any(|id| id.parse::<u64>().is_err() || id == "0")
     {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Ineligible);
     }
     if crate::giveaway::adjudicate_eligibility(&requirements, standing)
         != crate::giveaway::Eligibility::Eligible
     {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Ineligible);
     }
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM giveaway_entries WHERE guild_id = $1 AND giveaway_id = $2 AND user_id = $3)")
         .bind(guild_id).bind(id).bind(user_id).fetch_one(&mut *tx).await?;
     if exists {
+        tx.rollback().await?;
         return Ok(EntryAdmission::AlreadyEntered);
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1109,6 +1131,7 @@ pub async fn admit_entry_at(
     let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM giveaway_entries WHERE guild_id = $1 AND user_id = $2 AND entered_at > $3")
         .bind(guild_id).bind(user_id).bind(now - time::Duration::minutes(1)).fetch_one(&mut *tx).await?;
     if writes >= 10 {
+        tx.rollback().await?;
         return Ok(EntryAdmission::RateLimited);
     }
     let count: i64 = sqlx::query_scalar(
@@ -1119,6 +1142,7 @@ pub async fn admit_entry_at(
     .fetch_one(&mut *tx)
     .await?;
     if count >= i64::from(row.max_entries) {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Full);
     }
     sqlx::query("INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, weight, entered_at) VALUES ($1, $2, $3, 1, $4) ON CONFLICT DO NOTHING")
@@ -1157,12 +1181,6 @@ pub async fn cancel_audited(
     }
     tx.commit().await?;
     Ok(row)
-}
-
-/// Millisecond epoch for the domain deadline math, clamped into `i64` so far
-/// out-of-range stamps saturate instead of wrapping the cast.
-fn epoch_ms(at: OffsetDateTime) -> i64 {
-    (at.unix_timestamp_nanos() / 1_000_000).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 /// Pause an open giveaway, stamping `paused_at` for the resume math. Only an
@@ -1205,9 +1223,8 @@ pub async fn pause_audited(
     Ok(row.is_some())
 }
 
-/// Resume a paused giveaway: the deadline moves forward by the paused span
-/// (see [`crate::giveaway::resume_deadline_ms`]), the pause marker clears,
-/// and entries reopen. Returns the new deadline, or `None` when the giveaway
+/// Resume a paused giveaway. Move the deadline forward by the paused span,
+/// clear the pause marker and reopen entries. Returns the new deadline, or `None` when the giveaway
 /// is unknown, not paused, claimed for a draw, or the recomputed deadline is
 /// unrepresentable. The row lock serializes racing resumes and draw claims; a
 /// second resume finds `open` and reports `None`.
@@ -1236,15 +1253,19 @@ pub async fn resume_audited(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Ok(None);
     };
     if row.status != "paused" || row.claim_token.is_some() {
+        tx.rollback().await?;
         return Ok(None);
     }
-    let paused_ms = row.paused_at.map_or(epoch_ms(now), epoch_ms);
-    let ends_ms =
-        crate::giveaway::resume_deadline_ms(epoch_ms(row.ends_at), paused_ms, epoch_ms(now));
-    let Ok(ends_at) = OffsetDateTime::from_unix_timestamp_nanos(ends_ms as i128 * 1_000_000) else {
+    let paused = Moment::from(now).elapsed_since(row.paused_at.unwrap_or(now).into());
+    let Some(ends_at) = Moment::from(row.ends_at)
+        .checked_add(paused)
+        .and_then(Moment::ceil_postgres)
+    else {
+        tx.rollback().await?;
         return Ok(None);
     };
     let updated: GiveawayRow = sqlx::query_as(
@@ -1262,8 +1283,7 @@ pub async fn resume_audited(
     Ok(Some(ends_at))
 }
 
-/// Extend an open or paused giveaway's deadline by `extra_seconds` (validated
-/// by the caller with [`crate::giveaway::extend_deadline_ms`]). Returns the
+/// Extend an open or paused giveaway's deadline by `extra_seconds`. Returns the
 /// new deadline, or `None` when the giveaway is unknown, drawn, cancelled or
 /// claimed for a draw, or the new deadline is unrepresentable.
 /// The row lock serializes racing extends against each other, draw claims and
@@ -1295,16 +1315,22 @@ pub async fn extend_audited(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Ok(None);
     };
     if !matches!(row.status.as_str(), "open" | "paused") || row.claim_token.is_some() {
+        tx.rollback().await?;
         return Ok(None);
     }
-    let Ok(ends_ms) = crate::giveaway::extend_deadline_ms(epoch_ms(row.ends_at), extra_seconds)
-    else {
+    let Ok(extra) = crate::giveaway::extension(extra_seconds) else {
+        tx.rollback().await?;
         return Ok(None);
     };
-    let Ok(ends_at) = OffsetDateTime::from_unix_timestamp_nanos(ends_ms as i128 * 1_000_000) else {
+    let Some(ends_at) = Moment::from(row.ends_at)
+        .checked_add(extra)
+        .and_then(Moment::ceil_postgres)
+    else {
+        tx.rollback().await?;
         return Ok(None);
     };
     let updated: GiveawayRow = sqlx::query_as(
@@ -1464,3 +1490,6 @@ mod tests {
         assert!(rendered.contains("unit-prize"), "{rendered}");
     }
 }
+
+#[cfg(test)]
+mod bug_a185280d;

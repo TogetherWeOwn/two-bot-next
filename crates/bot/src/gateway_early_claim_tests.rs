@@ -117,6 +117,7 @@ async fn a_choice_claimed_before_its_reply_token_is_registered_is_answered_once(
             signal: Arc::clone(&signal),
             generation_wake: Arc::default(),
             drain_began: DrainBegan::default(),
+            drain_wake: Arc::default(),
             opening_confirmed,
         },
     ));
@@ -128,8 +129,8 @@ async fn a_choice_claimed_before_its_reply_token_is_registered_is_answered_once(
             .execute(&mut *stall)
             .await
             .expect("stall the commit");
-        // The writer takes its state again between the commit and the registration, so its
-        // own lock can hold it there. In the bot, the worker shares this lock.
+        // A slow commit takes the state lock again before registration.
+        // In the bot, the worker shares this lock.
         let writer_state = Arc::new(RwLock::new(GatewayState::Connected));
         let writer = {
             let (handle, state) = (tokio::runtime::Handle::current(), writer_state.clone());
@@ -141,7 +142,7 @@ async fn a_choice_claimed_before_its_reply_token_is_registered_is_answered_once(
                     &handle,
                     &state,
                     &AtomicU64::new(0),
-                    &AtomicU64::new(0),
+                    &Default::default(),
                     &build_pipeline(vec![], None),
                     &store,
                     None,
@@ -175,6 +176,9 @@ async fn a_choice_claimed_before_its_reply_token_is_registered_is_answered_once(
              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
         )
         .await;
+        while *writer_state.read().await != GatewayState::Armed {
+            tokio::time::sleep(POLL).await;
+        }
         let held = writer_state.read().await;
         stall.rollback().await.expect("let the commit through");
         let _: (i64,) = found(db.pool(), "SELECT id FROM gateway_onboarding_jobs").await;
