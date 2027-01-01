@@ -189,7 +189,7 @@ pub(crate) struct RsvpLines {
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     in_flight: Arc<AtomicUsize>,
     old_in_flight: Arc<AtomicUsize>,
-    acks: Arc<Mutex<Vec<AbortHandle>>>,
+    acks: Arc<AckTasks>,
     old_acks: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -272,12 +272,12 @@ impl RsvpLines {
                     queue: Arc::clone(&self.old_acks),
                     expires,
                 });
-                let acknowledgement = self.track(tokio::spawn(acknowledge(turn)));
+                let acknowledgement = self.acks.spawn(acknowledge(turn))?;
                 let _ = self.old.send(accepted(acknowledgement, after, None));
             }
             (false, _, None) | (false, None, _) => {
                 let urgent = Urgency::work(&self.urgent);
-                let acknowledgement = self.track(tokio::spawn(acknowledge(Turn::Now)));
+                let acknowledgement = self.acks.spawn(acknowledge(Turn::Now))?;
                 let _ = self
                     .ordinary
                     .send(accepted(acknowledgement, None, Some(urgent)));
@@ -292,29 +292,56 @@ impl RsvpLines {
                         accepted(acknowledgement, None, Some(Urgency::work(&urgent)))
                     }
                 };
-                self.track(tokio::spawn(async move {
+                self.acks.spawn(async move {
                     let in_time = tokio::time::timeout_at(expires, wait_for(after))
                         .await
                         .is_ok();
-                    let acknowledgement = lines.track(tokio::spawn(async move {
+                    let Some(acknowledgement) = lines.acks.spawn(async move {
                         if !in_time {
                             return Err(DiscordError::Timeout);
                         }
                         acknowledge(Turn::Late).await
-                    }));
+                    }) else {
+                        return;
+                    };
                     let _ = lines.ordinary.send(accepted(acknowledgement));
                     drop(awaits);
-                }));
+                })?;
             }
         }
         Some(completion)
     }
+}
 
-    fn track<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> {
-        let mut owned = self.acks.lock().unwrap_or_else(PoisonError::into_inner);
+/// Closing the registry and starting a callback share one lock. A waiter
+/// released during shutdown cannot spawn a callback after cancellation.
+pub(crate) struct AckTasks(Mutex<Option<Vec<AbortHandle>>>);
+
+impl AckTasks {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Some(Vec::new()))))
+    }
+
+    pub(crate) fn spawn<F>(&self, future: F) -> Option<JoinHandle<F::Output>>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let mut registry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let owned = registry.as_mut()?;
         owned.retain(|handle| !handle.is_finished());
+        let task = tokio::spawn(future);
         owned.push(task.abort_handle());
-        task
+        Some(task)
+    }
+
+    pub(crate) fn close(&self) {
+        let owned = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(handles) = owned {
+            for handle in handles {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -406,7 +433,7 @@ async fn drain_old(
 /// timeout or shard cancellation. Aborting never replays uncertain effects.
 pub(crate) fn start(
     runtime: Arc<InteractionRuntime>,
-) -> (RsvpLines, JoinHandle<()>, Arc<Mutex<Vec<AbortHandle>>>) {
+) -> (RsvpLines, JoinHandle<()>, Arc<AckTasks>) {
     let (ordinary, mut receiver) = mpsc::unbounded_channel();
     let (old, old_receiver) = mpsc::unbounded_channel();
     let urgent = Arc::new(watch::channel(Urgent::default()).0);
@@ -422,7 +449,7 @@ pub(crate) fn start(
             drain_old(Arc::clone(&runtime), old_receiver, watched)
         );
     });
-    let acks = Arc::new(Mutex::new(Vec::new()));
+    let acks = AckTasks::new();
     let lines = RsvpLines {
         ordinary,
         old,

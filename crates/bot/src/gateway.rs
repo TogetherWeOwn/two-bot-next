@@ -716,22 +716,14 @@ async fn transport_replaced(state: &RwLock<GatewayState>, generation: &AtomicU64
 /// never replays uncertain effects or releases ambiguous admission.
 struct RsvpCancelGuard {
     drain: Option<tokio::task::AbortHandle>,
-    acks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    acks: Arc<gateway_rsvp::AckTasks>,
 }
 
 impl Drop for RsvpCancelGuard {
     fn drop(&mut self) {
+        self.acks.close();
         if let Some(drain) = self.drain.as_ref() {
             drain.abort();
-        }
-        abort_rsvp_acks(&self.acks);
-    }
-}
-
-fn abort_rsvp_acks(acks: &Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>) {
-    if let Ok(owned) = acks.lock() {
-        for handle in owned.iter() {
-            handle.abort();
         }
     }
 }
@@ -745,17 +737,17 @@ fn abort_rsvp_acks(acks: &Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>) 
 /// returns its own outcome.
 async fn join_rsvp_drain(
     mut task: tokio::task::JoinHandle<()>,
-    acks: &Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    acks: &gateway_rsvp::AckTasks,
     max: std::time::Duration,
 ) -> Result<(), sqlx::Error> {
     match tokio::time::timeout(max, &mut task).await {
         Ok(result) => {
-            abort_rsvp_acks(acks);
+            acks.close();
             result.map_err(|_| sqlx::Error::InvalidArgument("interaction drain failed".into()))
         }
         Err(_) => {
+            acks.close();
             task.abort();
-            abort_rsvp_acks(acks);
             let _ = (&mut task).await;
             Err(sqlx::Error::InvalidArgument(
                 "interaction drain deadline exceeded".into(),
@@ -2420,7 +2412,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let (sender, task, acks) = gateway_rsvp::start(Arc::clone(runtime));
             (Some(sender), Some(task), acks)
         }
-        None => (None, None, Arc::new(std::sync::Mutex::new(Vec::new()))),
+        None => (None, None, gateway_rsvp::AckTasks::new()),
     };
     let _rsvp_cancel = RsvpCancelGuard {
         drain: rsvp_drain.as_ref().map(|task| task.abort_handle()),
@@ -4772,21 +4764,25 @@ mod tests {
     /// Wedged acknowledgement stand-in: records its effect only after the
     /// test lock is released, like store work waiting past the drain
     /// deadline. Returns the effect flag, its release, and the task.
-    fn wedged_acknowledgement() -> (
+    fn wedged_acknowledgement(
+        scope: &gateway_rsvp::AckTasks,
+    ) -> (
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::sync::Arc<tokio::sync::Notify>,
         tokio::task::JoinHandle<()>,
     ) {
         let effect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        let waiter = tokio::spawn({
-            let effect = std::sync::Arc::clone(&effect);
-            let release = std::sync::Arc::clone(&release);
-            async move {
-                release.notified().await;
-                effect.store(true, std::sync::atomic::Ordering::Release);
-            }
-        });
+        let waiter = scope
+            .spawn({
+                let effect = std::sync::Arc::clone(&effect);
+                let release = std::sync::Arc::clone(&release);
+                async move {
+                    release.notified().await;
+                    effect.store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .unwrap();
         (effect, release, waiter)
     }
 
@@ -4794,9 +4790,16 @@ mod tests {
     /// drain and acknowledgement tasks instead of detaching them.
     #[tokio::test]
     async fn rsvp_cancel_guard_aborts_owned_work_on_drop() {
-        let (effect, release, waiter) = wedged_acknowledgement();
-        let scope: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(vec![waiter.abort_handle()]));
+        let scope = gateway_rsvp::AckTasks::new();
+        let (effect, release, waiter) = wedged_acknowledgement(&scope);
+        let (finished, predecessor) = tokio::sync::oneshot::channel::<()>();
+        let late = tokio::spawn({
+            let scope = Arc::clone(&scope);
+            async move {
+                predecessor.await.unwrap();
+                scope.spawn(async {}).is_none()
+            }
+        });
         let drain = tokio::spawn(async move {
             std::future::pending::<()>().await;
         });
@@ -4806,7 +4809,12 @@ mod tests {
                 acks: std::sync::Arc::clone(&scope),
             };
         }
+        // A waiter already running when cancellation began sees its predecessor
+        // finish and tries to start a late acknowledgement.
         release.notify_waiters();
+        finished.send(()).unwrap();
+        assert!(late.await.unwrap(), "late callback started after shutdown");
+        scope.close();
         assert!(waiter.await.unwrap_err().is_cancelled());
         assert!(drain.await.unwrap_err().is_cancelled());
         assert!(
