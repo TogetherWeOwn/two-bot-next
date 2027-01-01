@@ -194,6 +194,9 @@ pub async fn edit_lfg_metadata(
     .bind(starts_at)
     .fetch_optional(&mut *tx)
     .await?;
+    if updated.is_some() {
+        arm_lfg_message_refresh(&mut tx, id).await?;
+    }
     tx.commit().await?;
     Ok(match updated {
         Some(starts_at) => LfgEditOutcome::Updated {
@@ -219,7 +222,8 @@ pub enum LfgSeatEditOutcome {
 }
 
 /// Increase one existing role in place, with its required audit in the same
-/// transaction. Never round-trip post timestamps or replace role/signup rows.
+/// transaction. Never round-trip post timestamps or replace role/signup rows; the
+/// post row only records that its message needs a refresh.
 /// Lock order matches metadata/signup/close: post advisory, post row, role row.
 pub async fn increase_lfg_seats(
     pool: &sqlx::PgPool,
@@ -284,6 +288,7 @@ pub async fn increase_lfg_seats(
             "LFG seat audit identity conflict".into(),
         ));
     }
+    arm_lfg_message_refresh(&mut tx, id).await?;
     tx.commit().await?;
     Ok(LfgSeatEditOutcome::Updated)
 }
@@ -447,6 +452,64 @@ pub async fn delete_lfg(
     Ok(result.rows_affected() > 0)
 }
 
+/// Close the open posts whose message was deleted and return how many. The
+/// message is gone, so this owes no edit. A sign-up that is saved at the same
+/// moment stays in the closed post, as it does with [`close_lfg`].
+pub async fn close_deleted_lfg_posts(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    channel_id: &str,
+    message_ids: &[String],
+    closed_at: &str,
+) -> Result<u64, sqlx::Error> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    // Creation holds the runtime lock until it saves Discord's reply. Include
+    // unbound posts, then recheck the IDs in a fresh snapshot after locking.
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM lfg_posts
+          WHERE guild_id = $1 AND channel_id = $2 AND status = 'open'
+            AND (message_id IS NULL OR message_id = ANY($3))
+          ORDER BY id",
+    )
+    .bind(guild_id)
+    .bind(channel_id)
+    .bind(message_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    // Same order as creation and signup. Bulk deletions lock posts in ID order.
+    for prefix in ["lfg-runtime", "lfg"] {
+        for id in &ids {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("{prefix}:{guild_id}:{id}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    let result = sqlx::query(
+        "UPDATE lfg_posts
+         SET status = 'closed', closed_at = $1::timestamptz,
+             close_refresh_pending = FALSE, close_refresh_attempts = 0,
+             close_refresh_next_at = NULL
+         WHERE guild_id = $2 AND channel_id = $3 AND message_id = ANY($4)
+           AND id = ANY($5) AND status = 'open'",
+    )
+    .bind(closed_at)
+    .bind(guild_id)
+    .bind(channel_id)
+    .bind(message_ids)
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected())
+}
+
 /// Roles in position order (legacy `listLfgRoles`).
 pub async fn list_lfg_roles(pool: &sqlx::PgPool, id: &str) -> Result<Vec<LfgRole>, sqlx::Error> {
     let rows: Vec<(String, String, String, i32, i32)> = sqlx::query_as(
@@ -575,6 +638,31 @@ pub async fn signup_lfg(
         .execute(&mut *tx)
         .await?;
         arm_lfg_message_refresh(&mut tx, id).await?;
+    } else if outcome == SignupOutcome::Joined {
+        // A returning member whose member_join was missed can confirm their
+        // existing seat by selecting the same role again. Renew joined_at only
+        // when a recorded leave would otherwise free this seat and this click
+        // is strictly after that leave, so normal repeat clicks and stale
+        // replays leave joined_at, tuple state and queue order untouched.
+        let renewed = sqlx::query(
+            "UPDATE lfg_signups s
+             SET joined_at = $3::timestamptz
+             FROM members m
+             WHERE s.lfg_id = $1 AND s.user_id = $2
+               AND m.guild_id = $4 AND m.member_id = s.user_id
+               AND m.left_at >= s.joined_at
+               AND $3::timestamptz > m.left_at",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(joined_at)
+        .bind(guild_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if renewed > 0 {
+            arm_lfg_message_refresh(&mut tx, id).await?;
+        }
     }
     tx.commit().await?;
     Ok(outcome)
@@ -596,18 +684,53 @@ pub async fn leave_lfg(pool: &sqlx::PgPool, id: &str, user_id: &str) -> Result<b
     Ok(removed)
 }
 
-/// Record, in the transaction that changes the roster, that the saved message
-/// does not show it yet. The edit that follows clears this. After a crash or a
-/// failed edit the lifecycle worker finds it and edits the message instead.
+/// Record, in the transaction that changes what a post shows (its roster, title,
+/// time or seats), that the saved message does not show it yet. The edit that
+/// follows clears this. After a crash or a failed edit the lifecycle worker
+/// finds it and edits the message instead.
 /// Shares the `close_refresh_*` columns with [`close_lfg`]: a post has one
-/// message, and one edit shows both its status and its roster. A backoff that
-/// is already running is kept, so joins cannot speed up a failing repair.
+/// message, and one edit shows all of its saved state. A backoff that is already
+/// running is kept, so further changes cannot speed up a failing repair.
 async fn arm_lfg_message_refresh(tx: &mut sqlx::PgConnection, id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE lfg_posts SET close_refresh_pending = TRUE WHERE id = $1")
         .bind(id)
         .execute(tx)
         .await?;
     Ok(())
+}
+
+/// Free the seats that people who have left the server still hold on an open
+/// post that has not started. Whoever signed up after that leave is back, so
+/// their seat stays. Call this under the post's runtime lock: a refresh that
+/// already read the old roster would otherwise settle this edit.
+pub async fn free_departed_lfg_seats(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    id: &str,
+    now: time::OffsetDateTime,
+) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("lfg:{guild_id}:{id}"))
+        .execute(&mut *tx)
+        .await?;
+    let freed = sqlx::query(
+        "DELETE FROM lfg_signups s USING lfg_posts p, members m
+         WHERE p.guild_id = $1 AND p.id = $2 AND p.status = 'open' AND p.starts_at > $3
+           AND s.lfg_id = p.id AND m.guild_id = p.guild_id AND m.member_id = s.user_id
+           AND m.left_at >= s.joined_at",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if freed > 0 {
+        arm_lfg_message_refresh(&mut tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(freed)
 }
 
 /// Close a post (legacy `closeLfg`): open-only update, so a second close
@@ -644,9 +767,9 @@ pub async fn close_lfg(
 }
 
 /// Durable retry state for the message of one post: whether its last close,
-/// join or leave still needs a confirmed PATCH, how many attempts ran, and when
-/// the next attempt is eligible (`None` means now). Historical rows predate the
-/// columns and read back not pending.
+/// join, leave or edit still needs a confirmed PATCH, how many attempts ran, and
+/// when the next attempt is eligible (`None` means now). Historical rows predate
+/// the columns and read back not pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloseRefreshState {
     pub pending: bool,

@@ -633,7 +633,7 @@ impl MockRest {
         Self::with_gated_responder(move |request| (responder(request), None)).await
     }
 
-    /// [`Self::with_responder`] that can hold an answer until its gate opens.
+    /// Like `with_responder`, but a response with a gate is held until the caller releases it.
     pub async fn with_gated_responder(
         responder: impl Fn(&RestRequest) -> (ScriptedResponse, Option<Arc<ResponseGate>>)
             + Send

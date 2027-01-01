@@ -173,10 +173,9 @@ async fn run_attributed(
     .expect("bounded tick must terminate")
 }
 
-fn attributed(capture: &crate::tracing_capture::Capture, start: usize, case: &str) -> String {
+fn attributed(logs: &str, case: &str) -> String {
     let marker = format!(" capture_case={case}");
-    capture.text()[start..]
-        .lines()
+    logs.lines()
         .filter(|line| line.contains(&format!("{marker} ")) || line.ends_with(&marker))
         .collect::<Vec<_>>()
         .join("\n")
@@ -340,8 +339,7 @@ async fn completed_schedule_failure(mode: Fault) {
         _ => posted(),
     };
     let mock = rest(response, posted()).await;
-    let capture = crate::tracing_capture::global();
-    let start = capture.text().len();
+    let mark = crate::tracing_capture::global().mark();
     let case = next_capture_case(match mode {
         Fault::Claim => "claim",
         Fault::Arm => "arm",
@@ -360,7 +358,7 @@ async fn completed_schedule_failure(mode: Fault) {
         .expect("unvisited exists");
     let before = facts(db.pool(), EVENT).await;
     let requests = mock.requests();
-    let log = attributed(capture, start, &case);
+    let log = attributed(&mark.text(), &case);
     sqlx::raw_sql("DROP TRIGGER fail_phase_schedule ON scheduled_messages")
         .execute(db.pool())
         .await

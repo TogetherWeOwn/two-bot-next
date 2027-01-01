@@ -36,6 +36,8 @@ const EXPECTED_DISPOSITIONS: &[(&str, &str)] = &[
     ("backfill_history_messages", MANUAL_RECONCILE_REQUIRED),
     ("community_scorecard_attempts", ACCEPT_WITH_REASON),
     ("gateway_onboarding_jobs", ACCEPT_WITH_REASON),
+    ("gateway_starts", ACCEPT_WITH_REASON),
+    ("giveaway_draws", MANUAL_RECONCILE_REQUIRED),
     ("guild_settings_revision", ACCEPT_WITH_REASON),
     ("level_role_rewards", MANUAL_RECONCILE_REQUIRED),
     ("lfg_roles", ACCEPT_WITH_REASON),

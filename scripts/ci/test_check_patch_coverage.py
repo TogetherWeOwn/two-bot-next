@@ -1,5 +1,4 @@
 import io
-import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -26,10 +25,9 @@ end_of_record
 """
 
 def write_lcov(text):
-    handle = tempfile.NamedTemporaryFile("w", suffix=".info", delete=False)
-    handle.write(text)
-    handle.close()
-    return handle.name
+    with tempfile.NamedTemporaryFile("w", suffix=".info", delete=False) as handle:
+        handle.write(text)
+        return handle.name
 
 class LcovTests(unittest.TestCase):
 

@@ -285,15 +285,14 @@ async fn assert_refused(
     cause: &str,
     label: &str,
 ) {
-    let capture = crate::tracing_capture::global();
-    let start = capture.text().len();
+    let mark = crate::tracing_capture::global().mark();
     let before = enforcement_total(verb, "refused");
     let member = MemberRuntime::for_test(pool.clone(), GUILD_S);
     let executor =
         ActionExecutor::with_proxy("fixture-only-token".into(), Some(rest.origin.clone()))
             .expect("loopback executor");
     handle_command(&member, &executor, interaction, action).await;
-    let logs = capture.text().split_off(start);
+    let logs = mark.text();
 
     let requests = rest.requests();
     let reply = completion_content(&requests);

@@ -38,6 +38,7 @@ def _gh_api(args, body=None, attempts=4):
                 capture_output=True,
                 text=True,
                 timeout=30,
+                check=False,
             )
         except subprocess.TimeoutExpired:
             result = None

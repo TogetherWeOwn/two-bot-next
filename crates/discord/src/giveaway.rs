@@ -213,13 +213,18 @@ impl GiveawayRuntime {
 
     /// Called only after the shared router authorized and deferred the command.
     pub async fn command(&self, interaction: &Interaction) {
+        let asked_at = OffsetDateTime::now_utc();
         let _effects = EFFECTS.lock().await;
-        let result = self.command_inner(interaction).await;
+        let result = self.command_inner(interaction, asked_at).await;
         self.finish(interaction, result.unwrap_or_else(|_| FAILURE.to_owned()))
             .await;
     }
 
-    async fn command_inner(&self, interaction: &Interaction) -> Result<String, sqlx::Error> {
+    async fn command_inner(
+        &self,
+        interaction: &Interaction,
+        asked_at: OffsetDateTime,
+    ) -> Result<String, sqlx::Error> {
         let Some(guild) = interaction.guild_id else {
             return Ok(INVALID.into());
         };
@@ -280,7 +285,7 @@ impl GiveawayRuntime {
                 .await?
                 .is_none()
                 {
-                    return Ok("Giveaway is unknown or not paused.".into());
+                    return Ok("Giveaway is unknown, not paused, or mid-draw.".into());
                 }
                 if let Ok(Some(row)) = store::get_giveaway(&self.pool, &guild, &id).await {
                     if self.update(&row).await.is_err() {
@@ -311,7 +316,7 @@ impl GiveawayRuntime {
                 Ok("Giveaway extended.".into())
             }
             Management::Reroll { id, target } => {
-                self.reroll(&guild, &id, target, &actor_id(interaction))
+                self.reroll(&guild, &id, target, &actor_id(interaction), asked_at)
                     .await
             }
         }
@@ -417,7 +422,13 @@ impl GiveawayRuntime {
             return Ok("Giveaway is unknown, already closed, or mid-draw.".into());
         };
         match self.draw_under_claim(&row, &claim, Some(actor)).await {
-            Ok(report) if report.kind == DrawKind::Raced => Ok("Giveaway drawn.".into()),
+            Ok(report) if report.kind == DrawKind::Raced => {
+                let row = store::get_giveaway(&self.pool, guild, id).await?;
+                if row.is_some_and(|row| matches!(row.status.as_str(), "open" | "paused")) {
+                    return Ok("Giveaway was not drawn; try again.".into());
+                }
+                Ok("Giveaway drawn.".into())
+            }
             Ok(report) if report.announced => Ok("Giveaway drawn.".into()),
             Ok(_) => {
                 let status = store::get_giveaway(&self.pool, guild, id)
@@ -447,12 +458,18 @@ impl GiveawayRuntime {
     /// the same transaction, so a failed or interrupted audit or announcement
     /// leaves the row in the unannounced sweep and the tick heals both from
     /// the stored row.
+    ///
+    /// Winners that were announced or drawn after `asked_at`, or whose winners
+    /// post is still unconfirmed, are not the ones that staff wanted to
+    /// replace, so a full redraw leaves them alone. A pending full redraw
+    /// must also finish before a named replacement can supersede it.
     async fn reroll(
         &self,
         guild: &str,
         id: &str,
         target: Option<String>,
         actor: &str,
+        asked_at: OffsetDateTime,
     ) -> Result<String, sqlx::Error> {
         let row = match store::get_giveaway(&self.pool, guild, id).await? {
             Some(row) => row,
@@ -470,6 +487,15 @@ impl GiveawayRuntime {
             }
         }
         let now = OffsetDateTime::now_utc();
+        let full_redraw = target.is_none();
+        if full_redraw && row.announced_at.is_some_and(|at| at > asked_at) {
+            return Ok("Giveaway not rerolled: new winners were announced while this command waited. Check them, and reroll again if you still want to.".into());
+        }
+        if (full_redraw && latest.drawn_at > asked_at)
+            || announcement_blocks_reroll(&row, latest, full_redraw, now)
+        {
+            return Ok("Giveaway not rerolled: a newer draw is already saved and its announcement is still finishing. Check the channel once it settles, and reroll again if you still want to.".into());
+        }
         let requirements = match store_requirements(&row) {
             Ok(requirements) => requirements,
             Err(()) => {
@@ -477,7 +503,7 @@ impl GiveawayRuntime {
             }
         };
         let entries = store::list_entries(&self.pool, guild, id).await?;
-        let eligible = match self
+        let mut eligible = match self
             .eligible_entrants(guild, &requirements, &entries, now)
             .await
         {
@@ -490,39 +516,54 @@ impl GiveawayRuntime {
         let Ok(seed) = giveaway::draw_seed(&row.draw_nonce, i64::from(draw_no)) else {
             return Ok("Giveaway draw data is damaged; an operator must inspect it.".into());
         };
-        let (winners, reroll_kind) = match &target {
-            None => (
-                giveaway::draw(&eligible, &seed, row.winners_count.max(0) as usize),
-                giveaway::REROLL_KIND_FULL.to_owned(),
-            ),
-            Some(target) => {
-                let keep = giveaway::single_reroll_keep(&eligible, &latest_winners, target);
-                let pool = giveaway::single_reroll_pool(&eligible, &keep);
-                let replacement = giveaway::draw(&pool, &seed, 1);
-                (
-                    giveaway::single_reroll_winners(&latest_winners, target, &replacement),
-                    giveaway::reroll_kind_single(target),
-                )
+        let draw = loop {
+            let (winners, reroll_kind) = match &target {
+                None => (
+                    giveaway::draw(&eligible, &seed, row.winners_count.max(0) as usize),
+                    giveaway::REROLL_KIND_FULL.to_owned(),
+                ),
+                Some(target) => {
+                    let keep = giveaway::single_reroll_keep(&eligible, &latest_winners, target);
+                    let pool = giveaway::single_reroll_pool(&eligible, &keep);
+                    let replacement = giveaway::draw(&pool, &seed, 1);
+                    (
+                        giveaway::single_reroll_winners(&latest_winners, target, &replacement),
+                        giveaway::reroll_kind_single(target),
+                    )
+                }
+            };
+            let input = NewDraw {
+                guild_id: guild.to_owned(),
+                giveaway_id: id.to_owned(),
+                draw_no,
+                drawn_at: now,
+                eligible_count: eligible.len() as i32,
+                eligible_hash: giveaway::eligible_hash(&eligible),
+                seed: seed.clone(),
+                winner_ids: serde_json::to_value(&winners)
+                    .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?,
+                reroll_kind: Some(reroll_kind),
+            };
+            match store::insert_reroll_draw(&self.pool, &input).await {
+                Ok(draw) => break draw,
+                Err(sqlx::Error::RowNotFound) => {
+                    // Only a full reroll can discard a missing winner. Reuse
+                    // the Discord checks and retry only with a smaller pool.
+                    if target.is_none() {
+                        let remaining = store::list_entries(&self.pool, guild, id).await?;
+                        let before = eligible.len();
+                        eligible.retain(|id| remaining.iter().any(|entry| entry.user_id == *id));
+                        if eligible.len() < before {
+                            continue;
+                        }
+                    }
+                    return Ok("Giveaway entries changed. Check the winners and try again.".into());
+                }
+                Err(error) if is_unique_violation(&error) => {
+                    return Ok("Giveaway reroll collided; try again.".into());
+                }
+                Err(error) => return Err(error),
             }
-        };
-        let input = NewDraw {
-            guild_id: guild.to_owned(),
-            giveaway_id: id.to_owned(),
-            draw_no,
-            drawn_at: now,
-            eligible_count: eligible.len() as i32,
-            eligible_hash: giveaway::eligible_hash(&eligible),
-            seed,
-            winner_ids: serde_json::to_value(&winners)
-                .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?,
-            reroll_kind: Some(reroll_kind),
-        };
-        let draw = match store::insert_reroll_draw(&self.pool, &input).await {
-            Ok(draw) => draw,
-            Err(error) if is_unique_violation(&error) => {
-                return Ok("Giveaway reroll collided; try again.".into());
-            }
-            Err(error) => return Err(error),
         };
         if let Err(error) =
             store::audit_reroll(&self.pool, guild, id, draw_no, Some(actor), now).await
@@ -532,13 +573,13 @@ impl GiveawayRuntime {
                 giveaway_id = id,
                 "giveaway reroll audit failed; details withheld"
             );
-            return Err(error);
+            if !full_redraw {
+                return Err(error);
+            }
+        } else if self.announce(&row, &draw).await {
+            return Ok("Giveaway rerolled.".into());
         }
-        if self.announce(&row, &draw).await {
-            Ok("Giveaway rerolled.".into())
-        } else {
-            Ok("Giveaway rerolled; its announcement will retry shortly.".into())
-        }
+        Ok("Giveaway rerolled; its announcement will retry shortly.".into())
     }
 
     /// Called only after guild/gate routing and a successful ephemeral defer.
@@ -595,7 +636,9 @@ impl GiveawayRuntime {
             account_age_days: ((now_ms - created_ms) / 86_400_000) as u32,
             guild_age_days,
         };
-        let admission = store::admit_entry(&self.pool, &guild, id, actor, &standing, now).await?;
+        let clicked = clicked_at(interaction, now);
+        let admission =
+            store::admit_entry_at(&self.pool, &guild, id, actor, &standing, clicked, now).await?;
         Ok(match admission {
             EntryAdmission::Entered => {
                 let row = store::get_giveaway(&self.pool, &guild, id).await?;
@@ -1282,27 +1325,7 @@ impl GiveawayRuntime {
                 }
             }
         }
-        let winners: Vec<String> = match serde_json::from_value(draw.winner_ids.clone()) {
-            Ok(winners) => winners,
-            Err(_) => {
-                tracing::warn!(
-                    guild_id = row.guild_id.as_str(),
-                    giveaway_id = row.id.as_str(),
-                    "giveaway draw winners are damaged; announcing without mentions"
-                );
-                Vec::new()
-            }
-        };
-        let posts = winners_posts(
-            &row.prize,
-            &winners,
-            &draw.seed,
-            &row.draw_nonce,
-            i64::from(draw.draw_no),
-            draw.eligible_count,
-            &draw.eligible_hash,
-        );
-        match self.send_winners_posts(row, draw, &posts).await {
+        match self.send_winners_posts(row, draw).await {
             Ok(complete) => complete,
             Err(_) => {
                 tracing::warn!(
@@ -1318,19 +1341,38 @@ impl GiveawayRuntime {
     /// Send the winners posts from the first one that is still owed. A post
     /// that Discord certainly refused stays owed. One without an answer keeps
     /// its claim, and its fixed nonce makes Discord return the message it has.
+    /// Each post names the winners that are saved at its claim.
     async fn send_winners_posts(
         &self,
         row: &GiveawayRow,
         draw: &GiveawayDrawRow,
-        posts: &[String],
     ) -> Result<bool, sqlx::Error> {
         loop {
             let claimed_at = OffsetDateTime::now_utc();
-            let Some(index) = store::claim_winners_post(&self.pool, draw, claimed_at).await? else {
+            let claim = store::claim_winners_post(&self.pool, draw, claimed_at).await?;
+            let Some((index, winner_ids)) = claim else {
                 return Ok(false);
             };
+            let winners: Vec<String> = serde_json::from_value(winner_ids).unwrap_or_else(|_| {
+                tracing::warn!(
+                    guild_id = row.guild_id.as_str(),
+                    giveaway_id = row.id.as_str(),
+                    "giveaway draw winners are damaged; announcing without mentions"
+                );
+                Vec::new()
+            });
+            let posts = winners_posts(
+                &row.prize,
+                &winners,
+                &draw.seed,
+                &row.draw_nonce,
+                i64::from(draw.draw_no),
+                draw.eligible_count,
+                &draw.eligible_hash,
+            );
             let Some(post) = posts.get(index) else {
-                // Staff found every post in the channel.
+                // Staff found every post in the channel, or an erasure left nobody
+                // to name in the rest.
                 let now = OffsetDateTime::now_utc();
                 return store::finish_winners_post(&self.pool, draw, index, true, now).await;
             };
@@ -1419,10 +1461,50 @@ async fn heal_draw_audit(
     healed.map(|_| ())
 }
 
+/// The tick can only recover the latest round. A full reroll owes its first
+/// post even when the audit failed before any post was attempted. For other
+/// rounds only a full redraw waits for posts that may already be in Discord.
+fn announcement_blocks_reroll(
+    row: &GiveawayRow,
+    latest: &GiveawayDrawRow,
+    full_redraw: bool,
+    now: OffsetDateTime,
+) -> bool {
+    let latest_full = latest.reroll_kind.as_deref() == Some(giveaway::REROLL_KIND_FULL);
+    if row.announced_at.is_some() || (!full_redraw && !latest_full) {
+        return false;
+    }
+    let prefix = format!("announce:{}:", latest.draw_no);
+    let Some(post) = row
+        .claim_token
+        .as_deref()
+        .and_then(|token| token.strip_prefix(&prefix))
+        .and_then(|index| index.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    match row.claimed_at {
+        Some(sent_at) => now - sent_at < time::Duration::minutes(2),
+        None => (latest_full || post > 0) && now - row.updated_at < time::Duration::hours(72),
+    }
+}
+
 /// True for a PostgreSQL unique violation (23505): the lost side of a raced
 /// draw insert, never a bug to propagate.
 fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+/// When the member clicked. The bot may get to a click much later, because
+/// other clicks, commands and draws go first, and the deadline is about the
+/// click. Discord writes the time into the id and takes answers for 15 minutes,
+/// so an id that is older or in the future says nothing.
+fn clicked_at(interaction: &Interaction, now: OffsetDateTime) -> OffsetDateTime {
+    let clicked_ms = (interaction.id.get() >> 22) + 1_420_070_400_000;
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(clicked_ms) * 1_000_000)
+        .ok()
+        .filter(|clicked| *clicked <= now && now - *clicked < time::Duration::minutes(15))
+        .unwrap_or(now)
 }
 
 fn actor_id(interaction: &Interaction) -> String {
@@ -1437,7 +1519,8 @@ fn actor_id(interaction: &Interaction) -> String {
 
 /// Winners announcement, chunked so every post stays under the packing
 /// budget: the first post carries the replay inputs (seed, revealed nonce,
-/// eligible hash), later posts carry overflow mentions only.
+/// eligible hash), later posts carry overflow mentions only. An erased winner is
+/// not named but keeps their space, so everybody else stays in the same post.
 fn winners_posts(
     prize: &str,
     winners: &[String],
@@ -1451,10 +1534,13 @@ fn winners_posts(
     let footer = format!(
         "Seed: {seed}\nNonce: {nonce}\nEligible: {eligible_count} (hash {eligible_hash})\nReplay: sha256(\"{nonce}:{draw_no}\")"
     );
-    if winners.is_empty() {
+    // An erasure writes zeros over the ID, and no Discord ID starts with one.
+    let erased = |winner: &String| winner.starts_with('0');
+    if winners.iter().all(erased) {
         return vec![format!("{header}\nNo eligible entrants.\n{footer}")];
     }
     let first_budget = POST_BUDGET.saturating_sub(footer.len() + 1);
+    let mut used = header.len();
     let mut posts = vec![header];
     for winner in winners {
         let mention = format!("<@{winner}>");
@@ -1463,17 +1549,24 @@ fn winners_posts(
         } else {
             POST_BUDGET
         };
-        let fits = posts
-            .last()
-            .is_some_and(|last: &String| last.len() + 1 + mention.len() <= budget);
-        if fits {
-            if let Some(last) = posts.last_mut() {
-                last.push(' ');
-                last.push_str(&mention);
-            }
+        if used + 1 + mention.len() <= budget {
+            used += 1 + mention.len();
         } else {
-            posts.push(mention);
+            used = mention.len();
+            posts.push(String::new());
         }
+        if erased(winner) {
+            continue;
+        }
+        if let Some(last) = posts.last_mut() {
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(&mention);
+        }
+    }
+    while posts.last().is_some_and(String::is_empty) {
+        posts.pop();
     }
     if let Some(first) = posts.first_mut() {
         first.push('\n');
@@ -1703,9 +1796,31 @@ mod tests {
             );
         }
         let joined = posts.join("\n");
-        for winner in &hundred {
-            assert!(joined.contains(&format!("<@{winner}>")));
+        for (n, winner) in hundred.iter().enumerate() {
+            let mention = format!("<@{winner}>");
+            assert!(joined.contains(&mention));
+            // Without this one, every other winner stays where they were.
+            let mut others = hundred.clone();
+            others[n] = "0".repeat(winner.len());
+            let expected = posts.iter().map(|post| {
+                let rest = post.replacen(&mention, "", 1);
+                rest.replace("  ", " ")
+                    .replace(" \n", "\n")
+                    .trim()
+                    .to_owned()
+            });
+            let others = winners_posts("Test Prize", &others, &seed, &nonce, 0, 100, &hash);
+            assert_eq!(others, expected.collect::<Vec<_>>());
         }
+        // Nothing is left of a second post when all its winners are erased.
+        let in_first = posts[0].matches("<@").count();
+        let mut rest_erased = hundred.clone();
+        rest_erased[in_first..].fill("0".repeat(19));
+        let kept = winners_posts("Test Prize", &rest_erased, &seed, &nonce, 0, 100, &hash);
+        assert_eq!(kept, posts[..1]);
+        rest_erased.fill("0".repeat(19));
+        let nobody = winners_posts("Test Prize", &rest_erased, &seed, &nonce, 0, 100, &hash);
+        assert!(nobody.len() == 1 && nobody[0].contains("No eligible entrants."));
         assert!(posts[0].contains(&seed));
         assert!(posts[0].contains(&nonce));
     }
