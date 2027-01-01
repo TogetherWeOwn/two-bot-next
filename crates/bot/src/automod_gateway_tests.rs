@@ -11,6 +11,7 @@ use two_bot_core::automod_runtime::{
 };
 use two_bot_core::AutomodFilter;
 use two_bot_discord::automod_activation::FetchedMessage;
+use two_bot_discord::automod_lane::LaneWait;
 
 #[path = "fail_open_automod_acceptance_tests.rs"]
 mod fail_open_automod_acceptance;
@@ -103,6 +104,10 @@ impl AutomodClaimLedger for HangingLedger {
     type Claim = ();
     type Error = String;
 
+    fn author_on_record(&self, _author_id: &str) -> bool {
+        true
+    }
+
     fn ledger_claim(
         &self,
         _: &DeliveryKey,
@@ -145,13 +150,19 @@ struct HangingFacts;
 impl AutomodFacts for HangingFacts {
     fn fetch_message(
         &self,
+        _: &LaneWait<'_>,
         _: &str,
         _: &str,
         _: &str,
+        _: Option<&[String]>,
     ) -> impl Future<Output = Option<FetchedMessage>> + Send {
         pending()
     }
-    fn target_facts(&self, _: &MessageSubject) -> impl Future<Output = Option<TargetFacts>> + Send {
+    fn target_facts(
+        &self,
+        _: &LaneWait<'_>,
+        _: &MessageSubject,
+    ) -> impl Future<Output = Option<TargetFacts>> + Send {
         pending()
     }
 }

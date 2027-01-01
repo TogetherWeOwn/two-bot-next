@@ -64,6 +64,10 @@ impl TicketStore {
             return Err(TicketError::InvalidTransition.into());
         }
         let mut tx = self.pool.begin().await?;
+        #[expect(
+            clippy::expect_used,
+            reason = "two-element &str array serializes to JSON infallibly"
+        )]
         let key = serde_json::to_string(&[self.guild_id.as_str(), opener_id])
             .expect("string array serializes");
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")

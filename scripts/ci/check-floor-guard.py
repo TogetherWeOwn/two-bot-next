@@ -38,7 +38,7 @@ import re
 import shlex
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -442,7 +442,7 @@ def _is_assertion(path, line):
 
 
 def scan(added, removed, deleted, exceptions=(), today=None):
-    today = today or date.today()
+    today = today or datetime.now(timezone.utc).date()
     errors = []
 
     for path, line in added:
@@ -475,7 +475,7 @@ def _git(root, *args):
     try:
         return subprocess.run(
             ["git", *args], cwd=root, capture_output=True, text=True,
-            timeout=GIT_TIMEOUT_SECONDS,
+            timeout=GIT_TIMEOUT_SECONDS, check=False,
         )
     except subprocess.TimeoutExpired as error:
         raise ValueError(
