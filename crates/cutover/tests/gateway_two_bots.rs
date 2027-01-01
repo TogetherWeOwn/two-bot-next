@@ -503,3 +503,43 @@ async fn each_bot_can_recognize_a_return_after_a_shared_leave() {
     }
     db.close().await.unwrap();
 }
+
+/// The join writer, leave writer and bot hearing the return are independent.
+/// The second copy of the leave must keep the join writer's version of the start.
+#[tokio::test]
+async fn a_return_survives_different_writers_and_stay_times() {
+    let Some(db) = database().await else { return };
+    for case in 0..24_u64 {
+        let guild = GUILD + case;
+        let mut bots = two_bots(db.pool(), guild).await;
+        bots[1].list(T - 50).await;
+        let starts = [T, T + [0, -250, 250][case as usize / 8]];
+        let writer = |bit: u32| ((case >> bit) & 1) as usize;
+        for (bit, event, receipt) in [(0, Join, T + 300), (1, Leave, T + 1_500)] {
+            let first = writer(bit);
+            for index in [first, 1 - first] {
+                let start = starts[index];
+                let queued = bots[index]
+                    .member(event, start, receipt, Some(start))
+                    .await
+                    .unwrap();
+                assert_eq!(queued, index == first, "case {case}, {event:?}");
+            }
+        }
+        let back = T + 650;
+        let bot = &mut bots[writer(2)];
+        bot.member(Join, back, T + 1_600, None).await.unwrap();
+        assert_eq!(
+            stored(db.pool(), guild).await,
+            (2, 1, 3, Some(back)),
+            "case {case}"
+        );
+        bot.member(Leave, 0, T + 1_700, Some(back)).await.unwrap();
+        assert_eq!(
+            stored(db.pool(), guild).await,
+            (2, 2, 4, None),
+            "case {case}"
+        );
+    }
+    db.close().await.unwrap();
+}

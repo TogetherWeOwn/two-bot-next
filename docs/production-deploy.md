@@ -155,7 +155,8 @@ While two bots run, a leave in `events` has `stayBeganMs` in its `metadata`: whe
 joined, if the bot knows it. That tells one leave that both bots got from two leaves with a quick
 return in between. The older bot also marks its leaves with `olderBotLeave`, even when it knows
 the stay start. When both bots see a leave with a recorded stay start, the same row gets
-`bothSawLeave` so either bot can recognize a quick return.
+`bothSawLeave` so either bot can recognize a quick return. If Discord gave the bots different
+start times for that stay, `otherStayBeganMs` keeps the second observation on the same row.
 The newest bot can then recognize a replay without a known start for up to 15 minutes,
 unless a recorded join separates the leaves. A return that neither bot recorded remains
 ambiguous.

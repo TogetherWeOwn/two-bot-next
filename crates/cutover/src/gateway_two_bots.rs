@@ -104,13 +104,14 @@ pub(super) fn only_messages(batch: &mut FunnelBatch) {
 
 const OLDER_LEAVE: &str = "olderBotLeave";
 const BOTH_SAW_LEAVE: &str = "bothSawLeave";
+const OTHER_STAY_BEGAN: &str = "otherStayBeganMs";
 
 fn leave_marker(key: &str) -> String {
     format!(r#""{key}":true"#)
 }
 
-fn stay_pattern() -> String {
-    format!("\"{STAY_BEGAN}\":([0-9]+)")
+fn stay_pattern(key: &str) -> String {
+    format!("\"{key}\":([0-9]+)")
 }
 
 fn without_lists(batch: &mut FunnelBatch) {
@@ -188,6 +189,8 @@ impl GatewaySessionStore {
     /// can end before a return even if the leave reaches us after the return.
     /// Only a leave this bot saw proves that ordering. The other bot may have
     /// already stored the entire stay before this bot saves its copy of the join.
+    /// The join writer may have been second to save the leave. Match either
+    /// observed start exactly, so a nearby stay cannot stand in for this one.
     async fn other_bot_stored_join(
         &self,
         tx: &mut PgConnection,
@@ -213,17 +216,19 @@ impl GatewaySessionStore {
                                AND occurred_at < GREATEST(stored.occurred_at, $3::timestamptz))
                               OR (stored.occurred_at < $3::timestamptz
                                   AND ((strpos(metadata, $6) > 0) = $7 OR strpos(metadata, $8) > 0)
-                                  AND to_timestamp(substring(metadata FROM $5)::double precision / 1000)
-                                      = stored.occurred_at))))",
+                                  AND stored.occurred_at IN (
+                                      to_timestamp(substring(metadata FROM $5)::double precision / 1000),
+                                      to_timestamp(substring(metadata FROM $9)::double precision / 1000))))))",
         )
         .bind(&self.guild_id)
         .bind(join.member_id.map(|id| id.to_string()))
         .bind(&join.occurred_at)
         .bind(skew_ms as f64)
-        .bind(stay_pattern())
+        .bind(stay_pattern(STAY_BEGAN))
         .bind(leave_marker(OLDER_LEAVE))
         .bind(older)
         .bind(leave_marker(BOTH_SAW_LEAVE))
+        .bind(stay_pattern(OTHER_STAY_BEGAN))
         .fetch_one(tx)
         .await
     }
@@ -286,7 +291,7 @@ impl GatewaySessionStore {
         .bind(leave.member_id.map(|id| id.to_string()))
         .bind(&leave.occurred_at)
         .bind(began_ms)
-        .bind(stay_pattern())
+        .bind(stay_pattern(STAY_BEGAN))
         .bind(JOIN_SKEW_MS as f64)
         .bind(RECEIPT_SKEW_MS as f64)
         .bind(newest)
@@ -307,6 +312,9 @@ impl GatewaySessionStore {
         let saved_by_older = data[OLDER_LEAVE] == true;
         if saved_by_older == newest && data[STAY_BEGAN].is_i64() && data[BOTH_SAW_LEAVE] != true {
             data[BOTH_SAW_LEAVE] = true.into();
+            if let Some(other) = began_ms.filter(|ms| Some(*ms) != data[STAY_BEGAN].as_i64()) {
+                data[OTHER_STAY_BEGAN] = other.into();
+            }
             sqlx::query("UPDATE events SET metadata = $2 WHERE id = $1 AND metadata = $3")
                 .bind(id)
                 .bind(data.to_string())
@@ -397,7 +405,7 @@ impl GatewaySessionStore {
         .bind(event.member_id.map(|id| id.to_string()))
         .bind(&event.occurred_at)
         .bind(left_stay_ms)
-        .bind(stay_pattern())
+        .bind(stay_pattern(STAY_BEGAN))
         .bind(event.event_type == EventType::MemberJoin)
         .fetch_optional(tx)
         .await
