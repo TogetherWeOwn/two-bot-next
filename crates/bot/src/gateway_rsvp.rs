@@ -330,7 +330,8 @@ impl AckTasks {
         let mut registry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let owned = registry.as_mut()?;
         owned.retain(|handle| !handle.is_finished());
-        let task = tokio::spawn(future);
+        // Share Tokio task code across waiters and across acknowledgement paths.
+        let task = tokio::spawn(future.boxed());
         owned.push(task.abort_handle());
         Some(task)
     }
@@ -438,17 +439,20 @@ pub(crate) fn start(
     let (old, old_receiver) = mpsc::unbounded_channel();
     let urgent = Arc::new(watch::channel(Urgent::default()).0);
     let watched = urgent.subscribe();
-    let task = tokio::spawn(async move {
-        let ordinary = async {
-            while let Some(accepted) = receiver.recv().await {
-                complete(Arc::clone(&runtime), accepted, None).await;
-            }
-        };
-        tokio::join!(
-            ordinary,
-            drain_old(Arc::clone(&runtime), old_receiver, watched)
-        );
-    });
+    let task = tokio::spawn(
+        async move {
+            let ordinary = async {
+                while let Some(accepted) = receiver.recv().await {
+                    complete(Arc::clone(&runtime), accepted, None).await;
+                }
+            };
+            tokio::join!(
+                ordinary,
+                drain_old(Arc::clone(&runtime), old_receiver, watched)
+            );
+        }
+        .boxed(),
+    );
     let acks = AckTasks::new();
     let lines = RsvpLines {
         ordinary,

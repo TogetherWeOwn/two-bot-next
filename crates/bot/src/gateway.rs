@@ -3065,7 +3065,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                                     None => runtime.acknowledge(&resolved, received_at).await,
                                                 };
                                                 let _ = send.send(confirmed);
-                                            });
+                                            }.boxed());
                                             Some(receive)
                                         } else {
                                             *choice = Choice::Refused;
@@ -3074,7 +3074,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                                 tokio::spawn(async move {
                                                     let _place = place;
                                                     runtime.refuse(&resolved, received_at).await;
-                                                });
+                                                }.boxed());
                                             }
                                             None
                                         }
