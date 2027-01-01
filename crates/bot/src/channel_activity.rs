@@ -207,7 +207,12 @@ impl Capture {
         match self.sender.try_reserve_many(rows.len()) {
             Ok(permits) => {
                 for (mut row, permit) in rows.zip(permits) {
-                    if matches!(kind, Kind::MessageReactionAdd | Kind::MessageReactionRemove) {
+                    if matches!(
+                        kind,
+                        Kind::MessageReactionAdd
+                            | Kind::MessageReactionRemove
+                            | Kind::ThreadMemberUpdate
+                    ) {
                         if let Some((id, _)) = &mut row.known {
                             id.visible_since = visible_since;
                         }

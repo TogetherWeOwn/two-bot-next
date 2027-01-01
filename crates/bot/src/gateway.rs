@@ -869,6 +869,25 @@ impl Visibility {
         self.bans.max(self.overwrites)
     }
 
+    fn thread_since(&self, id: Id<ChannelMarker>) -> u64 {
+        self.threads.get(&id).copied().unwrap_or(self.forgotten)
+    }
+
+    fn thread_since_dispatch(&self, text: &str) -> u64 {
+        #[derive(serde::Deserialize)]
+        struct ThreadDispatch {
+            d: ThreadId,
+        }
+        #[derive(serde::Deserialize)]
+        struct ThreadId {
+            id: Option<Id<ChannelMarker>>,
+        }
+        serde_json::from_str::<ThreadDispatch>(text)
+            .ok()
+            .and_then(|msg| msg.d.id)
+            .map_or(self.forgotten, |id| self.thread_since(id))
+    }
+
     fn observe(&mut self, event: &Event, sequence: u64) -> u64 {
         match event {
             Event::RoleCreate(_)
@@ -887,10 +906,7 @@ impl Visibility {
                 self.threads.insert(thread.id, sequence);
             }
             Event::ThreadMemberUpdate(member) => {
-                return member
-                    .id
-                    .and_then(|id| self.threads.get(&id).copied())
-                    .unwrap_or(self.forgotten);
+                return member.id.map_or(self.forgotten, |id| self.thread_since(id));
             }
             _ => {}
         }
@@ -2697,9 +2713,16 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let captured_edit = !duplicate_refused && activity_kind.is_some_and(|kind|
                             lifecycle_message.is_none()
                             && !(lifecycle_guild.is_some() && kind == two_bot::channel_activity::Kind::ThreadMemberUpdate)
-                            && channel_activity.is_some_and(|capture| capture.observe_since(
-                                kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms, visibility.channel_since(),
-                            )));
+                            && channel_activity.is_some_and(|capture| {
+                                let visible_since = if kind == two_bot::channel_activity::Kind::ThreadMemberUpdate {
+                                    visibility.thread_since_dispatch(&text)
+                                } else {
+                                    visibility.channel_since()
+                                };
+                                capture.observe_since(
+                                    kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms, visible_since,
+                                )
+                            }));
                         let lifecycle_edit = lifecycle_message.is_some()
                             && activity_kind == Some(two_bot::channel_activity::Kind::MessageUpdate);
                         let extra_capture = header.t.as_deref().and_then(|kind| {

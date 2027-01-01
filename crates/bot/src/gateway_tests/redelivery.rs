@@ -87,6 +87,14 @@ struct Connection {
 impl Connection {
     /// The real shard runner with every collector on. The mock sends READY and a leave, then `dispatches`.
     async fn open(pool: &PgPool, dispatches: Vec<(&'static str, Value)>) -> Self {
+        Self::open_with_lifecycle(pool, dispatches, true).await
+    }
+
+    async fn open_with_lifecycle(
+        pool: &PgPool,
+        dispatches: Vec<(&'static str, Value)>,
+        lifecycle: bool,
+    ) -> Self {
         ensure_crypto_provider();
         let guild: u64 = GUILD.parse().unwrap();
         let last = dispatches.len() as u64 + 2;
@@ -112,7 +120,7 @@ impl Connection {
         state.capture = Some(capture);
         state.channel_activity = Some(activity);
         state.capture_guild = GUILD.parse().ok();
-        state.lifecycle_guild = GUILD.parse().ok();
+        state.lifecycle_guild = lifecycle.then(|| GUILD.parse().unwrap());
         state.guild_dispatch_capture = DispatchCapture::all(guild);
         let runner = tokio::spawn(run_shard(
             transport::test_shard(None, &mock.url, None).unwrap(),
@@ -179,8 +187,15 @@ async fn database() -> TestDatabase {
 
 /// What is stored after the events arrive in this order over one connection.
 async fn stored_after(events: Vec<(&'static str, Value)>) -> BTreeMap<String, i64> {
+    stored_after_with_lifecycle(events, true).await
+}
+
+async fn stored_after_with_lifecycle(
+    events: Vec<(&'static str, Value)>,
+    lifecycle: bool,
+) -> BTreeMap<String, i64> {
     let db = database().await;
-    let connection = Connection::open(db.pool(), events).await;
+    let connection = Connection::open_with_lifecycle(db.pool(), events, lifecycle).await;
     wait_sequence(&connection.store, connection.last).await;
     connection.finish().await;
     let stored = counts(db.pool()).await;
@@ -215,8 +230,7 @@ async fn a_ban_after_a_permission_change_counts_without_a_sequence_gap() {
     assert_eq!(stored_after(twice).await, each_once(&real));
 }
 
-#[tokio::test]
-async fn reopening_and_flag_changes_keep_the_original_thread_join_time() {
+async fn assert_reopening_keeps_thread_member_updates(lifecycle: bool) {
     let joined = "2026-01-01T00:00:00.000000+00:00";
     let thread = |archived: bool| {
         (
@@ -244,7 +258,20 @@ async fn reopening_and_flag_changes_keep_the_original_thread_join_time() {
         member(1),
     ];
     let twice = real.iter().flat_map(|e| [e.clone(), e.clone()]).collect();
-    assert_eq!(stored_after(twice).await, each_once(&real));
+    assert_eq!(
+        stored_after_with_lifecycle(twice, lifecycle).await,
+        each_once(&real)
+    );
+}
+
+#[tokio::test]
+async fn reopening_and_flag_changes_keep_the_original_thread_join_time() {
+    assert_reopening_keeps_thread_member_updates(true).await;
+}
+
+#[tokio::test]
+async fn reopening_keeps_thread_member_update_without_lifecycle_capture() {
+    assert_reopening_keeps_thread_member_updates(false).await;
 }
 
 #[tokio::test]
