@@ -3727,6 +3727,23 @@ fn fixture_policy(words: &[&str]) -> AutomodPolicy {
     }
 }
 
+/// A responder with lobby controls on, whose voice replies go to `port`.
+pub(super) fn responder_with_lobby(
+    port: u16,
+    lobby: Arc<lobby_beacon::LobbyBeacons>,
+) -> VoiceResponder<impl RoomPersistence, impl RoomWrites, RoomHttp> {
+    let runtime = Arc::new(test_runtime(Trace::default()));
+    let mut guild = command_snapshot();
+    for channel in &mut guild.channels {
+        channel.guild_id = Some(Id::new(lobby.guild()));
+    }
+    assert!(runtime.publish_snapshot(lobby.guild(), guild));
+    let http = RoomHttp::for_loopback_test(port).expect("loopback transport");
+    let mut responder = VoiceResponder::new(runtime, Arc::new(http));
+    responder.lobby_beacon = Some(lobby);
+    responder
+}
+
 fn test_runtime(trace: Trace) -> VoiceRuntime<Store, Http> {
     VoiceRuntime::new(
         move || (Store::new(trace.clone()), Http::new(trace.clone())),
@@ -9215,10 +9232,9 @@ async fn rename_without_access_logs_permission_denied() {
             name: "B".to_owned(),
         },
     );
-    let global = tracing_capture::global();
-    let before = global.text().len();
+    let mark = tracing_capture::global().mark();
     dispatch(&mut worker, 0).await;
-    let decision_log = global.text()[before..].to_owned();
+    let decision_log = mark.text();
     assert!(
         decision_log.contains("decision=\"permission_denied\""),
         "{decision_log}"
@@ -10106,4 +10122,68 @@ fn voice_claims_custom_id_matches_sink_shapes() {
     ] {
         assert!(!voice_claims_custom_id(unowned), "unowned: {unowned}");
     }
+}
+
+#[path = "gateway_tests/schedule.rs"]
+mod voice_schedule;
+
+#[tokio::test(start_paused = true)]
+async fn interruption_voice_access_while_five_rooms_open() {
+    use voice_schedule::Schedule;
+    let (live, store, mut http, trace) = fixture();
+    let create_time = Duration::from_millis(300);
+    http.join_delay = Some(create_time);
+    let mut worker = GuildRoomWorker::load(live.clone(), store, http)
+        .await
+        .unwrap();
+    let runtime = test_runtime(trace);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let backpressure = ActorInboxBackpressure::default();
+    runtime.actors.lock().unwrap().insert(
+        GUILD,
+        GuildActor {
+            live,
+            tx,
+            backpressure: backpressure.clone(),
+        },
+    );
+    let mut joins = Schedule::new(MEMBER..MEMBER + 6);
+    joins.swap(1, 4);
+    joins.repeat(5);
+    let (burst, later) = joins.stop_after(5);
+    for &member in burst {
+        assert!(runtime.voice_frame(GUILD, member, Some(CREATOR), Some(false), "room".into()));
+    }
+    let handle = tokio::spawn(async move {
+        run_actor_with_limits(
+            &mut worker,
+            rx,
+            Duration::from_millis(250),
+            ActorLimits::default(),
+            &backpressure,
+        )
+        .await;
+    });
+    // Before the first yield, the access request queues behind the joins but ahead of dispatch.
+    let started = tokio::time::Instant::now();
+    let reply = runtime
+        .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
+        .await;
+    assert!(reply.is_some(), "room access timed out before creation");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // Once a create is in flight, only its remaining time may delay the reply.
+    let offset = Duration::from_millis(50);
+    tokio::time::sleep(offset).await;
+    let started = tokio::time::Instant::now();
+    let reply = runtime
+        .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
+        .await;
+    assert!(reply.is_some(), "room access timed out during creation");
+    assert!(started.elapsed() <= create_time - offset);
+    for &member in later {
+        assert!(runtime.voice_frame(GUILD, member, Some(CREATOR), Some(false), "room".into()));
+    }
+    drop(runtime);
+    handle.await.unwrap();
 }

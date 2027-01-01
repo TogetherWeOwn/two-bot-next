@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use sqlx::{types::Json, PgPool};
 use time::OffsetDateTime;
+use two_bot_core::temporal::Moment;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Range {
@@ -83,6 +84,7 @@ pub async fn read(
     at: OffsetDateTime,
     range: Range,
 ) -> Result<Overview, sqlx::Error> {
+    let at = Moment::from(at);
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
         sqlx::query("SET LOCAL statement_timeout = '2s'")
@@ -90,7 +92,10 @@ pub async fn read(
             .await?;
         let result: Overview = sqlx::query_as(include_str!("home_stats.sql"))
             .bind(guild.to_string())
-            .bind(at)
+            .bind(
+                at.ceil_postgres()
+                    .ok_or_else(|| sqlx::Error::Protocol("stats boundary out of range".into()))?,
+            )
             .bind(range.days())
             .bind(two_bot_cutover::retention::ANALYTICS_RAW_RETENTION_DAYS)
             .bind(INPUT_LIMIT + 1)
@@ -110,3 +115,6 @@ pub async fn read(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bug_25d0337c;

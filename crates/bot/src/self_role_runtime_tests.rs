@@ -2647,7 +2647,9 @@ async fn shared_reaction_dispatch_and_disabled_gate(pool: &PgPool) -> TestResult
             } else {
                 Event::ReactionRemove(Box::new(ReactionRemove(partial)))
             };
-            command.dispatch(&event);
+            command
+                .dispatch_self_role_reaction(&event, "fixture", i as u64)
+                .await?;
             if enabled {
                 let rows = tokio::time::timeout(RENDEZVOUS, async {
                     loop {

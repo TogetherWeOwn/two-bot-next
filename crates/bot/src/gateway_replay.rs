@@ -243,6 +243,10 @@ impl AutomodClaimLedger for UnrecordedLedger {
         Ok(true)
     }
 
+    fn author_on_record(&self, author_id: &str) -> bool {
+        self.limit.on_record.contains(author_id)
+    }
+
     async fn ledger_record(
         &self,
         _: &(),
@@ -250,7 +254,7 @@ impl AutomodClaimLedger for UnrecordedLedger {
         filter: AutomodFilter,
         at_iso: &str,
     ) -> Result<ViolationRecord, sqlx::Error> {
-        if self.limit.on_record.contains(&subject.author_id) {
+        if self.author_on_record(&subject.author_id) {
             return self
                 .store
                 .record_unclaimed_violation(subject, filter, at_iso)

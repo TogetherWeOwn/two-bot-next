@@ -139,7 +139,7 @@ They are HTTP observations, **not database probes or test authorization**.
 | `/readyz` 503; `gateway` ready but `database` down | Gateway state and database connectivity are separate components. The bounded database ping failed; inspect the affected persistence path without assuming a Discord outage. |
 | 503 `{"error":"ownership_fenced","reason":...}` | Worker/DO did not admit the probe. Read ownership state; never interpret this as the container's readiness breakdown or bypass it with a direct start. |
 | `/readyz` 503, gateway `down` | Missing gateway prerequisites; service is parked. Check binding **names**, not values. |
-| `/readyz` 503, gateway `starting` | Connecting/reconnecting or bounded checkpoint I/O. Compare duration with logs; persistent 503 is not healthy operation. |
+| `/readyz` 503, gateway `starting` | The gateway is connecting or reconnecting, or a checkpoint has failed or taken longer than 250 ms. Check the logs if the 503 persists. |
 | Neither route answers / 500 / HTTP 1101 | Inspect Worker bindings and container startup. Named environments must repeat all Container/DO/exports wiring; do not bypass readiness. |
 
 The same two routes are graded by the read-only cutover acceptance probes
@@ -1380,9 +1380,10 @@ keepalive sample windows after a baseline. `dispatch_drops:<lane>` is a
 **ticket, not a page**, for each of the fixed `messages`, `interactions`,
 `registry`, `privileged`, `busy` and `reactions` lanes. A large single burst
 stays silent. Dispatch admission refused local work; this is **not proof of
-gateway packet loss** or a sequence gap. The `reactions` counter also includes
-per-member fairness refusals while lane slots remain free, so it can point at
-a hot member rather than an undersized lane.
+gateway packet loss** or a sequence gap. Role-menu reactions wait for a free
+slot, so the `reactions` counter counts only refusals at the limits of that
+queue (20 waiting for one member, 256 in total). It can point at a hot member
+rather than an undersized lane.
 
 First response: triage within the watch shift. Read the affected lane's counter
 through the existing authorized `/ops/metrics` path, correlate the window with
@@ -1991,6 +1992,80 @@ SELECT enqueued_at FROM retention_guild_purge_queue WHERE guild_id = '<server id
 
 Escalate at once if there is no row.
 
+#### Alert: retention unqueued servers
+
+`two_bot_retention_unqueued_servers` is above 0. At least that many servers have data that
+a purge would delete, no queued purge, and no bot in them. Two checks found each of them.
+In between, neither the connection nor an answer of Discord's API showed the bot in it. Most
+likely Discord never delivered the removal, so nothing deletes the data.
+
+The Worker logs this as `metrics_alert` and sends it to nobody. Forwarding is off in every
+environment. See [who gets the retention alerts](#who-gets-the-retention-alerts).
+
+**Escalate to the Operator and Privacy & Legal at once.** Nobody knows when the bot left,
+so treat the 72 hours as over. Do not wait for another check, and do not look for the server
+first.
+
+1. Read the count. This only reads the bot's log and shows no server ID:
+
+   ```sh
+   python3 scripts/container_stdout_read.py --service <container-application-id> \
+       --minutes 30 --contains retention_unqueued
+   ```
+
+2. Send both of them a direct message, not an issue, a pull request or a channel. Give the
+   environment, the `count`, the time of the first `metrics_alert`, and "removal time
+   unknown, treat the 72 hours as over". Leave out server IDs and names. This repository
+   has no address for either, so get both before you need them.
+3. Save the bot's log since its last start. Container logs expire after seven days. A
+   removal can have been lost at every `gateway_missed_events` line and every restart.
+4. Look for an active [`configured_guild_absent`](#alert-configured-guild-absent). The
+   count includes the configured server.
+5. Let the Operator and Privacy & Legal decide how to find the server. No lookup is
+   approved on production. On staging,
+   [the absence check](#staging-check-for-servers-the-bot-left) can find it once it is set
+   up. When they know the server, follow
+   [a removal that never arrived](#recovery-after-missed-discord-events).
+
+The count is a suspicion. Do not queue a purge, delete data or change a time because of it.
+
+| `count` in the log | Metric | Meaning |
+| --- | --- | --- |
+| Above 0 | The same | At least this many. Others can be unclear. |
+| 0 | 0 | No removal looks missed, and every table that a purge deletes from was read. The alert clears. |
+| No `count` | Absent | Unknown, never 0. An active alert stays active. |
+
+The count is always unknown in these cases:
+
+- The bot is not connected.
+- The read failed, for example because it took over 5 seconds. The line is
+  `retention_unqueued_failed`, and `job_consecutive_failures:retention_unqueued` fires
+  after three in a row.
+
+In these cases the check is incomplete. The count is then never 0. It is at least the
+number of servers that two checks confirmed, or unknown if there is none:
+
+- The line has the reason `event_store_not_indexed`. The check reads `event_store` only
+  with [a usable index that no migration builds](event-store.md#server-index). Until
+  someone builds it, an alert that fired stays active after the purge is queued. Read the
+  log to see that the `count` is gone.
+- The check found a server for the first time. The removal can still be on its way.
+- A removal that Discord did deliver is in doubt. Discord can deliver one again after the
+  bot came back, so the API has to confirm it. While the API lists the server, the server
+  does not count.
+- A return is not written yet.
+- A stored server ID is not a Discord ID.
+
+For a server without a removal in doubt, the connection decides, as for a purge. If READY
+lacks the server, two checks count it, even if Discord's API would still list it. The check
+never asks the API. When a retention run gets the API's list and the server is on it, the two
+checks start again. While every run gets such a list, the server stays unknown and raises no
+alert.
+
+The first check runs about 8 minutes after a start and the next ones every 15 minutes. A
+restart forgets what was found, so a count takes about 23 minutes. No alert fires for a
+count that stays unknown. The check runs only while `TWO_RETENTION_MODE` is `execute`.
+
 #### Alert: retention alert unrecorded
 
 `two_bot_retention_alert_unrecorded` is 1. The last retention run could not store what
@@ -2084,9 +2159,11 @@ the bot is in. If the purge already ran, the bot cannot bring the data back.
 Escalate.
 
 **A removal that never arrived.** Nothing queues it. For the configured server,
-[an alert](#alert-configured-guild-absent) shows it. For any other server none does. On
-staging, [the absence check](#staging-check-for-servers-the-bot-left) can find it once it
-is set up. Production has no approved check, so nobody notices it there.
+[an alert](#alert-configured-guild-absent) shows it. For any server,
+[the count of unqueued servers](#alert-retention-unqueued-servers) shows that a removal is
+missing, but not which one. On staging,
+[the absence check](#staging-check-for-servers-the-bot-left) can find the server once it
+is set up. Production has no approved way to find it.
 
 1. Confirm that the bot is out. It must be connected and have logged `READY` since
    the removal, and Discord must not list the server for it. An outage is not a
@@ -2240,7 +2317,8 @@ with `pending_truncated` true. To see what is still waiting, a repository admin 
 python3 scripts/deletion_status.py production   # or staging
 ```
 
-It starts `deletion-status.yml` on `main`, which reads through the existing read-only plan login. Run logs and
+It starts `deletion-status.yml` on the newest `production-*` tag, or on `main` for staging, which reads through the existing
+read-only plan login. Without such a tag it answers `no_production_tag`; [make one](production-deploy.md) on `main`. Run logs and
 artifacts here are public, so the counts come back sealed to a key that exists only for that command. Keep the
 output private.
 
@@ -3172,7 +3250,7 @@ A server's return cancels its cleanup only once the bot has handled it. A build 
 
 #### 4. Roll forward and start history again
 
-1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [dispatch the production deploy](production-deploy.md#recovery) from `main`.
+1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [tag `main` and deploy it](production-deploy.md#recovery) again.
 2. Check that `/readyz` is ready and serves that build. Check that a `retention_run` line has followed, then take a new preflight. Go on only if `unresolved`, `undecided` and `overdue` are 0 and `ticket_channels_read` is still 0. History stays off until then. If a transcript is overdue, wait for the ticket cleanup, which runs at the start and then every hour.
 3. Only `backfill-metadata` may start again, and only from a reviewed commit on `main` where `grep -c protected_channel_id crates/cutover/src/backfill_history.rs` is not 0. Nobody runs an older build or checkout of it again. Leave those where they are, and note in the release record which ones exist.
 4. Run `gh workflow enable production-statbot-backfill.yml`. The workflow builds `backfill-metadata` from `main`.
@@ -3181,7 +3259,7 @@ A server's return cancels its cleanup only once the bot has handled it. A build 
 
 #### If the rollback is not allowed
 
-Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions normally go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list.
+Stay on a build with `0514` and go forward. Fix the fault on `main` and deploy it. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions normally go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list.
 
 If the bot does not start or does not connect, do not wait for the rules below. Follow [this section](#if-the-bot-does-not-start-or-does-not-connect) at once.
 
@@ -3239,7 +3317,11 @@ activity keeps counting until the server owner decides.
 2. If the request is declined, tell the member the reason and that they can reply for another
    review or email legal@two.gg. Change nothing in the bot. Their activity keeps counting.
 3. If it is approved, opt the member out. This deletes their stored analytics and
-   stops new ones. Without `--actor` and `--execute` it only shows the state.
+   stops new ones. Without `--actor` and `--execute` it only shows the state. If that is
+   already `opted out`, run the second command all the same. It stores that the opt-out was
+   decided now, so that an import after a rollback does not end it. An older version of the
+   command does not store that. During a rollback, see
+   [Requests during a rollback](rollback-delta.md#requests-during-a-rollback).
 
    ```sh
    cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
@@ -3363,7 +3445,7 @@ this client rejects production origins. Never roll back to an unfenced wrapper.
 - Record current deployment and known-good **Worker version + Git SHA + image**.
   Versions are not Git SHAs. Check whether migrations or resource changes make
   the old code incompatible; rollback does not rewind Postgres or DO storage.
-- Production deploys automatically on every merge to `main`
+- A maintainer starts each production deploy; a merge to `main` does not
   ([production-deploy.md](production-deploy.md)); there is no separate staging
   qualification step gating it. Rollout verification requires `/readyz` to
   return `200` for the exact build.
@@ -3540,17 +3622,17 @@ after the split.
 
 Production migrations and the production deploy are no longer separate manual
 workflows. `deploy-production.yml` runs `migrate_plan`/`migrate_apply` itself
-before `deploy`, on every merge to `main` that touches
-`crates/cutover/migrations`, `crates/store/migrations` or `migrations.lock`;
+before `deploy`. The plan runs in every deploy, and the apply only when the plan
+names pending migrations. `live_check` between them stops a migration that the
+serving code can't work with;
 there is no reviewed claim/apply step and no separate dispatch. See
 [production-deploy.md](production-deploy.md) for the job breakdown, the
 `/health`/`/readyz` build-identity gate and the environments/secrets table.
 
 There is no SHA or rollback dispatch input and no manual "redeploy the
-approved revision" workflow for production: merge a revert PR to undo a bad
-change (it deploys automatically like any other merge), or re-run
-`workflow_dispatch` on `deploy-production.yml` from `main` to redeploy the
-current head. A failed post-deploy readiness check rolls back the Worker
+approved revision" workflow for production: to undo a bad change, merge a
+revert PR, [tag `main` and start the deploy](production-deploy.md) on the tag. The same steps
+redeploy the current head. A failed post-deploy readiness check rolls back the Worker
 version and container image automatically in the `rollback` job
 ([production-deploy.md#recovery](production-deploy.md#recovery)); no dispatch,
 input or reviewer is needed for that.
@@ -3625,8 +3707,11 @@ that Discord will accept RESUME.
 Funnel effects, member projections/activity and checkpoint advancement commit
 in one transaction. Same-session sequences at/below the committed sequence are
 duplicates, not replayed effects. Checkpoint I/O is bounded by the smaller of
-5 seconds and one-quarter of the HELLO heartbeat interval, with readiness
-`starting` while it runs. Initialization/hydration has a different budget.
+5 seconds and one-quarter of the HELLO heartbeat interval. A successful save
+within 250 ms leaves gateway readiness unchanged. If a save takes longer,
+the gateway reports `starting` until the last slow save succeeds. A failure
+or timeout takes readiness away immediately, even during the grace period.
+Initialization/hydration has a different budget.
 
 A burst that fills the 64-event dispatch queue pauses reading
 (`gateway_backlog_full`). The full queue alone does not restart the bot. A
@@ -3640,11 +3725,49 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   action ran but before its sequence was saved, that action can run twice.
 - **Session replaced:** events the bot had not read can be lost. After a restart,
   so can events it had read but not saved. This happens when Discord refuses
-  RESUME. The bot can also ask for a new session after an accepted RESUME
-  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)).
+  RESUME.
+- **New session after an accepted RESUME:** a restart does this to rebuild its caches
+  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)). It first
+  processes everything Discord sent before the resume was saved; the answer to an
+  extra heartbeat marks the end. From the replay until the new session's server
+  snapshot is saved and the queue is empty, a full queue does not pause reading: the
+  bot holds up to 1,024 more events, in order and in memory. Voice waits until
+  everything before that snapshot is saved, so at most 256 events after the resume go
+  first, not counting presses, poll votes and presence updates. Beyond that, or 1.5
+  seconds after the bot saw that the resume was saved, whichever comes first, it takes
+  only presses and poll votes, and skips the rest. It opens the new session once
+  Discord marks the end, and at the latest 2.5 seconds after it saw that save, however
+  early it began to skip. `gateway_refresh_lost_events` gives the number of skipped
+  events, and `two_bot_gateway_missed_events_total` counts them. What members do
+  between the two sessions never arrives. `gateway_refresh_finished` gives the time in
+  which that can have happened (`unobserved_ms`). It starts at the last heartbeat that
+  Discord answered, or, if it answered none (`unread=true`), when the bot connected:
+  that is an upper limit, not the length of an outage. `unfinished_rsvps` in
+  `gateway_refresh_started` counts the RSVPs that the bot has taken and not finished.
+  Those that it has acknowledged are lost without a message if the bot dies then. So
+  is an acknowledged press from the new session that is not finished, if the bot dies
+  before the start of that session is saved: the next start resumes the old one. The
+  bot therefore does not acknowledge a press that it only reached by reading past a
+  full queue until the new session is saved or the press has a place in the queue. It
+  sends no acknowledgement once three seconds have passed since it read the press, and
+  Discord tells the member that it failed. Without a full queue the bot acknowledges
+  presses as it reads them. RSVPs finish one after another. Those from the old session
+  have a line of their own. They start no call to Discord and no write while one from
+  the new session is unfinished, for up to five seconds each time, so one of them that
+  hangs does not hold up a new one. All calls to Discord share one lane, so a new RSVP
+  can still wait for the one old call that is on its way when it arrives, unless that
+  call only reads. No old acknowledgement gets its turn while a new RSVP is
+  unfinished. In rare cases one that already had its turn, and waited for the lane,
+  still goes first. If new ones keep the bot busy for three seconds, the old presses
+  that still wait fail, and Discord tells the members. The exception is a member who
+  pressed on both sessions: the new press is acknowledged only once the old one is
+  finished, and fails if that takes longer than three seconds. If the bot dies while a
+  call to Discord is on its way, the lane stays claimed for up to a minute, and
+  presses fail for that long after the restart. That is more likely while old RSVPs
+  are being finished.
 
-No counter reports that last loss. `two_bot_gateway_missed_events_total` finds
-gaps only inside one session, so it stays flat when the session is replaced.
+Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
+only gaps inside one session and those skipped events.
 `two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
 `two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
 loss possible but does not prove it. A restart resets all three. Report possible
@@ -3771,6 +3894,21 @@ Source: [`automation_quota.rs`](../crates/core/src/automation_quota.rs),
 [`scheduled_store.rs`](../crates/core/src/scheduled_store.rs),
 [`feeds_store.rs`](../crates/core/src/feeds_store.rs),
 [`lfg_store.rs`](../crates/core/src/lfg_store.rs).
+
+### Recurring schedule times
+
+A recurring post keeps the times it was set for. A late run does not move later
+posts. After an outage the missed post goes out once, and other missed ones are
+skipped. After Discord confirms a send, the bot chooses the scheduled time nearest
+to one interval after confirmation. A tie goes to the later slot, leaving more
+than half an interval before the next post. Times are fixed in UTC. A
+daily post moves by an hour on local clocks when daylight saving changes.
+
+A claim or retry overwrites `next_run_at`, so `slot_at` holds the scheduled time
+until the run completes. Migration 0518 clears the slot when a release writes
+the definition's `updated_at`, even if the replacing clock is behind.
+A schedule that had already moved before migration 0518 keeps its current time.
+Replace it to set a new one.
 
 ### Scheduled delivery uncertainty
 
@@ -4211,8 +4349,50 @@ not expire or clear on process restart.
 The paced floor is 110 ms (kick floor 350 ms). Sticky message POST and interaction
 callback/edit use single five-second attempts without that pacing path; a sticky
 POST that provably left nothing in the channel releases its claim so later message
-activity can try again. A lane refusal is such a proof, and the sticky first waits up
-to 2.5 seconds for the lane.
+activity can try again. A lane refusal is such a proof. The sticky first waits up to
+2.5 seconds for the lane, and then tries again every five seconds without new activity.
+So does a sticky POST that got a 429, once Discord's delay is over. A 403 or another
+refusal waits for the next message.
+
+<a id="old-sticky-messages"></a>
+A repost, `/sticky-remove` and a post that lost its claim leave an old message behind. The
+same statement that replaces or removes the sticky keeps its ID in `sticky_old_messages`.
+The bot deletes that row once Discord confirms the delete or no longer knows the message.
+Until then it tries again without further chat, also after a restart. The cleanup worker
+checks for work from scheduled posts at least every three seconds while idle:
+
+| Answer to the delete | Next try | `sticky.cleanup` in `automation_audit_log` |
+|---|---|---|
+| The lane was closed, or a 429 | After 3 seconds, then up to a minute apart. The lane stays closed for as long as Discord asked | `pending` |
+| 5xx, a timeout or a broken connection | After a minute, because such an answer closes the lane that long. Then twice as long each time, up to an hour | `pending` |
+| 403 or another refusal | After a restart, or once the bot could delete another message in the channel | `rejected` |
+
+The reason names the message and the cause. After a pending or rejected delete succeeds, the bot
+records `ok`. A successful first delete has no cleanup audit row.
+`SELECT * FROM sticky_old_messages` shows what is left. If a moderator deletes the message,
+the next try ends it.
+
+The bot deletes a post only if the database has confirmed that it is not the current
+sticky. If the save of a post brings an error, the bot saves it again. If that brings no
+answer either, the bot reads the sticky under a lock, and from then on a late save of that
+post changes nothing. While the database cannot be reached, the log has
+`sticky post not settled; asking again before any delete`, and both copies stay.
+After 15 seconds the message handler returns while the gateway keeps trying to save the receipt.
+If the gateway stops before the database receives it, the receipt is lost and the sticky stays
+locked until an administrator reconfigures it.
+
+A post that did not become the sticky locks it, so the bot does not post a third copy. This
+happens when the text changed during the post, or when the database refused the save. Then
+`delivery_uncertain` is true in `sticky_messages`:
+
+| `claim_token` | What the bot waits for |
+|---|---|
+| `orphans` and message IDs | The delete of these messages. The last one lifts the lock, also after a restart. After a 403, delete them by hand and run `/sticky` |
+| Empty, or anything else for more than a minute | An administrator. A post may be in the channel that the bot does not know, because it got no clear answer or stopped before it could save the post. Delete the newer copy by hand and run `/sticky` again |
+
+`/sticky` lifts both locks at once. Builds from before this lock do not know `orphans`: they
+keep the sticky locked until `/sticky`.
+
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 
@@ -4351,6 +4531,13 @@ ends that task and supervision exits the process. There is no durable offline
 spool. Sticky lookup/claim DB failures skip reposting; sticky/feed command
 failures produce failure replies. Command tasks are detached **before** the
 checkpoint commits, so not every Discord effect belongs to that transaction.
+
+A scheduled message moves the channel's sticky below it without a member's message.
+The `scheduled_messages` ticker does this in the first tick that can post after the
+cooldown ends. A tick starts every 15 seconds, and a slow one delays the next.
+If Discord refuses the sticky, `automation_audit_log` gets `sticky.run` / `post_failed`
+with the reason `scheduled_repost_refused`. The ticker then waits for the next
+scheduled message. An uncertain sticky stays locked until an administrator resets it.
 
 Periodic `counter`, `rank`, `scheduled_events` and conditionally registered
 `presence_probe`, `community_scorecard`, `inactivity` jobs can fail `database`
@@ -4621,7 +4808,9 @@ membership reads, runs the pure draw, commits one draw row and flips to drawn, t
 the giveaway message, post the winners with seed and revealed nonce, mark
 announced). Drawn-but-unannounced rows continue from the stored row and never
 re-draw, unless they are held (see below); a stale claim with a stored draw
-skips to announce. Pause
+skips to announce. If a restart stops `/giveaway end` before the deadline or
+during a pause, the tick finishes that draw once its claim is 10 minutes old.
+Until then entries stay closed and staff read `mid-draw`. Pause
 excludes a giveaway from the due scan; resume extends the deadline by the
 paused span. Rerolls append a new draw round and leave history intact. No
 winner DMs: deferred until a DM send path exists. Staging smoke: create,
@@ -4759,7 +4948,7 @@ store-only system calls use NULL. Actions are `giveaway.pause`,
 stays NULL. No prize/body, entrant roster, seed/nonce, claim capability or raw
 database error belongs in these facts or command logs.
 
-Pause still requires an unclaimed open row. Resume locks the paused row and
+Pause still requires an unclaimed open row. Resume locks an unclaimed paused row and
 adds the nonnegative paused span before reopening entries. Extend locks an
 unclaimed open or paused row, adds the validated duration and preserves its status.
 Unknown/foreign targets, wrong states and invalid deadlines create neither a

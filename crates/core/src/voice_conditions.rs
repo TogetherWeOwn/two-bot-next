@@ -14,6 +14,8 @@
 //! literal, as with [`PassthroughExtensions`]). A parent V6 policy that also
 //! styles text calls [`Conditions::evaluate`] from its own `conditional`.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::cell::Cell;
 
 use crate::voice_naming::{

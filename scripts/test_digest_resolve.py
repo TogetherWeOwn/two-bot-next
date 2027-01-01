@@ -1,15 +1,8 @@
 #!/usr/bin/env python3
 
-import contextlib
-import io
 import json
-import os
-from pathlib import Path
-import subprocess
-import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
-import urllib.error
 
 import digest_resolve as resolve
 
