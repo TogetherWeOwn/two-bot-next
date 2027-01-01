@@ -102,8 +102,10 @@ pub(super) fn only_messages(batch: &mut FunnelBatch) {
     without_lists(batch);
 }
 
-fn older_bot_leave() -> serde_json::Value {
-    serde_json::json!({ "olderBotLeave": true })
+const OLDER_LEAVE: &str = "olderBotLeave";
+
+fn older_leave_marker() -> String {
+    format!(r#""{OLDER_LEAVE}":true"#)
 }
 
 fn stay_pattern() -> String {
@@ -137,18 +139,23 @@ impl GatewaySessionStore {
             return Ok(Share::Whole);
         }
         let is_leave = event.event_type == EventType::MemberLeave;
-        if let Some(began_ms) = batch.left_stay_ms.filter(|_| is_leave) {
-            event.metadata = Some(serde_json::json!({ STAY_BEGAN: began_ms }));
-        } else if is_leave && turn != Turn::Newest {
-            // A restarted newest bot may receive this leave long after normal skew.
-            event.metadata = Some(older_bot_leave());
+        let older = turn != Turn::Newest;
+        if is_leave && (older || batch.left_stay_ms.is_some()) {
+            let mut metadata = serde_json::json!({});
+            if older {
+                metadata[OLDER_LEAVE] = true.into();
+            }
+            if let Some(began_ms) = batch.left_stay_ms {
+                metadata[STAY_BEGAN] = began_ms.into();
+            }
+            event.metadata = Some(metadata);
         }
         let is_stored = if is_leave {
-            self.other_bot_stored_leave(tx, event, batch.left_stay_ms, turn == Turn::Newest)
+            self.other_bot_stored_leave(tx, event, batch.left_stay_ms, !older)
                 .await?
         } else {
             let has_discord_time = batch.discord_join.is_some();
-            self.other_bot_stored_join(tx, event, has_discord_time)
+            self.other_bot_stored_join(tx, event, has_discord_time, older)
                 .await?
         };
         if turn != Turn::Newest {
@@ -178,11 +185,14 @@ impl GatewaySessionStore {
     /// Whether another bot stored this join already. It has the time that Discord gave. If
     /// Discord gave none, it has the time at which each bot got it. A known stay
     /// can end before a return even if the leave reaches us after the return.
+    /// Only this bot's own leave proves that ordering. The other bot may have
+    /// already stored the entire stay before this bot saves its copy of the join.
     async fn other_bot_stored_join(
         &self,
         tx: &mut PgConnection,
         join: &FunnelEvent,
         has_discord_time: bool,
+        older: bool,
     ) -> Result<bool, sqlx::Error> {
         let skew_ms = if has_discord_time {
             JOIN_SKEW_MS
@@ -200,15 +210,18 @@ impl GatewaySessionStore {
                        WHERE guild_id = $1 AND member_id = $2 AND event_type = 'member_leave'
                          AND ((occurred_at > LEAST(stored.occurred_at, $3::timestamptz)
                                AND occurred_at < GREATEST(stored.occurred_at, $3::timestamptz))
-                              OR (stored.occurred_at <> $3::timestamptz
+                              OR (stored.occurred_at < $3::timestamptz
+                                  AND (strpos(metadata, $6) > 0) = $7
                                   AND to_timestamp(substring(metadata FROM $5)::double precision / 1000)
-                                      = LEAST(stored.occurred_at, $3::timestamptz)))))",
+                                      = stored.occurred_at))))",
         )
         .bind(&self.guild_id)
         .bind(join.member_id.map(|id| id.to_string()))
         .bind(&join.occurred_at)
         .bind(skew_ms as f64)
         .bind(stay_pattern())
+        .bind(older_leave_marker())
+        .bind(older)
         .fetch_one(tx)
         .await
     }
@@ -252,7 +265,7 @@ impl GatewaySessionStore {
                                AND (occurred_at > LEAST(at, new_at) OR id > leave_id))
                      ELSE (at BETWEEN new_at - $7 * interval '1 millisecond'
                                   AND new_at + $7 * interval '1 millisecond'
-                           OR ($8 AND new_began IS NULL AND metadata = $9
+                           OR ($8 AND new_began IS NULL AND strpos(metadata, $9) > 0
                                AND at BETWEEN new_at - $10 * interval '1 millisecond' AND new_at
                                AND NOT EXISTS (
                                    SELECT FROM events
@@ -276,7 +289,7 @@ impl GatewaySessionStore {
         .bind(JOIN_SKEW_MS as f64)
         .bind(RECEIPT_SKEW_MS as f64)
         .bind(newest)
-        .bind(older_bot_leave().to_string())
+        .bind(older_leave_marker())
         .bind(SESSION_MAX_AGE_MS as f64)
         .fetch_one(tx)
         .await

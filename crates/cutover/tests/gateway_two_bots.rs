@@ -424,21 +424,48 @@ async fn delayed_leave_does_not_hide_a_return_or_its_leave() {
 #[tokio::test]
 async fn resumed_bot_recognizes_an_unknown_stay_leave_saved_during_restart() {
     let Some(db) = database().await else { return };
-    let [mut old, new] = two_bots(db.pool(), GUILD).await;
-    drop(new);
-    assert!(old.member(Leave, 0, T, None).await.unwrap());
-    let mut resumed = Bot::new(db.pool(), GUILD, "new");
-    let checkpoint = resumed.store.load_for_boot().await.unwrap().0.unwrap();
-    assert_eq!(checkpoint.session_id, resumed.session);
-    resumed.sequence = checkpoint.sequence;
-    resumed.member(Leave, 0, T + 6_200, None).await.unwrap();
-    let found = stored(db.pool(), GUILD).await;
-    // A recorded return makes another unknown-stay leave distinct.
-    resumed
-        .member(Join, T + 6_300, T + 6_310, None)
-        .await
-        .unwrap();
-    assert!(resumed.member(Leave, 0, T + 6_400, None).await.unwrap());
+    for (guild, start) in [(GUILD, None), (GUILD + 1, Some(LONG_AGO))] {
+        let [mut old, new] = two_bots(db.pool(), guild).await;
+        drop(new);
+        assert!(old.member(Leave, 0, T, start).await.unwrap());
+        let mut resumed = Bot::new(db.pool(), guild, "new");
+        let checkpoint = resumed.store.load_for_boot().await.unwrap().0.unwrap();
+        assert_eq!(checkpoint.session_id, resumed.session);
+        resumed.sequence = checkpoint.sequence;
+        resumed.member(Leave, 0, T + 6_200, None).await.unwrap();
+        let found = stored(db.pool(), guild).await;
+        // A recorded return makes another unknown-stay leave distinct.
+        resumed
+            .member(Join, T + 6_300, T + 6_310, None)
+            .await
+            .unwrap();
+        assert!(resumed.member(Leave, 0, T + 6_400, None).await.unwrap());
+        assert_eq!(found, (0, 1, 1, None));
+    }
     db.close().await.unwrap();
-    assert_eq!(found, (0, 1, 1, None));
+}
+
+#[tokio::test]
+async fn a_second_bot_can_receive_the_whole_stay_late() {
+    let Some(db) = database().await else { return };
+    for (guild, older_first) in [(GUILD, true), (GUILD + 1, false)] {
+        let [mut old, mut new] = two_bots(db.pool(), guild).await;
+        new.list(T - 100).await;
+        let bots = if older_first {
+            [&mut old, &mut new]
+        } else {
+            [&mut new, &mut old]
+        };
+        for (bot, offset) in bots.into_iter().zip([0, 600]) {
+            let start = T + offset;
+            bot.member(Join, start, T + 10 + 3 * offset, None)
+                .await
+                .unwrap();
+            bot.member(Leave, 0, T + 1200 + 3 * offset, Some(start))
+                .await
+                .unwrap();
+        }
+        assert_eq!(stored(db.pool(), guild).await, (1, 1, 2, None));
+    }
+    db.close().await.unwrap();
 }
