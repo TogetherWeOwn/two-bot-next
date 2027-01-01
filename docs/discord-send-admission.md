@@ -107,7 +107,8 @@ until the durable hold allows it.
   for its post and for the delete of the copy it replaces. If the lane stays busy during
   the post, or Discord answers the post with 429, the sticky stays where it is and tries
   again five seconds later, also when nobody writes in the channel. The lane refuses these
-  tries until the delay that Discord asked for is over.
+  tries until the delay that Discord asked for is over. If the delete fails, the bot tries
+  it again later without further chat ([runbook](runbook.md#old-sticky-messages)).
 
   The scheduler gets one reminder attempt per event start. Before it uses that attempt,
   it takes the lane and gives it back unused. If the lane is busy, the scheduler checks

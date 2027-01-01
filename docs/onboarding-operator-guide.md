@@ -211,9 +211,15 @@ line per pick; otherwise `Done. Here is where to go:` plus one
   executor re-resolves visibility after successful role writes — a
   just-added role can itself reveal the channel to link — so after role
   writes it reloads `MemberAccess`, recomputes visible channels, and calls
-  `plan_game_selection` before replying or recording. On role failure the executor replies `I could not set those
-  roles - my own permissions are wrong. Staff have been notified in the
-  logs.` and records nothing.
+  `plan_game_selection` before replying or recording.
+- If the first role change fails, the picker replies with a permissions
+  error and records no selection or route. If a later change fails,
+  earlier changes stay in effect. The reply lists applied changes and
+  pending changes separately and names unavailable games on their own
+  lines. Ask the member to reopen the menu and resubmit their desired
+  available games. For a pending removal, check whether the member still has the role.
+  Only successful grants are recorded as a selection, subject to privacy
+  settings. No route is recorded for a partial result.
 
 Static select ids: `two:onboarding:games` and `two:onboarding:session`
 (`GAME_SELECT_ID`, `SESSION_SELECT_ID`).
@@ -266,6 +272,7 @@ member data into evidence.
 | `stored TWO_ONBOARDING_DRY_RUN must be exactly "0" or "1" when set; keeping deployment value` (error) | Legacy stored dry-run row refused; deployment value kept, job keeps running. | Clean the stored row to `0`/`1` or delete it (restores deployment default). Never log or paste the stored value. |
 | `onboarding picker configuration unavailable after defer` (warn) | Settings/config failed after the 2.5 s defer; the member got an honest `couldn't load the menu configuration` edit. Terminal: no role or success writes. | Check settings-store health and deployment config; ask the member to re-open the menu. Do not replay roles. |
 | `onboarding picker failed; attempting deferred error reply` (warn, with handler) | Selection processing failed after defer. Role failures reply with the permissions message; other failures ask for a fresh menu submission. | For role failures check Manage Roles plus role positions; otherwise check member/channel reads and Discord status. A delivered error reply is terminal; only a failed error edit stays retryable. |
+| `the role of a game in the picker no longer exists` (warn, with game and role) | A selected game's role was absent from the guild role list. The bot logs this warning before changing roles. If Shooters is missing and Discord returns 403 on the first grant (Survival), no roles change and the reply mentions only permissions. | Check for subsequent picker errors. Before concluding the selection succeeded, verify which roles changed and what reply the member received. Recreate the missing role and update its ID in `GAME_PICKS` (`crates/core/src/onboarding.rs`), or remove the game there. |
 | `gateway onboarding job invalid` (warn) | Worker-built job failed to serialize. | Record the revision; do not restart to clear it. Escalate with the log line if it repeats. |
 | Silent skip: bot / still-pending / already-prompted; gated join with no later gate-clear | `decide_prompt` / `welcome_trigger` working as designed. | No action. Gated members prompt when `pending` flips true → false. |
 | Silent skip: welcome/goodbye simply absent, nothing logged | No postable destination (none configured or bot lacks View/Send/Embed), or dry run (legacy/anchor welcome, any goodbye). `welcome()`/`goodbye` return `Ok(())` with no log line (`crates/bot/src/onboarding.rs:490,506,425`); the `no_landing_channel` / `no_goodbye_channel` / `dry_run` reason strings live only in core `adjudicate_*` effects, never in logs — do not grep for them. | Check the mode's channel config and the bot's effective channel access via preflight. Dry run needs no action; session welcomes still post. |

@@ -183,6 +183,7 @@ mod smoke_error_contract_tests;
 mod staging_help_smoke_reconcile;
 mod staging_music_fixture_reconcile;
 mod steam_jobs;
+mod sticky_cleanup;
 #[cfg(test)]
 mod ticket_component_admission_acceptance_tests;
 #[expect(
