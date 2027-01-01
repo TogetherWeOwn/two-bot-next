@@ -672,6 +672,10 @@
     "crates/cutover/migrations/0519_gateway_starts.sql": {
       "sha256": "fd12ea5c9cf84a17f95c49b8561bd4a10960019ca9a8eca04805a31cb1932c25",
       "justification": "Record that a gateway ran on this database since restore or rollback import so session clearing cannot drop repeat-privacy refusal evidence (#3718); additive table ignored by older builds, granted to runtime and read-only roles."
+    },
+    "crates/cutover/migrations/0520_lfg_open_message_index.sql": {
+      "sha256": "ee9c18f2e34f83b17a1e52020681164c540ff3fd4cdb7c955ff549f71934d32e",
+      "justification": "Add a partial index on open LFG posts by (guild_id, channel_id, message_id) so message-delete lookups never scan closed history (#3789)."
     }
   }
 }
