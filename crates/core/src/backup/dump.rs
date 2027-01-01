@@ -59,10 +59,24 @@ const CLEARED_EXCLUDED_TABLES: &[&str] = &[
     "music_playlists",
 ];
 
-const ERASURE_FENCES: &[(&str, &str)] = &[
+/// What an erasure leaves behind, and the time in it: the newer one always wins.
+pub const ERASURE_FENCES: &[(&str, &str)] = &[
     ("steam_member_erasure_fences", "erased_at"),
     ("music_member_erasure_fences", "fenced_at"),
 ];
+
+/// SQL: a fingerprint of the `events` row that a waiting message names. The
+/// gateway notes such a message in `backfill_cursors`, as the family
+/// `late-message:<guild>:<events row id>:<message time>`. NULL if that row is
+/// gone, and for every other cursor.
+///
+/// In another database, or after a restore, the same id can be another member's
+/// row. So a note may only stay with, or go to, a row with the same fingerprint.
+/// It is a hash because the key of the row has the member ID in it.
+pub const WAITING_FOR_ROW: &str = "(SELECT encode(sha256(convert_to(
+        events.idempotency_key || ' ' || extract(epoch FROM events.recorded_at::timestamptz), 'UTF8')), 'hex')
+    FROM events WHERE events.id =
+        CASE WHEN starts_with(family, 'late-message:') THEN split_part(family, ':', 3)::bigint END)";
 
 /// Total, locale-independent order even for composite keys or tables without
 /// a primary key. Text output is the archive's representation; equal sort keys
@@ -91,7 +105,7 @@ fn batch_size_for(column_count: usize) -> usize {
 /// Audit, in one place so every interpolation site shares it: each
 /// interpolated identifier is either an [`is_dump_table`] allowlist member
 /// (re-checked for file-supplied names), a fixed restore-only name from
-/// `CLEARED_EXCLUDED_TABLES`, or came from the target database itself
+/// `CLEARED_EXCLUDED_TABLES` or `ROWLESS_ALLOCATORS`, or came from the target database itself
 /// (`information_schema` / `pg_attribute`) and is double-quote-escaped;
 /// limits/offsets are integers; row values travel only as bound parameters.
 /// File-supplied *values* never reach this function.
@@ -383,9 +397,14 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
         }
     }
 
+    let has_journal: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.rollback_journal', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     let manifest = DumpManifest {
         kind: "manifest".to_owned(),
-        version: DUMP_VERSION,
+        version: if has_journal { DUMP_VERSION } else { 22 },
         created_at: unix_now_iso(),
         tables,
         events_sequence: seq.0,
@@ -628,6 +647,17 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         erasure_fence_counts.insert(table, count_of(&mut tx, table).await? as u64);
         cleared_tables.retain(|name| *name != table);
     }
+    let has_waiting = target_tables.contains(&"events")
+        && !columns_of(&mut tx, "backfill_cursors").await?.is_empty();
+    let waiting: Vec<(String, Option<String>)> = if has_waiting {
+        sqlx::query_as(audited(format!(
+            "SELECT family, {WAITING_FOR_ROW} FROM backfill_cursors WHERE starts_with(family, 'late-message:')"
+        )))
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
     sqlx::query(audited(format!("TRUNCATE {}", cleared_tables.join(", "))))
         .execute(&mut *tx)
         .await?;
@@ -644,23 +674,27 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     if manifest.sequence_marks.is_empty() {
         tracing::warn!(version = manifest.version, "archive carries no sequence marks; allocators resume past the restored rows and the target's own position only");
     }
+    let unmarked = manifest.missing_rowless_allocators();
+    if !unmarked.is_empty() {
+        tracing::warn!(
+            version = manifest.version,
+            "archive has no position for {}. A fresh target may reuse these ids",
+            unmarked.join(", ")
+        );
+    }
     for (table, column) in ROWLESS_ALLOCATORS {
         let mark = manifest.sequence_mark(table, column);
         let sequences = table_sequences(&mut tx, table).await?;
         match sequences.iter().find(|(name, _)| name == column) {
             Some((_, sequence)) => {
-                restart_sequence(&mut tx, &[(table, column)], sequence, mark).await?;
-                // pg_sequences shows a restarted sequence as never used, which
-                // would hide the issued ids from the readiness probe. RESTART gave
-                // it new storage in this transaction, so this setval rolls back.
-                let state = sequence_state(&mut tx, sequence).await?;
-                if state.last_value != state.start {
-                    sqlx::query("SELECT setval($1::regclass, $2)")
-                        .bind(sequence)
-                        .bind(state.last_value - state.increment)
+                if !cleared_tables.contains(table) {
+                    // The journal survives restore. Block inserts while reading
+                    // its current position and restarting the sequence.
+                    sqlx::query(audited(format!("LOCK TABLE {table} IN SHARE MODE")))
                         .execute(&mut *tx)
                         .await?;
                 }
+                restart_sequence(&mut tx, &[(table, column)], sequence, mark).await?;
             }
             None if mark.is_none() => {}
             None => {
@@ -800,6 +834,23 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
                     "archive has event-store captures for suppressed members".into(),
                 ));
             }
+        }
+    }
+
+    if !waiting.is_empty() {
+        let (families, before): (Vec<String>, Vec<Option<String>>) = waiting.into_iter().unzip();
+        let dropped = sqlx::query(audited(format!(
+            "DELETE FROM backfill_cursors WHERE starts_with(family, 'late-message:') AND NOT EXISTS (
+                 SELECT FROM unnest($1::text[], $2::text[]) AS noted (noted_family, noted_row)
+                 WHERE noted_family = family AND noted_row = {WAITING_FOR_ROW})"
+        )))
+        .bind(families)
+        .bind(before)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if dropped > 0 {
+            tracing::warn!(dropped, "late messages waited for rows that the archive does not have; restore dropped them");
         }
     }
 
