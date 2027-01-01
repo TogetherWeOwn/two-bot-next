@@ -2209,12 +2209,27 @@ async fn a_changed_answer_behind_a_stuck_one_is_not_acknowledged() {
     });
     tokio::time::sleep(Duration::from_millis(3_500)).await;
     assert_eq!(answers(&down.rest)[&303], (1, vec![SAVED]));
+    // 302 has expired. A retry must still wait for 301, even though 302 is done.
+    down.discord.change(|world| {
+        world.answer(1, 304, 301, "declined");
+        world.press(1, 305..=305);
+    });
+    down.answered(305..=305).await;
+    assert!(!answers(&down.rest).contains_key(&304));
     unfinished.rollback().await.unwrap();
     down.answered(301..=301).await;
+    down.answered(304..=304).await;
     down.discord.change(|world| world.press(1, FRESH));
     down.answered(FRESH).await;
     assert_eq!(answers(&down.rest).get(&302), None);
-    let saved = down.rsvps().await;
+    let status: String = sqlx::query_scalar("SELECT status FROM event_rsvps WHERE user_id = $1")
+        .bind(member(301))
+        .fetch_one(&down.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "declined");
+    let mut saved = down.rsvps().await;
+    assert_eq!(saved.remove(&301), Some(2));
     assert!(saved.values().all(|writes| *writes == 1), "{saved:?}");
     bot.stop().await;
     down.close().await;
