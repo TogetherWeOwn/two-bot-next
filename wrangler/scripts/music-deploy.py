@@ -8,12 +8,12 @@ local claim:
             (with --run, uploaded with that message; with --pool, serving that
             MUSIC_POOL_SIZE or the committed one)
   promote   one staging snapshot: staging serves SHA, uploaded by a successful
-            staging run of the workflow on main (the staging-first rule), and a
+            staging run of the workflow (the staging-first rule), and a
             committed production pool above zero needs that staging pool at
             zero with no staging player still running (the three Discord apps
             are shared)
   drain     production serves SHA, uploaded by a first-attempt production or
-            drain run of the workflow on main, so drain never ships new code
+            drain run of the workflow, so drain never ships new code
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
             structured 404/10007 for two-music-production (never uploaded), and
             main commits production pool 0; with --production-holds N, production
@@ -114,7 +114,7 @@ def uploader(message: str, actions: set[str]) -> tuple[str, str]:
 
 
 def require_run(run: dict, action: str, run_id: str, sha: str, repo: str, current: bool = False) -> None:
-    """The uploading run: this workflow, from main, the named action on `sha`, finished.
+    """The uploading run: this workflow, from main or a production- tag, the named action on `sha`, finished.
 
     Staging qualification needs success. A production or drain upload passed
     every pre-upload gate, so a later failure or cancellation must not block a drain.
@@ -127,12 +127,13 @@ def require_run(run: dict, action: str, run_id: str, sha: str, repo: str, curren
         titles.add(f"music {action} {sha}")
     done = current or (run.get("status") == "completed" and run.get("conclusion") in finished)
     if (str(run.get("id")) != run_id or run.get("path", "").split("@")[0] != WORKFLOW
-            or run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main"
+            or run.get("event") != "workflow_dispatch"
+            or not re.fullmatch(r"main|production-.+", str(run.get("head_branch")))
             or (run.get("repository") or {}).get("full_name") != repo
             or (run.get("head_repository") or {}).get("full_name") != repo
             or run.get("display_title") not in titles
             or run.get("run_attempt") != 1 or not done):
-        raise Refused(f"run {run_id} attempt 1 is not a finished {action} deploy of {sha} from main")
+        raise Refused(f"run {run_id} attempt 1 is not a finished {action} deploy of {sha} from main or a production- tag")
 
 
 def live_pool(version: dict) -> int | None:
@@ -762,7 +763,7 @@ def last_release(repo: str) -> tuple[str, str] | None:
 
 
 def git_says(*args: str) -> int:
-    return subprocess.run(["git", *args], capture_output=True).returncode
+    return subprocess.run(["git", *args], capture_output=True, check=False).returncode
 
 
 def is_ancestor(old: str, new: str) -> bool:

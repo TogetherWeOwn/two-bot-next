@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import TypedDict, cast
 
 import yaml
 
@@ -32,10 +33,31 @@ def load(name):
     return document
 
 
+Step = TypedDict("Step", {
+    "id": str, "name": str, "if": str, "uses": str, "run": str,
+    "with": dict[str, str], "continue-on-error": bool,
+}, total=False)
+DeployJob = TypedDict("DeployJob", {
+    "steps": list[Step], "outputs": dict[str, str], "if": str,
+    "environment": dict[str, str], "timeout-minutes": int, "runs-on": str,
+    "permissions": dict[str, str],
+})
+
+
+class RollbackJob(TypedDict):
+    steps: list[Step]
+
+
+class ProductionJobs(TypedDict):
+    deploy: DeployJob
+    rollback: RollbackJob
+
+
 class DeployProduction(unittest.TestCase):
     def setUp(self):
         self.workflow = load("deploy-production.yml")
-        self.deploy = self.workflow["jobs"]["deploy"]
+        self.jobs = cast(ProductionJobs, self.workflow["jobs"])
+        self.deploy = self.jobs["deploy"]
 
     def test_starts_by_hand_only(self):
         triggers = self.workflow["on"]
@@ -46,16 +68,16 @@ class DeployProduction(unittest.TestCase):
         self.assertEqual(self.workflow["concurrency"],
                          {"group": "two-bot-production", "cancel-in-progress": False})
 
-    def test_deploy_job_is_main_only_with_one_branch_policy_environment(self):
-        self.assertIn("github.ref == 'refs/heads/main'", self.deploy["if"])
+    def test_deploy_job_runs_only_from_a_production_tag_in_one_environment(self):
+        self.assertIn("startsWith(github.ref, 'refs/tags/production-')", self.deploy["if"])
         self.assertEqual(self.deploy["environment"], {"name": "production"})
         self.assertEqual(self.deploy["timeout-minutes"], 15)
         self.assertEqual(self.deploy["runs-on"], "ubuntu-latest")
 
     def test_posts_the_deploy_status_last(self):
         step = self.deploy["steps"][-1]
-        self.assertIn("deploy / production", step["with"]["script"])
-        self.assertEqual(step["if"], "always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'")
+        self.assertIn("deploy / production", step.get("with", {})["script"])
+        self.assertEqual(step.get("if"), "always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'")
         self.assertEqual(self.deploy["permissions"]["statuses"], "write")
 
     def test_no_manual_gate_or_input_survives(self):
@@ -70,7 +92,7 @@ class DeployProduction(unittest.TestCase):
         self.assertNotIn("Roll back", " ".join(step.get("name", "") for step in self.deploy["steps"]))
         self.assertIn("cancelled", jobs["rollback"]["if"])
         upload = next(s for s in self.deploy["steps"] if "upload-artifact" in s.get("uses", ""))
-        self.assertIn("run_attempt", upload["with"]["name"], "a rerun must not read an earlier attempt's snapshot")
+        self.assertIn("run_attempt", upload.get("with", {})["name"], "a rerun must not read an earlier attempt's snapshot")
         download = next(s for s in jobs["rollback"]["steps"] if "download-artifact" in s.get("uses", ""))
         self.assertEqual(download["with"]["name"], "${{ needs.deploy.outputs.snapshot }}")
         self.assertIn("outputs.snapshot != ''", download["if"], "an empty name downloads every artifact")
@@ -84,9 +106,9 @@ class DeployProduction(unittest.TestCase):
 
     def test_a_rerun_checks_its_commit_before_anything_runs(self):
         checkout, check = self.deploy["steps"][:2]
-        self.assertIn("actions/checkout@", checkout["uses"])
+        self.assertIn("actions/checkout@", checkout.get("uses", ""))
         self.assertEqual(check.get("if"), "needs.changes.outputs.attempt != github.run_attempt")
-        self.assertEqual(check["run"], "bash .github/scripts/release-gate.sh")
+        self.assertEqual(check.get("run"), "bash .github/scripts/release-gate.sh")
 
     def test_deploys_never_restore_caches_from_pull_request_checks(self):
         for name, job in self.workflow["jobs"].items():
@@ -102,9 +124,45 @@ class DeployProduction(unittest.TestCase):
             self.assertIs(step.get("continue-on-error"), True, name)
 
     def test_rollback_restarts_production_only_when_the_deploy_changed_it(self):
-        steps = self.workflow["jobs"]["rollback"]["steps"]
+        steps = self.jobs["rollback"]["steps"]
         restore = next(s for s in steps if s.get("name", "").startswith("Roll back to the pre-deploy"))
-        self.assertEqual(restore["if"], "steps.changed.outputs.changed == 'true'")
+        self.assertEqual(restore.get("if"), "steps.changed.outputs.changed == 'true'")
+
+    def restores(self, outcome: str, serves: str) -> bool:
+        """Whether the rollback job restores the snapshot, after `Deploy to production` ended as `outcome`."""
+        match = re.fullmatch(r"\$\{\{ (.+) \}\}", self.deploy["outputs"]["snapshot"])
+        if match is None:
+            self.fail("deploy.outputs.snapshot must be a GitHub Actions expression")
+        expression = match[1]
+        values = {"steps.deploy.outcome": outcome, "steps.snapshot_artifact.outputs.name": "production-rollback-snapshot-1"}
+        python = re.sub(r"steps\.[\w.]+", lambda m: repr(values[m[0]]), expression).replace("&&", "and").replace("||", "or")
+        name = cast(object, eval(python, {"__builtins__": {}}))  # noqa: S307
+        steps = {s.get("id"): s for s in self.jobs["rollback"]["steps"]}
+        self.assertEqual(steps["snapshot"].get("if"), "needs.deploy.outputs.snapshot != ''")
+        self.assertEqual(steps["changed"].get("if"), "steps.snapshot.outcome == 'success'")
+        if not name:
+            return False
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory, "snapshot/production-rollback-snapshot.json")
+            snapshot.parent.mkdir()
+            snapshot.write_text(json.dumps({"has_previous": True, "serving_version": "before"}))
+            output = Path(directory, "output")
+            if "run" not in steps["changed"]:
+                self.fail("rollback changed step must have a run command")
+            subprocess.run(["bash", "-e", "-c", steps["changed"]["run"]], check=True, env={
+                "PATH": os.environ["PATH"], "RUNNER_TEMP": directory, "GITHUB_OUTPUT": str(output),
+                "ACTIVE": json.dumps({"versions": [{"version_id": serves, "percentage": 100}]})})
+            return output.read_text() == "changed=true\n"
+
+    def test_a_deploy_that_stopped_before_its_upload_leaves_a_manual_change_in_place(self):
+        """The rollback job sees only that another version serves. Before the upload, that can't be this run's version."""
+        upload = next(s for s in self.deploy["steps"] if s.get("id") == "deploy")
+        self.assertNotIn("if", upload, "so it is skipped once an earlier step fails or the job is cancelled")
+        self.assertFalse(self.restores("skipped", "by hand"))
+        for outcome in ("success", "failure", "cancelled"):
+            with self.subTest(outcome):
+                self.assertTrue(self.restores(outcome, "this run's upload"))
+                self.assertFalse(self.restores(outcome, "before"), "production did not change")
 
 
 class Previews(unittest.TestCase):

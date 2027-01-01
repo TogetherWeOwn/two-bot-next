@@ -630,12 +630,17 @@ impl MockRest {
     pub async fn with_responder(
         responder: impl Fn(&RestRequest) -> ScriptedResponse + Send + Sync + 'static,
     ) -> Self {
-        Self::serve(
-            Arc::new(move |request: &RestRequest| (responder(request), None)),
-            Some(Duration::ZERO),
-            None,
-        )
-        .await
+        Self::with_gated_responder(move |request| (responder(request), None)).await
+    }
+
+    /// Like `with_responder`, but a response with a gate is held until the caller releases it.
+    pub async fn with_gated_responder(
+        responder: impl Fn(&RestRequest) -> (ScriptedResponse, Option<Arc<ResponseGate>>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self::serve(Arc::new(responder), Some(Duration::ZERO), None).await
     }
 
     async fn serve(

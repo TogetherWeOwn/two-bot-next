@@ -277,6 +277,30 @@ async fn prove_empty_history(
         .await
 }
 
+/// A draw reads the entries first and saves the winners up to five minutes later.
+/// Replace its claim so it cannot save those winners. Keep an expired claim
+/// even past the deadline to block queued clicks and staff changes until the
+/// next tick draws from the remaining entries.
+/// Call this before the member's entries are deleted.
+pub(crate) async fn restart_giveaway_draws(
+    conn: &mut PgConnection,
+    guild: &str,
+    member: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE giveaways
+            SET claim_token = 'restart', claimed_at = LEAST(claimed_at, now() - interval '10 minutes')
+          WHERE guild_id = $1 AND status IN ('open', 'paused') AND claim_token IS NOT NULL
+            AND id IN (SELECT giveaway_id FROM giveaway_entries
+                        WHERE guild_id = $1 AND user_id = $2)",
+    )
+    .bind(guild)
+    .bind(member)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Guard fences shared by the per-member probe below and the guild-wide
 /// probe used by the guild-purge path. Every table here is guild-keyed, so
 /// the guild-wide probe scopes on `guild_id` alone.
@@ -493,6 +517,20 @@ pub async fn has_unresolved_guild_guards(
     Ok(false)
 }
 
+fn record_lock(guild: &str) -> String {
+    format!("member_erasure:{guild}")
+}
+
+/// Let no [`erase_member`] run in this server until the transaction ends. Waits for one that
+/// does.
+pub(crate) async fn hold_off(tx: &mut PgConnection, guild: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(record_lock(guild))
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 /// Execute takes bounded locks before counting so concurrent inserts/updates
 /// cannot slip between count and delete. Child tables precede parents in the
 /// plan; execute rejects any count mismatch and rolls back, including audit.
@@ -531,6 +569,11 @@ pub async fn erase_member(
         .await?;
     let plan = plan();
     if matches!(mode, ErasureMode::Execute { .. }) {
+        // Before the tables, so that a bot can still finish what it holds this for.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(record_lock(guild))
+            .execute(&mut *tx)
+            .await?;
         let mut tables: Vec<&str> = plan
             .tables
             .iter()
@@ -574,6 +617,7 @@ pub async fn erase_member(
         if has_unresolved_guards(&mut tx, guild, member).await? {
             return Err(sqlx::Error::InvalidArgument(REPLAY_GUARD_REFUSAL.into()));
         }
+        restart_giveaway_draws(&mut tx, guild, member).await?;
         for (entry, count) in plan.tables.iter().zip(&counts) {
             let sql = format!("DELETE FROM {} WHERE {}", entry.table, entry.predicate);
             let deleted = sqlx::query(sqlx::AssertSqlSafe(sql))

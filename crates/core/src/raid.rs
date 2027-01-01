@@ -17,6 +17,8 @@ pub const DEFAULT_RAID_COOLDOWN_SECONDS: f64 = 900.0;
 pub const DEFAULT_RAID_MAX_IDS: usize = 50;
 pub const DEFAULT_JOIN_RISK_WINDOW_SECONDS: f64 = 60.0;
 pub const DEFAULT_JOIN_RISK_THRESHOLD: f64 = 5.0;
+const DEFAULT_RAID_WINDOW_MS: u64 = 60_000;
+const DEFAULT_RAID_COOLDOWN_MS: u64 = 900_000;
 const DAY_MS: i128 = 86_400_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -39,8 +41,10 @@ pub struct RaidTuning {
 
 impl Default for RaidTuning {
     fn default() -> Self {
-        Self::new(DEFAULT_RAID_WINDOW_SECONDS, DEFAULT_RAID_THRESHOLD)
-            .expect("default raid tuning is valid")
+        Self {
+            window: Span::from_millis(DEFAULT_RAID_WINDOW_MS),
+            threshold: DEFAULT_RAID_THRESHOLD,
+        }
     }
 }
 
@@ -170,8 +174,12 @@ pub struct RaidWatch {
 
 impl Default for RaidWatch {
     fn default() -> Self {
-        Self::new(DEFAULT_RAID_COOLDOWN_SECONDS, DEFAULT_RAID_MAX_IDS)
-            .expect("default raid configuration is valid")
+        Self {
+            cooldown: Span::from_millis(DEFAULT_RAID_COOLDOWN_MS),
+            max_ids: DEFAULT_RAID_MAX_IDS,
+            recent: HashMap::new(),
+            last_alert_at: HashMap::new(),
+        }
     }
 }
 
@@ -674,5 +682,18 @@ mod tests {
             },
         ];
         assert_eq!(count_recent_join_risks(&rows, "g", 60_000, 60.0), 2);
+    }
+
+    #[test]
+    fn defaults_match_public_constants() {
+        assert_eq!(
+            RaidTuning::default(),
+            RaidTuning::new(DEFAULT_RAID_WINDOW_SECONDS, DEFAULT_RAID_THRESHOLD).unwrap()
+        );
+        let default_watch = RaidWatch::default();
+        let parsed_watch =
+            RaidWatch::new(DEFAULT_RAID_COOLDOWN_SECONDS, DEFAULT_RAID_MAX_IDS).unwrap();
+        assert_eq!(default_watch.cooldown, parsed_watch.cooldown);
+        assert_eq!(default_watch.max_ids, parsed_watch.max_ids);
     }
 }

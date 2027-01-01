@@ -2,10 +2,11 @@
 //!
 //! Every cutover import CLI buffers an operator- or workflow-supplied file
 //! before parsing it. All seven intake sites share this one helper: reads go
-//! through `.take(INTAKE_CAP_BYTES + 1)` so an over-cap file is refused
+//! through `.take(cap + 1)` so an over-cap file is refused
 //! without ever buffering it whole, and the boundary is strict `>`: exactly
 //! the cap is admitted, one byte more is refused before any parse, database
-//! or network touch.
+//! or network touch. The cap is [`INTAKE_CAP_BYTES`], except for an export of
+//! `rollback-delta`, see [`crate::rollback_delta::MAX_EXPORT_BYTES`].
 //!
 //! Refusals use fixed vocabulary so agents can match them: [`over_cap_message`]
 //! renders `<role> exceeds 8 MiB`, naming the file role and the cap. Row and
@@ -16,7 +17,7 @@
 use std::io::Read;
 use std::path::Path;
 
-/// The intake byte cap every cutover import read enforces: 8 MiB, matching
+/// The intake byte cap of the cutover import reads: 8 MiB, matching
 /// the capped operator-tool siblings (`ghost_cleanup`, `raid-remove`).
 pub const INTAKE_CAP_BYTES: usize = 8 * 1024 * 1024;
 
@@ -58,12 +59,16 @@ pub fn truncation_receipt(total_problems: usize) -> String {
 /// Read a file as bytes, refusing before buffering past the cap. Exactly
 /// [`INTAKE_CAP_BYTES`] is admitted; one byte more is [`IntakeReadError::OverCap`].
 pub fn read_bytes_capped(path: impl AsRef<Path>) -> Result<Vec<u8>, IntakeReadError> {
-    let file = std::fs::File::open(path.as_ref()).map_err(IntakeReadError::Unreadable)?;
+    read_bytes_within(path.as_ref(), INTAKE_CAP_BYTES)
+}
+
+fn read_bytes_within(path: &Path, cap: usize) -> Result<Vec<u8>, IntakeReadError> {
+    let file = std::fs::File::open(path).map_err(IntakeReadError::Unreadable)?;
     let mut bytes = Vec::new();
-    file.take(INTAKE_CAP_BYTES as u64 + 1)
+    file.take(cap as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(IntakeReadError::Unreadable)?;
-    if bytes.len() > INTAKE_CAP_BYTES {
+    if bytes.len() > cap {
         return Err(IntakeReadError::OverCap);
     }
     Ok(bytes)
@@ -73,7 +78,12 @@ pub fn read_bytes_capped(path: impl AsRef<Path>) -> Result<Vec<u8>, IntakeReadEr
 /// Invalid UTF-8 reads as [`IntakeReadError::Unreadable`], like the
 /// `read_to_string` path it replaces.
 pub fn read_string_capped(path: impl AsRef<Path>) -> Result<String, IntakeReadError> {
-    let bytes = read_bytes_capped(path)?;
+    read_string_within(path.as_ref(), INTAKE_CAP_BYTES)
+}
+
+/// The same with a cap of the caller's.
+pub fn read_string_within(path: &Path, cap: usize) -> Result<String, IntakeReadError> {
+    let bytes = read_bytes_within(path, cap)?;
     String::from_utf8(bytes).map_err(|e| {
         IntakeReadError::Unreadable(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     })

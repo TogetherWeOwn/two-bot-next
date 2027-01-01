@@ -102,6 +102,12 @@ async fn restore_fresh(
         two_bot_cutover::db::migrate_pool(&target)
             .await
             .map_err(|_| "scratch migration failed; target retained")?;
+        sqlx::raw_sql(include_str!(
+            "../../store/migrations/0406_rollback_journal.sql"
+        ))
+        .execute(&target)
+        .await
+        .map_err(|_| "scratch journal setup failed; target retained")?;
         sqlx::raw_sql(include_str!("restore_drill_schema.sql"))
             .execute(&target)
             .await
