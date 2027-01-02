@@ -41,7 +41,11 @@ impl StickyChange {
     /// The transaction for the write. It has the lock that stops the posts of the sticky, and
     /// without it nothing may be written.
     pub fn transaction(&self) -> ChangeTransaction {
-        let begun = self.0.lock().expect("sticky change").take();
+        let begun = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         begun.unwrap_or(Err(sqlx::Error::PoolTimedOut))
     }
 }
@@ -171,7 +175,10 @@ impl ActionExecutor {
             async move {
                 let begun = begin_change(&pool, &guild, &channel);
                 let begun = tokio::time::timeout(STICKY_LANE_STEP, begun).await;
-                *change.0.lock().expect("sticky change") = begun.ok();
+                *change
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = begun.ok();
             }
         })
     }
