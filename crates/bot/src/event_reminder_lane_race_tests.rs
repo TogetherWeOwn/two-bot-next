@@ -117,7 +117,7 @@ async fn audits(pool: &PgPool) -> Vec<(String, String)> {
 
 /// Wraps the real send lane and lets another request take it right after the
 /// reminder claim is saved and before the POST calls `admit`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct TakeLaneBeforePost {
     pool: PgPool,
     lane: PgSendAdmission,
