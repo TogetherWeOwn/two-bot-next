@@ -394,10 +394,25 @@ async fn onboarding_queue_interrupted_choice_retracts_its_routing_record() {
             slot.settled(&mut runner, 3).await,
             ("interrupted".into(), 1)
         );
-        assert_eq!(slot.sent(CONFIRMED), (1, 0));
+        assert_eq!(slot.sent(CONFIRMED), (1, 1));
+        let replies: Vec<String> = bench
+            .mock
+            .requests()
+            .into_iter()
+            .filter(|request| choice_in(&request.path, "/messages/@original") == Some(CONFIRMED))
+            .map(|request| String::from_utf8(request.body).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert!(
+            replies[0].contains("couldn't save your choice")
+                && replies[0].contains("choose again")
+                && !replies[0].contains("On it"),
+            "unexpected reply: {:?}",
+            replies[0]
+        );
         assert!(
             bench.recorded(EVENT_CHANNEL_ROUTED).await.is_empty(),
-            "interrupted without a reply"
+            "routing record must be retracted when interrupted"
         );
         runner.stop().await;
     })
