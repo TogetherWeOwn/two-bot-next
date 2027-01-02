@@ -3929,10 +3929,61 @@ async fn onboarding_queue(
                     let drain_began = Arc::clone(&signals.drain_began);
                     let drain_wake = Arc::clone(&signals.drain_wake);
                     feature_jobs.spawn(async move {
+                        const CUT_OFF_REPLY_MAX: std::time::Duration =
+                            std::time::Duration::from_secs(8);
+                        async fn answer_cut_off(
+                            runtime: &crate::onboarding::OnboardingRuntime,
+                            interaction: &twilight_model::application::interaction::Interaction,
+                            job_id: i64,
+                            may_have_changed: bool,
+                            drain_began: &DrainBegan,
+                            drain_wake: &tokio::sync::Notify,
+                        ) {
+                            let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let cancel = async {
+                                let timed_out = tokio::select! {
+                                    biased;
+                                    () = drain_over(drain_began, drain_wake) => false,
+                                    () = tokio::time::sleep(CUT_OFF_REPLY_MAX) => true,
+                                };
+                                // Never drop an admitted request after headers leave the wire, or
+                                // its AdmissionPermit stays unsettled until the 60 s lease expires.
+                                if dispatched.load(Ordering::Acquire) {
+                                    std::future::pending::<()>().await;
+                                }
+                                timed_out
+                            };
+                            let send = runtime.cut_off_interaction(
+                                interaction,
+                                may_have_changed,
+                                Arc::clone(&dispatched),
+                            );
+                            let result = tokio::select! {
+                                biased;
+                                timed_out = cancel => {
+                                    if timed_out {
+                                        warn!(
+                                            job_id,
+                                            "timed out before dispatching cut-off reply"
+                                        );
+                                    }
+                                    return;
+                                }
+                                result = send => result,
+                            };
+                            if let Err(error) = result {
+                                warn!(
+                                    job_id,
+                                    ?error,
+                                    "could not tell member their choice was cut off"
+                                );
+                            }
+                        }
                         let (_running, earlier) = turn.unzip();
+                        let mut live = live;
                         // Not part of the 90 s below: the earlier choice can take most of
                         // them, and running out of them stops the gateway.
-                        if let (Some(live), Some(earlier)) = (&live, earlier.flatten()) {
+                        if let (Some(live), Some(earlier)) = (live.as_mut(), earlier.flatten()) {
                             tokio::select! {
                                 biased;
                                 () = choice_cut_short(
@@ -3940,12 +3991,32 @@ async fn onboarding_queue(
                                     live.generation,
                                     &drain_began,
                                     &drain_wake,
-                                ) => return Ok((saved.id, true)),
+                                ) => {
+                                    // If the ack ticket is still empty, try best-effort without
+                                    // awaiting an unacked callback during connection loss; Discord
+                                    // returns 404 (Ok(false)) if no defer landed.
+                                    if drain_began.get().is_none()
+                                        && loss.generation.load(Ordering::Acquire) > live.generation
+                                        && !matches!(live.ticket.try_recv(), Ok(false))
+                                    {
+                                        answer_cut_off(
+                                            &runtime,
+                                            &live.interaction,
+                                            saved.id,
+                                            false,
+                                            &drain_began,
+                                            &drain_wake,
+                                        )
+                                        .await;
+                                    }
+                                    return Ok((saved.id, true));
+                                }
                                 _ = earlier => {}
                             }
                         }
                         let mut committed = None;
                         let reply_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let roles_touched = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let result =
                             tokio::time::timeout(std::time::Duration::from_secs(90), async {
                                 if let Some(live) = live {
@@ -3962,17 +4033,22 @@ async fn onboarding_queue(
                                             std::future::pending::<()>().await;
                                         }
                                     };
+                                    let mut ticket = live.ticket;
+                                    let mut confirmed = None;
                                     let outcome = tokio::select! {
                                         biased;
                                         () = cancelled => None,
                                         result = async {
-                                            if live.ticket.await.unwrap_or(false) {
+                                            let acked = (&mut ticket).await.unwrap_or(false);
+                                            confirmed = Some(acked);
+                                            if acked {
                                                 runtime
                                                     .handle_acknowledged_tracked(
                                                         &live.interaction,
                                                         saved.occurred_at_ms,
                                                         &mut committed,
                                                         Arc::clone(&reply_dispatched),
+                                                        Arc::clone(&roles_touched),
                                                     )
                                                     .await
                                                     .map(|()| true)
@@ -3986,6 +4062,25 @@ async fn onboarding_queue(
                                             if !reply_dispatched.load(Ordering::Acquire) {
                                                 if let Some(rows) = committed.take() {
                                                     runtime.retract_committed_picker(rows).await;
+                                                }
+                                                let ack =
+                                                    confirmed.or_else(|| ticket.try_recv().ok());
+                                                if drain_began.get().is_none()
+                                                    && loss.generation.load(Ordering::Acquire)
+                                                        > live.generation
+                                                    && ack != Some(false)
+                                                {
+                                                    let may_have_changed =
+                                                        roles_touched.load(Ordering::Acquire);
+                                                    answer_cut_off(
+                                                        &runtime,
+                                                        &live.interaction,
+                                                        saved.id,
+                                                        may_have_changed,
+                                                        &drain_began,
+                                                        &drain_wake,
+                                                    )
+                                                    .await;
                                                 }
                                             }
                                             return Ok(true);

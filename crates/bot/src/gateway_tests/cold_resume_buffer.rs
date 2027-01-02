@@ -62,7 +62,11 @@ enum Choice {
     /// Another process got it again. Discord refused the second
     /// acknowledgement, so the member is asked to choose again.
     AskedAgain,
-    /// A lost connection ended it before anything was recorded.
+    /// A lost connection ended it while the send lane was free; the member was
+    /// told it was not saved and to choose again.
+    CutOff,
+    /// A lost connection ended it while the send lane stayed held, so no answer
+    /// could leave.
     Cancelled,
 }
 
@@ -514,7 +518,9 @@ const CHANGED: &str = "declined";
 const SAVED: &str = "RSVP saved: going";
 const ROUTED: &str = "On it - head to <#10>.";
 const CHOOSE_AGAIN: &str = "Please open the menu and try again.";
-const REPLIES: [&str; 4] = [SAVED, ROUTED, CHOOSE_AGAIN, CHANGED];
+const CUT_OFF: &str =
+    "I couldn't save your choice because the connection changed. Please choose again.";
+const REPLIES: [&str; 5] = [SAVED, ROUTED, CHOOSE_AGAIN, CUT_OFF, CHANGED];
 
 /// The requests that answer a press, with its ID.
 fn answering(rest: &MockRest) -> Vec<(u64, RestRequest)> {
@@ -889,6 +895,7 @@ impl Down {
             let (acknowledged, reply) = match choice {
                 Choice::Routed => (1, Some(ROUTED)),
                 Choice::AskedAgain => (2, Some(CHOOSE_AGAIN)),
+                Choice::CutOff => (1, Some(CUT_OFF)),
                 Choice::Cancelled => (1, None),
             };
             let reply = reply.into_iter().collect();
@@ -1391,11 +1398,7 @@ async fn a_choice_takes_long(warm: bool, lost: bool, name: &str) {
             .change(|world| world.end = Some(End::Reconnect));
     }
     tokio::time::resume();
-    let end = if lost {
-        Choice::Cancelled
-    } else {
-        Choice::Routed
-    };
+    let end = if lost { Choice::CutOff } else { Choice::Routed };
     let choices = [(SLOW_CHOICE, end), (CHOICE, end)];
     down.finish_with(bot, &memory, 0..=0, &choices, name).await;
 }
@@ -2594,15 +2597,15 @@ async fn a_lost_connection_during_the_save_opens_one_new_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reconnect_request_during_the_save_opens_one_new_session() {
-    connection_ends_during_the_save(End::Reconnect, Choice::Cancelled, "reconnect").await;
+    connection_ends_during_the_save(End::Reconnect, Choice::CutOff, "reconnect").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_session_during_the_save_opens_one_new_session() {
-    connection_ends_during_the_save(End::TimedOut, Choice::Cancelled, "timed out").await;
+    connection_ends_during_the_save(End::TimedOut, Choice::CutOff, "timed out").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_session_during_the_save_opens_one_new_session() {
-    connection_ends_during_the_save(End::Invalid, Choice::Cancelled, "invalid").await;
+    connection_ends_during_the_save(End::Invalid, Choice::CutOff, "invalid").await;
 }

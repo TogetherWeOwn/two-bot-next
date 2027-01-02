@@ -704,6 +704,7 @@ impl OnboardingRuntime {
                 .reply_unconfirmed(
                     interaction,
                     &format!("{banner}\nI couldn't confirm this preview. Please try again. No delivery was attempted."),
+                    None,
                 )
                 .await;
         }
@@ -716,14 +717,61 @@ impl OnboardingRuntime {
                 .reply_unconfirmed(
                     interaction,
                     "Preview — roles not changed. I couldn't confirm this preview. No roles were changed. Please open the menu and try again.",
+                    None,
                 )
                 .await;
         }
         self.reply_unconfirmed(
             interaction,
             "I couldn't confirm this interaction. Your selection may already have been processed, so I won't apply it again. Please open the menu and try again.",
+            None,
         )
         .await
+    }
+
+    /// Tell a member whose choice was cut off by a lost connection that it was
+    /// not saved and they can choose again. Uses the unconfirmed edit path with
+    /// [`two_bot_discord::LanePolicy::Receipt`] so a callback that never landed
+    /// returns `Ok(false)` without retrying it, and a held send lane stops
+    /// waiting after the receipt budget. `dispatched` is marked once an
+    /// admitted attempt is about to leave on the wire so callers never drop an
+    /// in-flight request mid-wire.
+    pub async fn cut_off_interaction(
+        &self,
+        interaction: &Interaction,
+        may_have_changed: bool,
+        dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<bool, RuntimeError> {
+        if owns_welcome_preview(interaction) {
+            let banner = self.preview_banner();
+            return self
+                .reply_unconfirmed(
+                    interaction,
+                    &format!("{banner}\nI couldn't finish this preview because the connection changed. Please try again. No delivery was attempted."),
+                    Some(dispatched),
+                )
+                .await;
+        }
+        if matches!(
+            interaction.data.as_ref(),
+            Some(InteractionData::MessageComponent(data))
+                if data.custom_id == GAME_PREVIEW_SELECT_ID
+        ) {
+            return self
+                .reply_unconfirmed(
+                    interaction,
+                    "Preview — roles not changed. I couldn't finish this preview because the connection changed. No roles were changed. Please open the menu and try again.",
+                    Some(dispatched),
+                )
+                .await;
+        }
+        let content = if may_have_changed {
+            "I couldn't finish saving your choice because the connection changed. Some roles may already have changed, so please check them and choose again."
+        } else {
+            "I couldn't save your choice because the connection changed. Please choose again."
+        };
+        self.reply_unconfirmed(interaction, content, Some(dispatched))
+            .await
     }
 
     pub async fn handle_acknowledged(
@@ -737,6 +785,7 @@ impl OnboardingRuntime {
             now_ms,
             &mut committed,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
         .await
     }
@@ -747,16 +796,25 @@ impl OnboardingRuntime {
         now_ms: i64,
         committed: &mut Option<CommittedPickerRows>,
         reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        roles_touched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         let Some(interaction) = self.resolve_interaction(interaction) else {
             return Ok(());
         };
         let interaction = interaction.as_ref();
         if owns_welcome_preview(interaction) {
-            return self.welcome_preview(interaction, now_ms).await;
+            return self
+                .welcome_preview(interaction, now_ms, reply_dispatched)
+                .await;
         }
         if welcome_preview::is_preview_control(interaction) {
-            return self.reply(interaction, "This menu is a preview, not a delivery. No selection was applied. Use the newcomer menu for real selections.").await;
+            return self
+                .reply_recording(
+                    interaction,
+                    "This menu is a preview, not a delivery. No selection was applied. Use the newcomer menu for real selections.",
+                    reply_dispatched,
+                )
+                .await;
         }
         let occurred_at = two_bot_core::funnel::format_iso_millis(now_ms);
         let config = match self.config().await {
@@ -767,7 +825,11 @@ impl OnboardingRuntime {
                     "onboarding picker configuration unavailable after defer"
                 );
                 return self
-                    .reply(interaction, "I couldn't load the menu configuration. No selection was applied. Please open the menu and try again later.")
+                    .reply_recording(
+                        interaction,
+                        "I couldn't load the menu configuration. No selection was applied. Please open the menu and try again later.",
+                        reply_dispatched,
+                    )
                     .await;
             }
         };
@@ -777,6 +839,7 @@ impl OnboardingRuntime {
             &occurred_at,
             committed,
             reply_dispatched,
+            roles_touched,
         )
         .await
     }
@@ -933,6 +996,7 @@ impl OnboardingRuntime {
                     &interaction,
                     &occurred_at,
                     &mut committed,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 )
                 .await
@@ -1206,6 +1270,7 @@ impl OnboardingRuntime {
         at: &str,
         committed: &mut Option<CommittedPickerRows>,
         reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        roles_touched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         if component_id(interaction) == Some(START_BUTTON_ID) {
             return self
@@ -1247,7 +1312,11 @@ impl OnboardingRuntime {
         } = routed
         else {
             return self
-                .reply(interaction, "This menu is no longer enabled. No selection was applied. Please open the current menu and try again.")
+                .reply_recording(
+                    interaction,
+                    "This menu is no longer enabled. No selection was applied. Please open the current menu and try again.",
+                    reply_dispatched,
+                )
                 .await;
         };
         if !matches!(
@@ -1269,7 +1338,7 @@ impl OnboardingRuntime {
         if custom_id == GAME_PREVIEW_SELECT_ID {
             let keys: Vec<_> = values.iter().map(String::as_str).collect();
             return self
-                .preview_game_selection(config, interaction, &keys, user.id.get())
+                .preview_game_selection(config, interaction, &keys, user.id.get(), reply_dispatched)
                 .await;
         }
         let keys: Vec<_> = values.iter().map(String::as_str).collect();
@@ -1285,6 +1354,7 @@ impl OnboardingRuntime {
                     at,
                 },
                 committed,
+                roles_touched,
             ),
         )
         .await
@@ -1292,7 +1362,11 @@ impl OnboardingRuntime {
         // The answer may have to wait for the send lane, so it is not part of that limit.
         let (result, answer_failed) = match processed {
             Ok(selection) => match self
-                .reply_recording(interaction, &selection.reply, reply_dispatched)
+                .reply_recording(
+                    interaction,
+                    &selection.reply,
+                    std::sync::Arc::clone(&reply_dispatched),
+                )
                 .await
             {
                 Ok(()) => {
@@ -1338,6 +1412,7 @@ impl OnboardingRuntime {
                 // so do not wait for that.
                 return self
                     .executor
+                    .recording_dispatch(reply_dispatched)
                     .edit_interaction_response(
                         interaction.application_id.get(),
                         &interaction.token,
@@ -1347,7 +1422,9 @@ impl OnboardingRuntime {
                     .await
                     .map_err(|_| RuntimeError::Discord);
             }
-            return self.reply(interaction, content).await;
+            return self
+                .reply_recording(interaction, content, reply_dispatched)
+                .await;
         }
         if is_start_control(interaction) && matches!(result, Ok(true)) {
             two_bot_core::metrics::global().onboarding_start(true);
@@ -1408,9 +1485,10 @@ impl OnboardingRuntime {
         };
         let Some(kind) = kind else {
             return self
-                .reply(
+                .reply_recording(
                     interaction,
                     "I couldn't tell which picker to open. No selection was applied. Use /reopen again and choose `games` or `session`, then try again.",
+                    reply_dispatched,
                 )
                 .await;
         };
@@ -1424,27 +1502,33 @@ impl OnboardingRuntime {
                 PickerKind::Session => "session",
             };
             return self
-                .reply(
+                .reply_recording(
                     interaction,
                     &format!(
                         "The {label} picker isn't enabled right now. No selection was applied. Please try again once it is enabled."
                     ),
+                    reply_dispatched,
                 )
                 .await;
         }
         let member_roles: Vec<String> = match (from_start, kind) {
             (true, _) => match self.start_member_roles(user.id.get()).await {
                 Ok(roles) => roles,
-                Err(content) => return self.reply(interaction, content).await,
+                Err(content) => {
+                    return self
+                        .reply_recording(interaction, content, reply_dispatched)
+                        .await;
+                }
             },
             (false, PickerKind::Games) => {
                 match MemberAccess::load(&self.executor, config.guild_id, user.id.get()).await {
                     Ok(Some(access)) => access.role_ids,
                     Ok(None) | Err(_) => {
                         return self
-                            .reply(
+                            .reply_recording(
                                 interaction,
                                 "I couldn't load your current roles. No selection was applied. Please open the menu and try again.",
+                                reply_dispatched,
                             )
                             .await;
                     }
@@ -1483,6 +1567,7 @@ impl OnboardingRuntime {
         &self,
         selection: Selection<'_>,
         committed: &mut Option<CommittedPickerRows>,
+        roles_touched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<ProcessedSelection, RuntimeError> {
         let Selection {
             config,
@@ -1604,6 +1689,7 @@ impl OnboardingRuntime {
             .collect();
         let mut applied: Vec<(&str, bool)> = Vec::with_capacity(writes.len());
         for (index, (role, add)) in writes.iter().enumerate() {
+            roles_touched.store(true, std::sync::atomic::Ordering::Release);
             if let Err(error) = self.set_chosen_role(&guild, &member, role, *add).await {
                 // Re-read membership and guild roles on 404 so a role deleted
                 // after the initial read is treated like one already gone, while
@@ -1775,9 +1861,12 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         keys: &[&str],
         member_id: u64,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         if keys.len() > GAME_PICKS.len() {
-            return self.reply(interaction, PREVIEW_TOO_MANY_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_TOO_MANY_REPLY, reply_dispatched)
+                .await;
         }
         let mut seen = HashSet::new();
         let mut proposed: Vec<&str> = Vec::with_capacity(keys.len());
@@ -1790,13 +1879,17 @@ impl OnboardingRuntime {
             .iter()
             .any(|key| !GAME_PICKS.iter().any(|pick| pick.key == *key))
         {
-            return self.reply(interaction, PREVIEW_UNKNOWN_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_UNKNOWN_REPLY, reply_dispatched)
+                .await;
         }
         let held: Vec<String> =
             match MemberAccess::load(&self.executor, config.guild_id, member_id).await {
                 Ok(Some(access)) => access.role_ids,
                 Ok(None) | Err(_) => {
-                    return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                    return self
+                        .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                        .await;
                 }
             };
         let held_refs: Vec<&str> = held.iter().map(String::as_str).collect();
@@ -1807,11 +1900,15 @@ impl OnboardingRuntime {
         {
             Ok(Some(value)) => value,
             Ok(None) | Err(_) => {
-                return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                return self
+                    .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                    .await;
             }
         };
         let Some(roles) = roles_value.as_array() else {
-            return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                .await;
         };
         let mut catalog: HashMap<&str, (bool, i64)> = HashMap::with_capacity(roles.len());
         for role in roles {
@@ -1820,7 +1917,9 @@ impl OnboardingRuntime {
                 role.get("managed").and_then(serde_json::Value::as_bool),
                 role.get("position").and_then(serde_json::Value::as_i64),
             ) else {
-                return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                return self
+                    .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                    .await;
             };
             catalog.insert(id, (managed, position));
         }
@@ -1837,7 +1936,9 @@ impl OnboardingRuntime {
             .iter()
             .any(|role| !catalog.contains_key(*role))
         {
-            return self.reply(interaction, PREVIEW_CATALOG_CHANGED_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_CATALOG_CHANGED_REPLY, reply_dispatched)
+                .await;
         }
         let Some(outcome) = adjudicate_game_select(
             config.gates.mode,
@@ -1848,9 +1949,10 @@ impl OnboardingRuntime {
             false,
         ) else {
             return self
-                .reply(
+                .reply_recording(
                     interaction,
                     "The games preview isn't enabled right now. No selection was applied. Please try again once it is enabled.",
+                    reply_dispatched,
                 )
                 .await;
         };
@@ -1883,11 +1985,15 @@ impl OnboardingRuntime {
         let bot = match MemberAccess::load(&self.executor, config.guild_id, self.bot_id).await {
             Ok(Some(access)) => access,
             Ok(None) | Err(_) => {
-                return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                return self
+                    .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                    .await;
             }
         };
         if bot.permissions() & (PREVIEW_MANAGE_ROLES | PREVIEW_ADMINISTRATOR) == 0 {
-            return self.reply(interaction, PREVIEW_DISALLOWED_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_DISALLOWED_REPLY, reply_dispatched)
+                .await;
         }
         let mut highest: Option<i64> = None;
         for role_id in &bot.role_ids {
@@ -1896,27 +2002,44 @@ impl OnboardingRuntime {
                     highest = Some(highest.map_or(*position, |high| high.max(*position)));
                 }
                 None => {
-                    return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                    return self
+                        .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                        .await;
                 }
             }
         }
         let Some(highest) = highest else {
-            return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                .await;
         };
         for role in additions.iter().chain(removals.iter()) {
             match catalog.get(*role) {
                 Some((managed, position)) => {
                     if *managed || *position >= highest {
-                        return self.reply(interaction, PREVIEW_DISALLOWED_REPLY).await;
+                        return self
+                            .reply_recording(
+                                interaction,
+                                PREVIEW_DISALLOWED_REPLY,
+                                reply_dispatched,
+                            )
+                            .await;
                     }
                 }
                 None => {
-                    return self.reply(interaction, PREVIEW_CATALOG_CHANGED_REPLY).await;
+                    return self
+                        .reply_recording(
+                            interaction,
+                            PREVIEW_CATALOG_CHANGED_REPLY,
+                            reply_dispatched,
+                        )
+                        .await;
                 }
             }
         }
         let output = render_game_preview(&additions, &removals, &unchanged);
-        self.reply(interaction, &output).await
+        self.reply_recording(interaction, &output, reply_dispatched)
+            .await
     }
 
     /// Finish a game-picker role loop that failed partway with some roles
@@ -1972,18 +2095,6 @@ impl OnboardingRuntime {
         ))
     }
 
-    async fn reply(&self, interaction: &Interaction, content: &str) -> Result<(), RuntimeError> {
-        self.executor
-            .edit_interaction_response(
-                interaction.application_id.get(),
-                &interaction.token,
-                content,
-                two_bot_discord::LanePolicy::ReceiptUntil(Instant::now() + LANE_WAIT_MAX),
-            )
-            .await
-            .map_err(answer_error)
-    }
-
     async fn reply_recording(
         &self,
         interaction: &Interaction,
@@ -2002,38 +2113,25 @@ impl OnboardingRuntime {
             .map_err(answer_error)
     }
 
-    /// [`Self::reply`] without a confirmed acknowledgement. `false` if Discord never took
-    /// it, so that no reply can reach the member. It does not wait out a held lane: most
-    /// often the acknowledgement itself holds it.
+    /// Edit an interaction response without a confirmed acknowledgement. `false` if Discord
+    /// never took it, so that no reply can reach the member. It does not wait out a held
+    /// lane: most often the acknowledgement itself holds it.
     async fn reply_unconfirmed(
         &self,
         interaction: &Interaction,
         content: &str,
+        dispatched: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<bool, RuntimeError> {
-        self.executor
+        let executor = match dispatched {
+            Some(flag) => self.executor.recording_dispatch(flag),
+            None => self.executor.clone(),
+        };
+        executor
             .edit_unconfirmed_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 content,
                 two_bot_discord::LanePolicy::Receipt,
-            )
-            .await
-            .map_err(answer_error)
-    }
-
-    async fn reply_with_menu(
-        &self,
-        interaction: &Interaction,
-        content: &str,
-        components: &[twilight_model::channel::message::Component],
-    ) -> Result<(), RuntimeError> {
-        self.executor
-            .edit_interaction_response_with_components(
-                interaction.application_id.get(),
-                &interaction.token,
-                content,
-                components,
-                two_bot_discord::LanePolicy::ReceiptUntil(Instant::now() + LANE_WAIT_MAX),
             )
             .await
             .map_err(answer_error)
