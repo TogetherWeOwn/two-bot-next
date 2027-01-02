@@ -902,7 +902,7 @@ async fn a_worker_that_knows_less_does_not_make_the_search_start_again() {
 #[tokio::test]
 async fn a_long_search_does_not_slow_down_the_repair() {
     let id = "lfg-97974";
-    for (by_the_sweep, edits_at) in [(true, [11, 12, 22]), (false, [2, 12, 32])] {
+    for (by_the_sweep, edits_at) in [(true, [11, 21, 41]), (false, [2, 12, 32])] {
         let f = Fixture::with_history(503, json!([])).await;
         f.seed(&post(id, None, OLD)).await;
         for minute in [0, 1] {

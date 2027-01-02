@@ -204,6 +204,35 @@ async fn sweep_stops_editing_after_old_message_429_and_unrelated_send_succeeds()
         "stop issuing more edits in the same tick after a 429"
     );
 
+    let (failed_pending, failed_attempts, failed_next_at): (bool, i32, Option<OffsetDateTime>) =
+        sqlx::query_as(
+            "SELECT close_refresh_pending, close_refresh_attempts, close_refresh_next_at \
+             FROM lfg_posts WHERE guild_id = $1 AND id = 'old-01'",
+        )
+        .bind(GUILD)
+        .fetch_one(db.pool())
+        .await
+        .expect("failed post state");
+    assert!(failed_pending);
+    assert_eq!(failed_attempts, 1);
+    assert!(
+        failed_next_at.is_some_and(|due| due > clock()),
+        "retryable 429 in refresh_swept must defer the post instead of starving later repairs"
+    );
+
+    let unattempted_deferred: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM lfg_posts \
+         WHERE guild_id = $1 AND id <> 'old-01' AND close_refresh_next_at IS NOT NULL",
+    )
+    .bind(GUILD)
+    .fetch_one(db.pool())
+    .await
+    .expect("unattempted count");
+    assert_eq!(
+        unattempted_deferred, 0,
+        "posts skipped after the 429 stay eligible for the next tick"
+    );
+
     let sent = executor
         .post_message(CHANNEL, "unrelated send", None, LanePolicy::FailFast)
         .await;

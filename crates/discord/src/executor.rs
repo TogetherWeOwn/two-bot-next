@@ -5817,7 +5817,13 @@ fn is_message_edit_request(request: &Request) -> bool {
         return false;
     }
     let path = request.path().split('?').next().unwrap_or(request.path());
-    let mut parts = path.trim_start_matches('/').split('/');
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let mut parts = path.split('/');
+    let is_snowflake = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && part.parse::<u64>().is_ok_and(|id| id != 0)
+    };
     matches!(
         (
             parts.next(),
@@ -5827,7 +5833,7 @@ fn is_message_edit_request(request: &Request) -> bool {
             parts.next()
         ),
         (Some("channels"), Some(channel), Some("messages"), Some(message), None)
-            if !channel.is_empty() && !message.is_empty()
+            if is_snowflake(channel) && is_snowflake(message)
     )
 }
 
@@ -6708,6 +6714,12 @@ mod tests {
             (Method::Patch, "channels/4444"),
             (Method::Patch, "channels/4444/messages/5001/threads"),
             (Method::Patch, "channels//messages/5001"),
+            (Method::Patch, "channels/abc/messages/xyz"),
+            (Method::Patch, "channels/4444/messages/5001#frag"),
+            (Method::Patch, "channels/4444/messages/5001%2Freactions"),
+            (Method::Patch, "//channels/4444/messages/5001"),
+            (Method::Patch, "channels/0/messages/5001"),
+            (Method::Patch, "channels/4444/messages/0"),
             (Method::Patch, "webhooks/1/tok/messages/@original"),
         ] {
             let req = RequestBuilder::raw(method, path.to_owned())

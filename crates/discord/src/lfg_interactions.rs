@@ -1037,7 +1037,7 @@ impl LfgInteractions {
             guard.commit().await?;
             return Ok(false);
         }
-        self.refresh_swept(executor, guild_id, id, row_now, edits_left)
+        self.refresh_swept(executor, guild_id, id, now, row_now, edits_left)
             .await?;
         guard.commit().await?;
         Ok(true)
@@ -1153,12 +1153,14 @@ impl LfgInteractions {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn refresh_swept(
         &self,
         executor: &ActionExecutor,
         guild_id: &str,
         id: &str,
         now: time::OffsetDateTime,
+        row_now: time::OffsetDateTime,
         edits_left: &mut usize,
     ) -> Result<(), LfgError> {
         let Some(post) = store::get_lfg(&self.pool, guild_id, id).await? else {
@@ -1189,7 +1191,8 @@ impl LfgInteractions {
             }
             CloseRefreshEdit::UnknownMessage => {
                 if post.status == LfgStatus::Open {
-                    store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(now)).await?;
+                    store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(row_now))
+                        .await?;
                 }
                 store::clear_lfg_close_refresh(&self.pool, guild_id, id).await?;
                 tracing::info!(
@@ -1206,6 +1209,35 @@ impl LfgInteractions {
                 }
                 if post.status == LfgStatus::Open {
                     store::arm_open_lfg_refresh(&self.pool, guild_id, id).await?;
+                }
+                if !(post.status == LfgStatus::Open && error.is_admission_blocked()) {
+                    let attempts = store::get_lfg_close_refresh(&self.pool, guild_id, id)
+                        .await?
+                        .map(|state| state.attempts)
+                        .unwrap_or(0);
+                    match repair_failure_action(attempts, &error) {
+                        RepairFailureAction::Stop { attempts } => {
+                            store::clear_lfg_close_refresh(&self.pool, guild_id, id).await?;
+                            tracing::warn!(
+                                outcome = "settled_refused",
+                                error_class = error.cause(),
+                                attempts,
+                                post_id = %id,
+                                "lfg message repair stopped after repeated 403 refusals"
+                            );
+                            return Ok(());
+                        }
+                        RepairFailureAction::Defer { attempts, delay } => {
+                            store::defer_lfg_close_refresh(
+                                &self.pool,
+                                guild_id,
+                                id,
+                                attempts,
+                                now.saturating_add(delay),
+                            )
+                            .await?;
+                        }
+                    }
                 }
                 Err(LfgError::Discord(error))
             }
