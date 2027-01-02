@@ -127,7 +127,9 @@ fn process(db: &TestDatabase, discord: &MockRest, case: &str) -> ActionExecutor 
 }
 
 async fn next_call(rest: &ActionExecutor) -> Result<(), DiscordError> {
-    rest.post_message("900", "next", None).await.map(|_| ())
+    rest.post_message("900", "next", None, two_bot_discord::LanePolicy::FailFast)
+        .await
+        .map(|_| ())
 }
 
 fn refused(result: &Result<(), DiscordError>) -> bool {
@@ -231,7 +233,12 @@ async fn a_reply_that_was_never_acknowledged_lets_the_next_call_go_out() {
     let unknown = ScriptedResponse::json(404, json!({"code": 10015}));
     let discord = discord(move |_| unknown.clone()).await;
     let edited = process(&db, &discord, "never-acknowledged")
-        .edit_unconfirmed_interaction_response_with_blocked_retry(APPLICATION, "made-up", "again")
+        .edit_unconfirmed_interaction_response(
+            APPLICATION,
+            "made-up",
+            "again",
+            two_bot_discord::LanePolicy::Receipt,
+        )
         .await;
     assert_eq!(edited, Ok(false));
     next_call(&process(&db, &discord, "never-acknowledged"))
@@ -316,22 +323,34 @@ async fn a_late_callback_is_confirmed_and_frees_the_lane() {
     let held = lane.admit().await.expect("an open lane");
     let free = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        held.complete(None).await.expect("free the lane");
+        held.finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .expect("free the lane");
     });
     let response = InteractionResponse {
         kind: InteractionResponseType::DeferredChannelMessageWithSource,
         data: None,
     };
     let received = tokio::time::Instant::now() + Duration::from_millis(500) - budget;
-    rest.answer_interaction_since_receipt(5, "made-up", &response, received)
-        .await
-        .expect("confirmed after the budget");
+    rest.answer_interaction(
+        5,
+        "made-up",
+        &response,
+        two_bot_discord::LanePolicy::InteractionCallbackSince(received),
+    )
+    .await
+    .expect("confirmed after the budget");
     free.await.unwrap();
     next_call(&rest).await.expect("the lane is free");
 
     let expired = tokio::time::Instant::now() - budget;
     let late = rest
-        .answer_interaction_since_receipt(5, "made-up", &response, expired)
+        .answer_interaction(
+            5,
+            "made-up",
+            &response,
+            two_bot_discord::LanePolicy::InteractionCallbackSince(expired),
+        )
         .await;
     assert!(late.is_err());
     assert_eq!(replies_sent(&discord), 1, "no callback starts too late");
@@ -358,7 +377,9 @@ async fn a_role_change_waits_for_the_lane_only_when_asked() {
             .expect("an open lane");
         let free = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            held.complete(None).await.expect("free the lane");
+            held.finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("free the lane");
         });
         let started = tokio::time::Instant::now();
         let rest = if waits {
@@ -429,7 +450,9 @@ async fn assert_refused_at_once(
     label: &str,
 ) -> Option<String> {
     let began = Instant::now();
-    let outcome = rest.fetch_ticket_channel("4444").await;
+    let outcome = rest
+        .fetch_ticket_channel("4444", two_bot_discord::LanePolicy::FailFast)
+        .await;
     let took = began.elapsed();
     if matches!(&outcome, Err(error) if error.is_admission_blocked()) && took < limit {
         None
@@ -472,16 +495,22 @@ async fn a_refused_reply_gives_up_its_lookup_turn_under_a_rate_limit() {
                         .await
                 }
                 2 => {
-                    bot.edit_interaction_response_with_blocked_retry(
+                    bot.edit_interaction_response(
                         APPLICATION,
                         &reply_token,
                         "done",
+                        two_bot_discord::LanePolicy::Receipt,
                     )
                     .await
                 }
                 _ => {
-                    bot.edit_interaction_response(APPLICATION, &reply_token, "done")
-                        .await
+                    bot.edit_interaction_response(
+                        APPLICATION,
+                        &reply_token,
+                        "done",
+                        two_bot_discord::LanePolicy::FailFast,
+                    )
+                    .await
                 }
             };
         }));
@@ -541,8 +570,13 @@ async fn a_refused_reply_gives_up_its_lookup_turn_behind_another_process() {
     let reply = tokio::spawn({
         let bot = bot.clone();
         async move {
-            bot.edit_interaction_response(APPLICATION, "turn-other-proc", "done")
-                .await
+            bot.edit_interaction_response(
+                APPLICATION,
+                "turn-other-proc",
+                "done",
+                two_bot_discord::LanePolicy::FailFast,
+            )
+            .await
         }
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -583,16 +617,26 @@ async fn a_sent_once_reply_still_succeeds_after_giving_up_its_lookup_turn() {
     let r0 = tokio::spawn({
         let bot = bot.clone();
         async move {
-            bot.edit_interaction_response(APPLICATION, "overtake", "done")
-                .await
+            bot.edit_interaction_response(
+                APPLICATION,
+                "overtake",
+                "done",
+                two_bot_discord::LanePolicy::FailFast,
+            )
+            .await
         }
     });
     wait_for_path(&discord, "overtake").await;
     let r1 = tokio::spawn({
         let bot = bot.clone();
         async move {
-            bot.edit_interaction_response(APPLICATION, "waiting", "done")
-                .await
+            bot.edit_interaction_response(
+                APPLICATION,
+                "waiting",
+                "done",
+                two_bot_discord::LanePolicy::FailFast,
+            )
+            .await
         }
     });
     tokio::time::sleep(Duration::from_millis(50)).await;

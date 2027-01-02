@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use two_bot_core::send_admission::AdmissionError;
 use two_bot_core::sticky::{store, ClaimGrant};
 
-use crate::executor::{ActionExecutor, DiscordError, BLOCKED_RETRY_SLEEP_MS};
+use crate::executor::{ActionExecutor, DiscordError};
 use crate::ratelimit_guard::GuardError;
 
 /// How long a sticky that was refused before waits for the send lane, ms. Long enough to
@@ -191,8 +191,8 @@ impl ActionExecutor {
         })
     }
 
-    /// Post a sticky under its claim, and wait for a busy send lane like
-    /// [`Self::post_message_with_blocked_retry`]. The lane reports only refusals here,
+    /// Post a sticky under its claim, waiting for a busy send lane under
+    /// [`crate::LanePolicy::Receipt`]. The lane reports only refusals here,
     /// so each of its named errors means the request never left.
     pub async fn post_sticky(
         &self,
@@ -201,7 +201,7 @@ impl ActionExecutor {
         nonce: u64,
         claim_token: &str,
     ) -> Result<String, FailedPost> {
-        self.post_message_with_blocked_retry(channel_id, content, Some(nonce))
+        self.post_message(channel_id, content, Some(nonce), crate::LanePolicy::Receipt)
             .await
             .map_err(|error| failed_sticky(error, claim_token))
     }
@@ -215,10 +215,12 @@ impl ActionExecutor {
         nonce: u64,
         claim_token: &str,
     ) -> Result<String, FailedPost> {
-        self.retry_admission_blocked_before(
-            Instant::now() + Duration::from_millis(REFUSED_STICKY_WAIT_MS),
-            Duration::from_millis(BLOCKED_RETRY_SLEEP_MS),
-            |_| self.post_message(channel_id, content, Some(nonce)),
+        let deadline = Instant::now() + Duration::from_millis(REFUSED_STICKY_WAIT_MS);
+        self.post_message(
+            channel_id,
+            content,
+            Some(nonce),
+            crate::LanePolicy::ReceiptUntil(deadline),
         )
         .await
         .map_err(|error| failed_sticky(error, claim_token))
@@ -252,9 +254,12 @@ impl ActionExecutor {
         message_id: &str,
         reason: &str,
     ) -> Result<GoneSticky, DiscordError> {
-        self.retry_admission_blocked(|_| {
-            self.delete_message_with_absence_receipt(channel_id, message_id, reason)
-        })
+        self.delete_message_with_absence_receipt(
+            channel_id,
+            message_id,
+            reason,
+            crate::LanePolicy::Receipt,
+        )
         .await?;
         Ok(GoneSticky {
             channel_id: channel_id.to_owned(),

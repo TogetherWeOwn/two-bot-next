@@ -27,7 +27,8 @@ use twilight_model::{
 };
 use two_bot_core::internal_actions::{is_snowflake, validate_announcement, ErrorCode};
 use two_bot_core::send_admission::{
-    is_loopback_http, AdmissionError, SendAdmission, SendCooldown, TokenKey,
+    is_loopback_http, run_in_lane, AdmissionError, LaneOutcome, SendAdmission, SendCooldown,
+    TokenKey,
 };
 
 mod governor;
@@ -409,38 +410,46 @@ impl AnnouncementExecutor {
         }
 
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let permit = match &self.admission {
-            Some(admission) => match tokio::time::timeout_at(deadline, admission.admit()).await {
-                Ok(Ok(permit)) => Some(permit),
-                refused => {
-                    if matches!(refused, Ok(Err(AdmissionError::Blocked))) {
-                        two_bot_core::metrics::global().send_admission_blocked("channel_write");
+        match &self.admission {
+            Some(admission) => {
+                match run_in_lane(admission.as_ref(), Some(deadline), || async {
+                    let outcome = self.post_admitted(outbound, channel_id, deadline).await;
+                    let lane_outcome = match outcome {
+                        ExecutionOutcome::Posted(_) => LaneOutcome::Sent,
+                        ExecutionOutcome::NoEffect(_) => LaneOutcome::Refused(None),
+                        ExecutionOutcome::RateLimited(cooldown) => {
+                            LaneOutcome::Refused(Some(match cooldown.retry_after_ms {
+                                Some(ms) => SendCooldown::FiniteMs(ms),
+                                None => SendCooldown::Indefinite,
+                            }))
+                        }
+                        ExecutionOutcome::Unknown(_) => LaneOutcome::Unknown,
+                    };
+                    (outcome, lane_outcome)
+                })
+                .await
+                {
+                    Ok((outcome, settled)) => {
+                        if settled.is_err() {
+                            tracing::warn!(
+                                "internal-action admission completion unavailable; lane held"
+                            );
+                        }
+                        outcome
                     }
-                    return ExecutionOutcome::NoEffect(Refusal::SendAdmissionBlocked);
+                    Err(error) => {
+                        if matches!(error, AdmissionError::Blocked) {
+                            two_bot_core::metrics::global().send_admission_blocked("channel_write");
+                        }
+                        ExecutionOutcome::NoEffect(Refusal::SendAdmissionBlocked)
+                    }
                 }
-            },
-            None if is_loopback_http(&self.api_origin) => None,
-            None => return ExecutionOutcome::NoEffect(Refusal::LocalConfiguration),
-        };
-        let outcome = self.post_admitted(outbound, channel_id, deadline).await;
-        if let Some(permit) = permit {
-            let cooldown = match outcome {
-                ExecutionOutcome::RateLimited(cooldown) => Some(match cooldown.retry_after_ms {
-                    Some(ms) => SendCooldown::FiniteMs(ms),
-                    None => SendCooldown::Indefinite,
-                }),
-                _ => None,
-            };
-            if !matches!(outcome, ExecutionOutcome::Unknown(_))
-                && !matches!(
-                    tokio::time::timeout_at(deadline, permit.complete(cooldown)).await,
-                    Ok(Ok(()))
-                )
-            {
-                tracing::warn!("internal-action admission completion unavailable; lane held");
             }
+            None if is_loopback_http(&self.api_origin) => {
+                self.post_admitted(outbound, channel_id, deadline).await
+            }
+            None => ExecutionOutcome::NoEffect(Refusal::LocalConfiguration),
         }
-        outcome
     }
 
     async fn post_admitted(

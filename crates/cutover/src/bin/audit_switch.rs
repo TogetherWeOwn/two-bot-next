@@ -151,7 +151,11 @@ async fn run() -> i32 {
         eprintln!("TWO_DATABASE_URL is required.");
         std::process::exit(2);
     }
-    if let Err(error) = guarded_target(&url, false) {
+    if let Err(error) = guarded_target(
+        &url,
+        false,
+        two_bot_core::database_tls::TlsPolicy::LocalOnly,
+    ) {
         eprintln!("refusing database target (agent-testdb test databases only): {error}");
         std::process::exit(2);
     }

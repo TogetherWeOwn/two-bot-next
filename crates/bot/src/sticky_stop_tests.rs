@@ -100,7 +100,10 @@ async fn moves_after_a_stop(wait: Wait, stop: Stop, next: Next) {
     if let Some(other_call) = other_call {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(world.posts().len(), 0, "{story}");
-        other_call.complete(None).await.unwrap();
+        other_call
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .unwrap();
     }
     world
         .wait_for_up_to(expected, Duration::from_secs(30))
@@ -141,7 +144,10 @@ async fn a_stop_during_the_first_try_leaves_the_sticky_open() {
     assert!(!lock(world.pool()).await.unwrap().0);
     world.replace_bot();
     assert_eq!(world.say().await, ActivityOutcome::Held);
-    other_call.complete(None).await.unwrap();
+    other_call
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     let expected = ["chat", "chat", "rules"];
     world
         .wait_for_up_to(&expected, Duration::from_secs(30))
@@ -152,7 +158,12 @@ async fn a_stop_during_the_first_try_leaves_the_sticky_open() {
 /// #1572: once the request may have left, only an administrator opens the sticky.
 #[tokio::test]
 async fn a_stop_after_the_request_left_still_locks_the_sticky() {
-    let mut world = World::new([rate_limited(1.0)]).await;
+    // Keep the second POST in flight long enough to stop the bot reliably under CI load.
+    let mut world = World::new([
+        rate_limited(1.0),
+        crate::discord_test_common::ScriptedResponse::status(500).delayed(Duration::from_secs(2)),
+    ])
+    .await;
     world.say_when_due().await;
     let sent = async {
         while world.posts().len() < 2 {
@@ -171,7 +182,7 @@ async fn a_stop_after_the_request_left_still_locks_the_sticky() {
         .unwrap();
     world.restart().await;
     assert_eq!(world.say().await, ActivityOutcome::Held);
-    world.end(&["rules", "chat", "rules", "chat"], 2).await;
+    world.end(&["rules", "chat", "chat"], 2).await;
 }
 
 /// Two processes wait for the lane with the same repost. The second one took the claim, because
@@ -195,7 +206,10 @@ async fn two_processes_that_wait_for_the_lane_post_one_copy() {
                 while lock(world.pool()).await == first {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                other_call.complete(None).await.unwrap();
+                other_call
+                    .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                    .await
+                    .unwrap();
             };
             tokio::join!(other.on_message(&chat), give_the_lane).0
         };

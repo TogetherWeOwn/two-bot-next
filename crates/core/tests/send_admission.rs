@@ -3,7 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 use two_bot_core::send_admission::{
-    AdmissionError, PgSendAdmission, SendAdmission, SendCooldown, IN_FLIGHT_LEASE_MS,
+    AdmissionError, LaneOutcome, PgSendAdmission, SendAdmission, SendCooldown, IN_FLIGHT_LEASE_MS,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -57,7 +57,7 @@ async fn cross_pool_atomic_admission_and_restart_do_not_expire_claims() {
         .admit()
         .await
         .unwrap()
-        .complete(None)
+        .finish(LaneOutcome::Sent)
         .await
         .unwrap();
     let occupied: i64 =
@@ -94,7 +94,9 @@ async fn cancellation_and_storage_failure_leave_lane_occupied() {
     let permit = gate.admit().await.unwrap();
     separate.close().await;
     assert_eq!(
-        permit.complete(Some(SendCooldown::Indefinite)).await,
+        permit
+            .finish(LaneOutcome::Refused(Some(SendCooldown::Indefinite)))
+            .await,
         Err(AdmissionError::Storage)
     );
     assert!(matches!(gate.admit().await, Err(AdmissionError::Storage)));
@@ -113,7 +115,10 @@ async fn completion_outage_then_next_boot_proceeds() {
     let first = PgSendAdmission::new(outage.clone(), "fixture-token").unwrap();
     let permit = first.admit().await.unwrap();
     outage.close().await;
-    assert_eq!(permit.complete(None).await, Err(AdmissionError::Storage));
+    assert_eq!(
+        permit.finish(LaneOutcome::Sent).await,
+        Err(AdmissionError::Storage)
+    );
     let reboot = PgSendAdmission::new(db.pool().clone(), "fixture-token").unwrap();
     assert!(matches!(reboot.admit().await, Err(AdmissionError::Blocked)));
     sqlx::query(
@@ -125,8 +130,20 @@ async fn completion_outage_then_next_boot_proceeds() {
     .execute(db.pool())
     .await
     .unwrap();
-    reboot.admit().await.unwrap().complete(None).await.unwrap();
-    reboot.admit().await.unwrap().complete(None).await.unwrap();
+    reboot
+        .admit()
+        .await
+        .unwrap()
+        .finish(LaneOutcome::Sent)
+        .await
+        .unwrap();
+    reboot
+        .admit()
+        .await
+        .unwrap()
+        .finish(LaneOutcome::Sent)
+        .await
+        .unwrap();
     db.close().await.unwrap();
 }
 
@@ -150,12 +167,12 @@ async fn lease_backfill_fences_legacy_held_lane() {
         fenced_next.admit().await,
         Err(AdmissionError::Blocked)
     ));
-    fenced_permit.complete(None).await.unwrap();
+    fenced_permit.finish(LaneOutcome::Sent).await.unwrap();
     fenced_next
         .admit()
         .await
         .unwrap()
-        .complete(None)
+        .finish(LaneOutcome::Sent)
         .await
         .unwrap();
     let hazard = PgSendAdmission::new(db.pool().clone(), "hazard-token").unwrap();
@@ -169,7 +186,7 @@ async fn lease_backfill_fences_legacy_held_lane() {
         .admit()
         .await
         .unwrap()
-        .complete(None)
+        .finish(LaneOutcome::Sent)
         .await
         .unwrap();
     drop(hazard_permit);
@@ -190,7 +207,12 @@ async fn a_check_admits_what_a_claim_would_and_writes_nothing() {
         .await
         .unwrap();
     assert_eq!(rows, 0);
-    gate.admit().await.unwrap().complete(None).await.unwrap();
+    gate.admit()
+        .await
+        .unwrap()
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
 
     let taken = |ms: i64| format!("in_flight = TRUE, in_flight_since_ms = {NOW} - {ms}");
     let (fresh, dead) = (taken(IN_FLIGHT_LEASE_MS - 5_000), taken(IN_FLIGHT_LEASE_MS));
@@ -236,7 +258,10 @@ async fn a_check_admits_what_a_claim_would_and_writes_nothing() {
         match checked {
             Ok(permit) => {
                 assert!(free, "{what}");
-                permit.complete(None).await.unwrap();
+                permit
+                    .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                    .await
+                    .unwrap();
             }
             Err(error) => assert_eq!((free, error), (false, AdmissionError::Blocked), "{what}"),
         }
@@ -277,7 +302,12 @@ async fn a_limit_that_is_not_saved_holds_this_process_until_it_ends() {
     let limited = tokio::time::Instant::now();
     let limit = Duration::from_millis(1_500);
     let cooldown = SendCooldown::FiniteMs(limit.as_millis() as u64);
-    permit.complete(Some(cooldown)).await.unwrap();
+    permit
+        .finish(two_bot_core::send_admission::LaneOutcome::Refused(Some(
+            cooldown,
+        )))
+        .await
+        .unwrap();
 
     let same = PgSendAdmission::new(db.pool().clone(), "Bot fixture-token").unwrap();
     assert!(matches!(same.admit().await, Err(AdmissionError::Blocked)));

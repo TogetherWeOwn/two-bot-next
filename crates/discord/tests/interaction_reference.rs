@@ -58,12 +58,23 @@ async fn router_followups_and_embed_edits_are_sanitized_and_decorated() {
         exec.execute_reply_operation(5555, INTERACTION_ID, token, followup)
             .await
             .unwrap();
-        exec.edit_interaction_response_embed_with_blocked_retry(5555, token, &embed)
-            .await
-            .unwrap();
-        exec.edit_interaction_response_with_components(5555, token, "Board", &[])
-            .await
-            .unwrap();
+        exec.edit_interaction_response_embed(
+            5555,
+            token,
+            &embed,
+            two_bot_discord::LanePolicy::Receipt,
+        )
+        .await
+        .unwrap();
+        exec.edit_interaction_response_with_components(
+            5555,
+            token,
+            "Board",
+            &[],
+            two_bot_discord::LanePolicy::FailFast,
+        )
+        .await
+        .unwrap();
     })
     .await;
     let contents: Vec<String> = mock

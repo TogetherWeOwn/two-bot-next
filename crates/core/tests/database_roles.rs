@@ -133,7 +133,7 @@ async fn runtime_role_pool(pool: &PgPool, role: &str) -> Result<PgPool, sqlx::Er
 
 async fn admission_as_runtime(pool: &PgPool, role: &str) -> Result<(), sqlx::Error> {
     use two_bot_core::send_admission::{
-        AdmissionError, PgSendAdmission, SendAdmission, SendCooldown,
+        AdmissionError, LaneOutcome, PgSendAdmission, SendAdmission, SendCooldown,
     };
 
     let runtime = runtime_role_pool(pool, role).await?;
@@ -144,13 +144,13 @@ async fn admission_as_runtime(pool: &PgPool, role: &str) -> Result<(), sqlx::Err
         gate.admit()
             .await
             .map_err(error)?
-            .complete(None)
+            .finish(LaneOutcome::Sent)
             .await
             .map_err(error)?;
         gate.admit()
             .await
             .map_err(error)?
-            .complete(Some(SendCooldown::Indefinite))
+            .finish(LaneOutcome::Refused(Some(SendCooldown::Indefinite)))
             .await
             .map_err(error)?;
         gate.extend(SendCooldown::FiniteMs(1))

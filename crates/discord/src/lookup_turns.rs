@@ -21,34 +21,12 @@ use tokio::{
     sync::OwnedMutexGuard,
     time::{sleep, timeout, timeout_at, Instant},
 };
-use two_bot_core::send_admission::{
-    AdmissionError, AdmissionFuture, AdmissionPermit, SendCompletion, SendCooldown,
-};
+use two_bot_core::send_admission::AdmissionError;
 
-use crate::{
-    executor::{RawResponse, BLOCKED_RETRY_SLEEP_MS},
-    DiscordError,
-};
-
-type Sent<T = bool> = Result<(RawResponse, T), DiscordError>;
+use crate::{lane::BLOCKED_RETRY_SLEEP_MS, DiscordError};
 
 /// Ends when it is dropped.
 pub(crate) type Turn = OwnedMutexGuard<()>;
-
-/// An answer that still has the lane has the turn too, until it gives the lane back.
-struct InTurn(AdmissionPermit, Turn);
-
-impl SendCompletion for InTurn {
-    fn complete(
-        self: Box<Self>,
-        cooldown: Option<SendCooldown>,
-    ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
-        Box::pin(async move {
-            let Self(permit, _turn) = *self;
-            permit.complete(cooldown).await
-        })
-    }
-}
 
 #[derive(Debug, Default)]
 pub(crate) struct LookupTurns {
@@ -107,19 +85,25 @@ impl LookupTurns {
     }
 
     /// Any other call. If a lookup kept it from the lane, it waits up to `wait` for its turn.
-    pub(crate) async fn call<F, T>(&self, wait: Duration, attempt: impl Fn() -> F) -> Sent<T>
+    /// Because settlement runs inside `attempt`, holding `_turn` across `attempt` keeps the
+    /// turn until the send lane has been given back.
+    pub(crate) async fn call<T, F>(
+        &self,
+        wait: Duration,
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<T, DiscordError>
     where
-        F: Future<Output = Sent<T>>,
+        F: Future<Output = Result<T, DiscordError>>,
     {
         let ended = self.ended.load(Ordering::SeqCst);
         let sent = attempt().await;
         if !refused(&sent) || !self.lookup_since(ended) {
             return sent;
         }
-        let Some(turn) = self.take(wait).await else {
+        let Some(_turn) = self.take(wait).await else {
             return sent;
         };
-        in_turn(attempt().await, turn)
+        attempt().await
     }
 
     /// A reply to an interaction. It takes the lane from a lookup, so something else has
@@ -127,10 +111,15 @@ impl LookupTurns {
     /// also queues for its turn so no waiting call cuts ahead of it when the lookup ends. If
     /// it is still refused once it holds the turn, the lookup has ended: it gives the turn
     /// back at once so later calls do not wait for it, and keeps trying without the turn for
-    /// the rest of `wait`.
-    pub(crate) async fn reply<F>(&self, wait: Duration, attempt: impl Fn() -> F) -> Sent
+    /// the rest of `wait`. Because settlement runs inside `attempt`, holding `turn` across
+    /// `attempt` keeps the turn until the send lane has been given back.
+    pub(crate) async fn reply<T, F>(
+        &self,
+        wait: Duration,
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<T, DiscordError>
     where
-        F: Future<Output = Sent>,
+        F: Future<Output = Result<T, DiscordError>>,
     {
         let pause = Duration::from_millis(BLOCKED_RETRY_SLEEP_MS);
         let ended = self.ended.load(Ordering::SeqCst);
@@ -162,11 +151,9 @@ impl LookupTurns {
             }
             sent = attempt().await;
             if !refused(&sent) {
-                return match turn {
-                    Some(turn) => in_turn(sent, turn),
-                    None => sent,
-                };
+                return sent;
             }
+            drop(turn);
         }
     }
 
@@ -176,16 +163,6 @@ impl LookupTurns {
     }
 }
 
-fn refused<T>(sent: &Sent<T>) -> bool {
+fn refused<T>(sent: &Result<T, DiscordError>) -> bool {
     matches!(sent, Err(error) if error.is_admission_blocked())
-}
-
-/// Keep the turn until the answer has given the lane back.
-fn in_turn<T>(mut sent: Sent<T>, turn: Turn) -> Sent<T> {
-    if let Ok((response, _)) = &mut sent {
-        let permit = response.completion.take();
-        response.completion =
-            permit.map(|permit| AdmissionPermit::new(Box::new(InTurn(permit, turn))));
-    }
-    sent
 }

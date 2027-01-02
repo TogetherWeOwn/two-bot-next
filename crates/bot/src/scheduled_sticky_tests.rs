@@ -577,7 +577,10 @@ async fn a_sticky_that_got_no_turn_moves_in_the_next_tick() {
     world.tick(due).await;
     assert_eq!(world.discord.sent(STICKY), 0);
     assert_eq!(world.saved().await, (Some(OLD.to_string()), false));
-    other_call.complete(None).await.unwrap();
+    other_call
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     world.discord.fail(STICKY, &[Fault::RateLimited]);
     world.tick(due + 15 * SECOND).await;
     assert_eq!(world.discord.texts(), [STICKY, EVENT], "rate limited");
@@ -610,7 +613,10 @@ async fn a_stop_while_the_sticky_waits_for_the_lane_leaves_it_open() {
         () = claimed => {}
     }
     assert_eq!(world.saved().await, (Some(OLD.to_string()), false));
-    other_call.complete(None).await.unwrap();
+    other_call
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     world.tick(due + 15 * SECOND).await;
     assert_eq!(world.discord.sent(STICKY), 1);
     world.assert_sticky_is_last().await;
@@ -725,7 +731,10 @@ impl SendAdmission for TakenAfterThePost {
             }
             let other_call = self.lane.admit().await.expect("the post is over");
             let refused = self.lane.admit().await;
-            other_call.complete(None).await.unwrap();
+            other_call
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .unwrap();
             assert!(matches!(refused, Err(AdmissionError::Blocked)));
             self.refusals.fetch_add(1, Ordering::SeqCst);
             refused

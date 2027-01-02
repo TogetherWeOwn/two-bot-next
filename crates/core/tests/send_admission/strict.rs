@@ -1,7 +1,9 @@
 //! Strict admission tests use only disposable databases and synthetic tokens.
 #![cfg(feature = "db")]
 
-use two_bot_core::send_admission::{AdmissionError, PgSendAdmission, SendAdmission, SendCooldown};
+use two_bot_core::send_admission::{
+    AdmissionError, LaneOutcome, PgSendAdmission, SendAdmission, SendCooldown,
+};
 use two_bot_testsupport::TestDatabase;
 
 async fn database() -> TestDatabase {
@@ -22,7 +24,7 @@ async fn exact_settlement_preserves_holds_and_rejects_stale() {
         .await
         .unwrap();
     permit
-        .complete(Some(SendCooldown::FiniteMs(1)))
+        .finish(LaneOutcome::Refused(Some(SendCooldown::FiniteMs(1))))
         .await
         .unwrap();
     let row: (bool, Option<i64>, i64) = sqlx::query_as("SELECT in_flight, pending_settlement_generation, hold_until_ms FROM public.discord_send_admission").fetch_one(db.pool()).await.unwrap();
@@ -32,7 +34,7 @@ async fn exact_settlement_preserves_holds_and_rejects_stale() {
         .admit_strict()
         .await
         .unwrap()
-        .complete(Some(SendCooldown::Indefinite))
+        .finish(LaneOutcome::Refused(Some(SendCooldown::Indefinite)))
         .await
         .unwrap();
     let held: (bool, Option<i64>) = sqlx::query_as("SELECT in_flight, pending_settlement_generation FROM public.discord_send_admission WHERE indefinite")
@@ -47,19 +49,22 @@ async fn exact_settlement_preserves_holds_and_rejects_stale() {
         .admit_strict()
         .await
         .unwrap()
-        .complete(None)
+        .finish(LaneOutcome::Sent)
         .await
         .unwrap();
     let stale = success.admit_strict().await.unwrap();
     sqlx::query("UPDATE public.discord_send_admission SET in_flight = FALSE, pending_settlement_generation = NULL WHERE pending_settlement_generation IS NOT NULL").execute(db.pool()).await.unwrap();
     let replacement = success.admit_strict().await.unwrap();
-    assert_eq!(stale.complete(None).await, Err(AdmissionError::StaleClaim));
+    assert_eq!(
+        stale.finish(LaneOutcome::Sent).await,
+        Err(AdmissionError::StaleClaim)
+    );
     assert!(matches!(
         success.admit().await,
         Err(AdmissionError::Blocked)
     ));
     success.extend(SendCooldown::Indefinite).await.unwrap();
-    replacement.complete(None).await.unwrap();
+    replacement.finish(LaneOutcome::Sent).await.unwrap();
     assert!(matches!(
         success.admit().await,
         Err(AdmissionError::Blocked)
@@ -81,6 +86,11 @@ async fn strict_missing_schema_never_downgrades() {
         gate.admit_strict().await,
         Err(AdmissionError::Storage)
     ));
-    gate.admit().await.unwrap().complete(None).await.unwrap();
+    gate.admit()
+        .await
+        .unwrap()
+        .finish(LaneOutcome::Sent)
+        .await
+        .unwrap();
     db.close().await.unwrap();
 }

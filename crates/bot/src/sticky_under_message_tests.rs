@@ -1757,7 +1757,10 @@ async fn a_repost_without_a_turn_is_made_once_when_the_lane_is_free() {
         Box::pin(async move {
             let discord = Discord::start(FirstPost::Confirm, Cleanup::Deleted).await;
             let (quiet, other_call) = NoTurn::for_the_repost(&discord, db.pool()).await;
-            other_call.complete(None).await.expect("the lane is free");
+            other_call
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("the lane is free");
             nothing_is_running(&quiet.runtime, quiet.idle).await;
             assert_only_sticky_is_below(&discord, quiet.last_message);
             quiet.ends_with(&discord, 2).await;
@@ -1806,7 +1809,10 @@ async fn a_lane_that_stays_busy_is_asked_again_every_five_seconds() {
             assert_own_nonces(&discord, 1);
             assert_eq!(logged(db.pool()).await, ["ok", "post_failed"], "one entry");
 
-            other_call.complete(None).await.expect("the lane is free");
+            other_call
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("the lane is free");
             nothing_is_running(&quiet.runtime, quiet.idle).await;
             assert_only_sticky_is_below(&discord, last_message);
             quiet.ends_with(&discord, 2).await;
@@ -1826,7 +1832,10 @@ async fn a_lane_that_gets_free_during_a_try_is_used_in_that_try() {
             let refused_again = || !quiet.lane.asked_since(since).is_empty();
             super::wait_for_timeout(refused_again, "the next try", 2 * POST_WAIT).await;
             let started = Instant::now();
-            other_call.complete(None).await.expect("the lane is free");
+            other_call
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("the lane is free");
             nothing_is_running(&quiet.runtime, quiet.idle).await;
             let took = started.elapsed();
             assert!(took < POST_WAIT, "the sticky needed one more try: {took:?}");
@@ -1845,7 +1854,10 @@ async fn removing_the_sticky_or_stopping_the_bot_ends_the_wait_for_a_turn() {
                 let discord = Discord::start(FirstPost::Confirm, Cleanup::Deleted).await;
                 let (quiet, other_call) = NoTurn::for_the_repost(&discord, db.pool()).await;
                 assert_eq!(quiet.runtime.sticky_channels(), 1);
-                other_call.complete(None).await.expect("the lane is free");
+                other_call
+                    .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                    .await
+                    .expect("the lane is free");
                 if stop {
                     drop(quiet.runtime.dispatch_guard());
                     assert_eq!(quiet.runtime.sticky_channels(), 0);
@@ -1867,7 +1879,10 @@ async fn answered_after_the_wait_it_is_not_sent_again(answer: FirstPost, unclear
             let discord = Discord::scripted(vec![FirstPost::Confirm, answer], Cleanup::Deleted);
             let discord = discord.await;
             let (quiet, other_call) = NoTurn::for_the_repost(&discord, db.pool()).await;
-            other_call.complete(None).await.expect("the lane is free");
+            other_call
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("the lane is free");
             quiet.ends_with(&discord, 2).await;
             let sticky = row(db.pool()).await.expect("sticky");
             assert_eq!(sticky["delivery_uncertain"], unclear);
@@ -1892,7 +1907,10 @@ async fn a_repost_rate_limited_after_the_wait_for_a_turn_is_made_after_the_limit
             let script = vec![FirstPost::Confirm, FirstPost::RateLimited];
             let discord = Discord::scripted(script, Cleanup::Deleted).await;
             let (quiet, other_call) = NoTurn::for_the_repost(&discord, db.pool()).await;
-            other_call.complete(None).await.expect("the lane is free");
+            other_call
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("the lane is free");
             quiet.ends_with(&discord, 3).await;
         })
     })
@@ -1926,7 +1944,12 @@ async fn a_repost_kept_back_by_a_global_limit_is_made_after_it() {
             let (last_message, outcome) = say(&discord, &runtime).await;
             assert_eq!(outcome, ActivityOutcome::Held);
             let other_call = executor
-                .post_message(&elsewhere.to_string(), "hi", Some(77))
+                .post_message(
+                    &elsewhere.to_string(),
+                    "hi",
+                    Some(77),
+                    two_bot_discord::LanePolicy::FailFast,
+                )
                 .await;
             assert!(matches!(other_call, Err(DiscordError::RateLimited)));
 
@@ -2067,7 +2090,10 @@ async fn many_refused_channels_ask_as_seldom_as_one_and_then_post_one_after_anot
             assert_eq!(runtime.sticky_channels(), 10);
             assert_eq!(Arc::strong_count(&runtime), idle + 10, "one wait each");
 
-            other_call.complete(None).await.expect("the lane is free");
+            other_call
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("the lane is free");
             let free = Instant::now();
             discord.entered().await;
             age_the_lost_call(db.pool()).await;
@@ -2135,7 +2161,10 @@ async fn three_of_four_refused_channels_need_no_repost(change: &'static str, sta
                 assert_eq!(runtime.sticky_channels(), 1, "only the last one waits");
                 assert_eq!(Arc::strong_count(&runtime), idle + 1);
             }
-            other_call.complete(None).await.expect("the lane is free");
+            other_call
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("the lane is free");
             let free = Instant::now();
             nothing_is_running(&runtime, idle).await;
             let took = free.elapsed();

@@ -139,7 +139,10 @@ impl TakeLaneBeforePost {
     async fn release_held(&self) {
         let permit = self.held.lock().expect("held permit").take();
         if let Some(permit) = permit {
-            permit.complete(None).await.expect("free the lane");
+            permit
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("free the lane");
         }
     }
 }
