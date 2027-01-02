@@ -640,7 +640,9 @@ that step 2 again.
   them, because no record says which kind of opt-out it was.
 - It erases each member whose `/privacy delete` request came after the backup, or was
   completed after it. A request that was open then and is still open stays with the
-  bot.
+  bot. A waiting role reaction that was never claimed and has no recorded effects is
+  erased with the member; any claimed, initialized, or unsettled role reaction still
+  stops the erasure.
 - It repeats queued server purges. It also queues a purge if the previous database
   lost all rows for the server, or lost its last member and event rows. A capture or
   erasure fence can arrive after a purge. When the same tables remain and only these
