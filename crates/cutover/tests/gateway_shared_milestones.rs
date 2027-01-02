@@ -1517,3 +1517,72 @@ async fn only_the_newest_bot_saves_what_is_not_a_message() {
     }
     close(db, second).await;
 }
+
+/// A new bot resumes the session before saving once, and Discord refuses the old bot
+/// while the marker is still the old bot's own. That refusal clears `resume_url`, so
+/// `advance` restores the live session's address; otherwise a restart before the next
+/// full save cannot resume (#3980).
+#[tokio::test]
+async fn advance_restores_resume_url_cleared_by_refused_old_bot() {
+    let Some((db, second)) = database().await else {
+        return;
+    };
+    let mut old = Process::start(db.pool(), "shared").await;
+    let first = old.receive(7, 1);
+    let url = first.session.resume_url.clone();
+    save(&old.store, first, Path::Full).await.unwrap();
+
+    let new = Process::start(&second, "shared").await;
+    let (loaded, _) = new.store.load_for_boot().await.unwrap();
+    let loaded = loaded.expect("new bot loads the live session");
+    assert_eq!(loaded.resume_url, url);
+
+    // Discord refuses the old bot before the new bot has saved once.
+    old.store.session_ended().await.unwrap();
+    assert_eq!(
+        new.store.load().await.unwrap().unwrap().resume_url,
+        "",
+        "refusal clears resume_url while the marker is still the old bot's own"
+    );
+
+    let advanced = GatewaySession {
+        session_id: loaded.session_id.clone(),
+        sequence: loaded.sequence + 1,
+        resume_url: url.clone(),
+        updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
+    };
+    assert!(new.store.advance(&advanced).await.unwrap());
+
+    // Restarting after only `advance` loads the restored address and resumes.
+    let restarted = Process::start(db.pool(), "restarted").await;
+    let (saved, directive) = restarted.store.load_for_boot().await.unwrap();
+    let decision = two_bot_core::gateway_session::boot_decision_with_policy(
+        saved.as_ref(),
+        directive,
+        two_bot_core::funnel::now_millis_for_test(),
+        restarted.store.resume_policy(),
+    );
+    assert_eq!(
+        decision.action,
+        two_bot_core::gateway_session::BootAction::Resume
+    );
+    let saved = saved.expect("restarted bot loads the advanced session");
+    assert_eq!(saved.session_id, "shared");
+    assert_eq!(saved.sequence, loaded.sequence + 1);
+    assert_eq!(saved.resume_url, url);
+
+    // An advance with a policy-rejected URL must not wipe the saved address.
+    let empty_url = GatewaySession {
+        session_id: saved.session_id,
+        sequence: saved.sequence + 1,
+        resume_url: String::new(),
+        updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
+    };
+    assert!(restarted.store.advance(&empty_url).await.unwrap());
+    assert_eq!(
+        restarted.store.load().await.unwrap().unwrap().resume_url,
+        url
+    );
+
+    close(db, second).await;
+}

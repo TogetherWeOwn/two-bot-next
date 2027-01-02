@@ -301,6 +301,7 @@ pub(super) enum SaveMode<'a> {
         request: Value,
     },
     Advance {
+        resume_url: &'a str,
         updated_at_ms: i64,
     },
     MarkOnly,
@@ -549,7 +550,10 @@ impl CheckedSave {
                     None => Ok(SaveOutcome::NotMatched),
                 }
             }
-            SaveMode::Advance { updated_at_ms } => {
+            SaveMode::Advance {
+                resume_url,
+                updated_at_ms,
+            } => {
                 let Some(expected) = &self.expected else {
                     return Ok(SaveOutcome::NotMatched);
                 };
@@ -563,7 +567,8 @@ impl CheckedSave {
                          UPDATE gateway_sessions
                          SET seq = $4,
                              updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000)),
-                             verified_checkpoint = $6
+                             verified_checkpoint = $6,
+                             resume_url = CASE WHEN $9 <> '' THEN $9 ELSE resume_url END
                          WHERE guild_id = $1 AND shard_id = $2
                            AND session_id = $3 AND seq = $7 AND seq < $4
                            AND verified_checkpoint IS NOT DISTINCT FROM $8
@@ -582,6 +587,7 @@ impl CheckedSave {
                 .bind(&self.target.mark)
                 .bind(expected.sequence)
                 .bind(&expected.mark)
+                .bind(resume_url)
                 .execute(tx)
                 .await?
                 .rows_affected();
