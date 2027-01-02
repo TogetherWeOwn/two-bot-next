@@ -667,3 +667,168 @@ async fn a_sent_once_reply_still_succeeds_after_giving_up_its_lookup_turn() {
     db.close().await.unwrap();
     assert!(failure.is_none(), "{}", failure.unwrap());
 }
+
+#[tokio::test]
+async fn waiting_messages_send_when_reply_overlaps_lookup_end() {
+    let db = database().await;
+    for (case, reply_delay_ms, reply_count) in [
+        ("early-reply", 100, 1usize),
+        ("overlapping-reply", 300, 1),
+        ("concurrent-replies", 250, 10),
+    ] {
+        let discord = lookup_discord(
+            Duration::from_secs(1),
+            Some(("overlap-", Duration::from_millis(reply_delay_ms))),
+        )
+        .await;
+        let token = format!("made-up-{case}");
+        let lane = PgSendAdmission::new(db.pool().clone(), &token).unwrap();
+        let bot =
+            ActionExecutor::with_admission(token, Some(discord.origin()), Arc::new(lane)).unwrap();
+        let servers = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.servers().await }
+        });
+        wait_for_path(&discord, SERVER_LIST).await;
+
+        let mut messages = Vec::new();
+        for offset_ms in [100u64, 200, 400] {
+            let bot = bot.clone();
+            messages.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(offset_ms)).await;
+                bot.post_message("900", "hello", None, two_bot_discord::LanePolicy::FailFast)
+                    .await
+            }));
+        }
+
+        let start_ms = if case == "early-reply" { 200 } else { 850 };
+        tokio::time::sleep(Duration::from_millis(start_ms)).await;
+        let mut replies = Vec::new();
+        for idx in 0..reply_count {
+            let bot = bot.clone();
+            replies.push(tokio::spawn(async move {
+                bot.edit_interaction_response(
+                    APPLICATION,
+                    &format!("overlap-{case}-{idx}"),
+                    "done",
+                    two_bot_discord::LanePolicy::FailFast,
+                )
+                .await
+            }));
+        }
+
+        servers.await.unwrap().unwrap();
+        for reply in replies {
+            assert_eq!(reply.await.unwrap(), Ok(()), "{case}");
+        }
+        for message in messages {
+            assert!(message.await.unwrap().is_ok(), "{case}");
+        }
+        let paths: Vec<_> = discord.requests().into_iter().map(|r| r.path).collect();
+        let message_sends = paths.iter().filter(|p| p.as_str() == NEXT_CALL).count();
+        let reply_sends = paths.iter().filter(|p| p.contains("overlap-")).count();
+        assert_eq!(message_sends, 3, "{case}: {paths:?}");
+        assert_eq!(reply_sends, reply_count, "{case}: {paths:?}");
+        discord.shutdown().await;
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn waiting_messages_stop_on_rate_limit_or_cancelled_reply_after_lookup_end() {
+    let db = database().await;
+    for case in ["rate-limit", "cancelled"] {
+        let _ = two_bot_testsupport::rustls_provider().install_default();
+        let discord = MockRest::with_responder(move |request| {
+            if request.path == SERVER_LIST {
+                ScriptedResponse::json(200, json!([{"id": "2222"}]))
+                    .delayed(Duration::from_millis(500))
+            } else if request.path.contains("/webhooks/") {
+                if case == "rate-limit" {
+                    ScriptedResponse::json(
+                        429,
+                        json!({"message": "rate limited", "retry_after": 60.0}),
+                    )
+                    .delayed(Duration::from_millis(300))
+                } else {
+                    ScriptedResponse::json(200, json!({"id": "701"}))
+                        .delayed(Duration::from_secs(30))
+                }
+            } else {
+                ScriptedResponse::json(200, json!({"id": "702"}))
+            }
+        })
+        .await;
+        let token = format!("made-up-stop-{case}");
+        let lane = PgSendAdmission::new(db.pool().clone(), &token).unwrap();
+        let bot =
+            ActionExecutor::with_admission(token, Some(discord.origin()), Arc::new(lane)).unwrap();
+        let servers = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.servers().await }
+        });
+        wait_for_path(&discord, SERVER_LIST).await;
+
+        let waiter = tokio::spawn({
+            let bot = bot.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                bot.post_message("900", "hello", None, two_bot_discord::LanePolicy::FailFast)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let reply = tokio::spawn({
+            let bot = bot.clone();
+            async move {
+                bot.edit_interaction_response(
+                    APPLICATION,
+                    &format!("stop-{case}"),
+                    "done",
+                    two_bot_discord::LanePolicy::FailFast,
+                )
+                .await
+            }
+        });
+        wait_for_path(&discord, &format!("stop-{case}")).await;
+        servers.await.unwrap().unwrap();
+        let mut reply = Some(reply);
+        if case == "cancelled" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(reply) = reply.take() {
+                reply.abort();
+                let _ = reply.await;
+            }
+        }
+        let began = Instant::now();
+        let result = waiter.await.unwrap();
+        assert!(
+            matches!(&result, Err(error) if error.is_admission_blocked()),
+            "{case}: {result:?}"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{case}: waited {:?}",
+            began.elapsed()
+        );
+        let paths: Vec<_> = discord.requests().into_iter().map(|r| r.path).collect();
+        assert!(
+            !paths.iter().any(|p| p.as_str() == NEXT_CALL),
+            "{case}: {paths:?}"
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.contains(&format!("stop-{case}")))
+                .count(),
+            1,
+            "{case}: {paths:?}"
+        );
+        if let Some(reply) = reply.take() {
+            reply.abort();
+            let _ = reply.await;
+        }
+        discord.shutdown().await;
+    }
+    db.close().await.unwrap();
+}

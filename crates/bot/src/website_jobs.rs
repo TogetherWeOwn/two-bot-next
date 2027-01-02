@@ -1336,12 +1336,17 @@ async fn snapshot_once(
         MAX_SHARED_ROSTER_AGE
     };
     let generation = observation.watch.generation();
-    let observed = match previous {
+    let (observed, settled) = match previous {
         Some(previous) if previous.is_current(guild, Instant::now(), generation, max_age) => {
-            previous
+            (previous, true)
         }
         _ => match scan_roster(kind, tick_started_at, rest, guild, observation).await? {
-            Some(scanned) => scanned,
+            Some(scanned) => {
+                let settled = observation
+                    .watch
+                    .settles(scanned.generation, &scanned.members);
+                (scanned, settled)
+            }
             None => return Ok(()),
         },
     };
@@ -1358,7 +1363,9 @@ async fn snapshot_once(
         write_counter(pool, guild, &now_iso(), count)
             .await
             .map_err(|_| ErrorClass::Database)?;
-        *lane = Some(observed);
+        if settled {
+            *lane = Some(observed);
+        }
         return Ok(());
     }
     let (guild_object, _) = kind.read(
@@ -1373,7 +1380,9 @@ async fn snapshot_once(
     }
     match write_rank_snapshot_at(pool, guild, &observed.observed_at, &now_iso(), &snapshot).await {
         Ok(()) => {
-            *lane = Some(observed);
+            if settled {
+                *lane = Some(observed);
+            }
             Ok(())
         }
         Err(WebsiteStoreError::Stale) => {

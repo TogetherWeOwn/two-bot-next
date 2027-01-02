@@ -23,6 +23,7 @@ function guild(t: TestContext, pool: string, stop: Stop = async () => true, db =
     transactionSync: <T>(run: () => T) => run(),
     getAlarm: async () => state.alarm,
     setAlarm: async (at: number) => { state.alarm = at; },
+    deleteAlarm: async () => { state.alarm = null; },
   };
   const env = { MUSIC_POOL_SIZE: pool, MUSIC_GUILD_ID: GUILD, GUILD_MUSIC: { idFromName: (name: string) => ({ name }) }, MUSIC_BOT: { getByName: (name: string) => ({
     stopAndConfirm: (epoch: number) => (stops.push(Number(name.split(":")[1]) * 100 + epoch), stop(epoch)),
