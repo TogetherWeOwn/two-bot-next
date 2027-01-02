@@ -8,6 +8,7 @@ import { experimental_readRawConfig, unstable_readConfig } from "wrangler";
 
 const CONFIG = fileURLToPath(new URL("../wrangler.toml", import.meta.url));
 const MUSIC_CONFIG = fileURLToPath(new URL("../music.wrangler.toml", import.meta.url));
+const MUSIC_EMOJIS = fileURLToPath(new URL("../src/music/emojis.json", import.meta.url));
 const FOLLOWUPS_CONFIG = fileURLToPath(new URL("../music-followups.wrangler.toml", import.meta.url));
 const REQUIRED_ENVS = ["staging", "production"];
 
@@ -221,6 +222,20 @@ test("only production commits Music app IDs, and each player slot has its own", 
   assert.ok(Number.isInteger(pool), "[env.production.vars]: MUSIC_POOL_SIZE must be a whole number");
   for (let slot = 1; slot <= pool; slot++) {
     assert.ok(MUSIC_APPS["[env.production.vars]"]?.[`MUSIC_BOT_APP_${slot}`], `MUSIC_BOT_APP_${slot}: every production slot needs its app ID`);
+  }
+});
+
+test("every committed Music app has icons in emojis.json", () => {
+  const emojis = JSON.parse(readFileSync(MUSIC_EMOJIS, "utf8")) as Record<string, unknown>;
+  for (const [section, apps] of Object.entries(MUSIC_APPS)) {
+    for (const [name, appId] of Object.entries(apps)) {
+      const id = String(appId);
+      const icons = emojis[id];
+      assert.ok(
+        icons && typeof icons === "object" && !Array.isArray(icons) && Object.keys(icons).length > 0,
+        `${section} ${name} (${id}): missing icons entry in wrangler/src/music/emojis.json`,
+      );
+    }
   }
 });
 
