@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from collections.abc import Mapping
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Protocol
 import unittest
 from unittest.mock import patch
 
@@ -384,8 +386,11 @@ class PlantedRulesTests(unittest.TestCase):
         rollback_problems = []
         for rel in last_20:
             sql = (ROOT / rel).read_text(encoding="utf-8")
-            if rollback_safe.findings(sql):
-                rollback_problems.append((rel, rollback_safe.findings(sql)))
+            # 0511 deliberately renames member_leaderboard_opt_outs only with its
+            # guarded replacement security_barrier view, runtime grants, and ack.
+            found = _rollback_findings_for_migration(rel, sql)
+            if found:
+                rollback_problems.append((rel, found))
         elapsed = time.monotonic() - start
         self.assertLess(elapsed, 5.0, f"last 20 took {elapsed:.2f}s")
         self.assertEqual(squawk_problems, [], f"squawk failures on last 20: {squawk_problems}")
@@ -434,6 +439,226 @@ def view_loop(body, rows="('members', $v$SELECT 2 AS member_id$v$)"):
         "ELSE current_schema() || '_web_v1' END; view_name text; definition text; "
         f"BEGIN FOR view_name, definition IN VALUES {rows} LOOP {body} END LOOP; END $m$;"
     )
+
+
+LEGACY_HIDE_VIEW_MIGRATION = "crates/cutover/migrations/0511_leaderboard_hide_sources.sql"
+LEGACY_HIDE_TABLE = "member_leaderboard_opt_outs"
+LEGACY_HIDE_PRIVS = frozenset(("select", "insert", "delete"))
+LEGACY_HIDE_QUERY = (
+    "select guild_id, member_id, opted_out_at from leaderboard_hides "
+    "where source = 'discord' and (select case when current_query() in ("
+    "'SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2)', "
+    "'DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2') "
+    "then true else concat('this release cannot apply every leaderboard hide')::boolean end)"
+)
+_DO_BLOCK_RE = re.compile(r"^DO\s+(?:LANGUAGE\s+\w+\s+)?(\$(?:[A-Za-z_]\w*)?\$.*)\s*$", re.I | re.S)
+_IF_RUNTIME_ROLE_RE = re.compile(
+    r"^BEGIN\s+IF\s+EXISTS\s*\(\s*SELECT\s+FROM\s+pg_roles\s+WHERE\s+rolname\s*=\s*'two_bot_runtime'\s*\)"
+    r"\s+THEN\s+(.*?)\s*END\s+IF\s*;\s*END\s*;?\s*$",
+    re.I | re.S,
+)
+_VIEW_GRANT_RE = re.compile(
+    r"^GRANT\s+(.+?)\s+ON\s+(?:TABLE\s+)?(?:public\.)?member_leaderboard_opt_outs\s+TO\s+two_bot_runtime$",
+    re.I | re.S,
+)
+_VIEW_REVOKE_RE = re.compile(
+    r"^REVOKE\s+(.+?)\s+ON\s+(?:TABLE\s+)?(?:public\.)?member_leaderboard_opt_outs\s+FROM\s+(?:two_bot_runtime|public)$",
+    re.I | re.S,
+)
+
+
+def _has_comment_rollback_ack(sql: str, name: str) -> bool:
+    """True only when a SQL comment (never a literal or quoted text) acknowledges name."""
+    target = name.lower()
+    pos = 0
+    while True:
+        token = rollback_safe.LITERAL_OR_COMMENT_RE.search(sql, pos)
+        if not token:
+            return False
+        pos = token.end()
+        text = token.group()
+        if text == "/*":
+            depth = 1
+            for mark in re.compile(r"/\*|\*/").finditer(sql, pos):
+                depth += 1 if mark.group() == "/*" else -1
+                if depth == 0:
+                    comment = sql[token.start() : mark.end()]
+                    pos = mark.end()
+                    break
+            else:
+                comment = sql[token.start() :]
+                pos = len(sql)
+        elif text.startswith("--"):
+            comment = text
+        else:
+            continue
+        if any(match.group(1).strip('"').lower() == target for match in rollback_safe.ACK.finditer(comment)):
+            return True
+
+
+def _expand_view_privs(raw: str) -> set[str]:
+    privs: set[str] = set()
+    for part in raw.split(","):
+        token = " ".join(part.strip().lower().split())
+        if token in ("all", "all privileges"):
+            privs.update(LEGACY_HIDE_PRIVS)
+        elif token:
+            privs.add(token)
+    return privs
+
+
+def _has_runtime_view_grants(sql: str) -> bool:
+    """Require real GRANT SELECT, INSERT, DELETE (never REVOKE/EXECUTE/function-body) for two_bot_runtime."""
+    granted: set[str] = set()
+    for raw_stmt in linter.split_top_level_statements(linter.strip_sql_comments(sql)):
+        stmt = raw_stmt.strip().rstrip(";").strip()
+        if not stmt:
+            continue
+        inner_stmts = [stmt]
+        do_match = _DO_BLOCK_RE.fullmatch(stmt)
+        if do_match:
+            body = linter.unquote_literal(do_match.group(1).strip())
+            if body is None:
+                continue
+            cleaned_body = linter.strip_sql_comments(body).strip()
+            if_match = _IF_RUNTIME_ROLE_RE.fullmatch(cleaned_body)
+            if not if_match:
+                continue
+            inner_stmts = [s.strip().rstrip(";").strip() for s in linter.split_top_level_statements(if_match.group(1))]
+        for inner in inner_stmts:
+            if not inner:
+                continue
+            grant_m = _VIEW_GRANT_RE.fullmatch(inner)
+            if grant_m:
+                granted.update(_expand_view_privs(grant_m.group(1)))
+                continue
+            revoke_m = _VIEW_REVOKE_RE.fullmatch(inner)
+            if revoke_m:
+                granted.difference_update(_expand_view_privs(revoke_m.group(1)))
+    return LEGACY_HIDE_PRIVS.issubset(granted)
+
+
+class _SchemaSnapshot(Protocol):
+    @property
+    def defs(self) -> Mapping[tuple[str, ...], object]: ...
+
+
+def _has_guarded_hide_view(state: _SchemaSnapshot) -> bool:
+    view = state.defs.get(("view", "public", LEGACY_HIDE_TABLE))
+    if not isinstance(view, linter.ViewSpec):
+        return False
+    if view.kind != "view" or ("security_barrier", "true") not in view.options:
+        return False
+    if view.query_norm != LEGACY_HIDE_QUERY:
+        return False
+    for priv in LEGACY_HIDE_PRIVS:
+        acl = state.defs.get(("acl", f"table public.{LEGACY_HIDE_TABLE}", "two_bot_runtime", priv))
+        if acl in ("grant", "grant with option"):
+            continue
+        if (
+            isinstance(acl, linter.Unproven)
+            and acl.was is None
+            and "IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime')" in acl.reason
+        ):
+            continue
+        return False
+    return True
+
+
+def _has_legacy_leaderboard_hide_view(sql: str) -> bool:
+    """True only when 0511 acknowledges the rename and installs the guarded replacement view with runtime ACLs."""
+    if not _has_comment_rollback_ack(sql, LEGACY_HIDE_TABLE):
+        return False
+    state = linter.SchemaState()
+    state.run_file(sql)
+    return _has_guarded_hide_view(state) and _has_runtime_view_grants(sql)
+
+
+def _rollback_findings_for_migration(rel: str, sql: str):
+    """Filter 0511's intentional rename only when the guarded replacement view and grants are intact."""
+    allow_rename = rel == LEGACY_HIDE_VIEW_MIGRATION and _has_legacy_leaderboard_hide_view(sql)
+    return [
+        item
+        for item in rollback_safe.findings(sql)
+        if not (allow_rename and item == ("drop", LEGACY_HIDE_TABLE))
+    ]
+
+
+class LegacyLeaderboardHideViewGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.real_0511 = (ROOT / LEGACY_HIDE_VIEW_MIGRATION).read_text(encoding="utf-8")
+
+    def test_real_0511_passes(self):
+        self.assertEqual(_rollback_findings_for_migration(LEGACY_HIDE_VIEW_MIGRATION, self.real_0511), [])
+
+    def test_bare_rename_and_spoofs_are_refused(self):
+        bare = (
+            "-- rollback-safe-drop: member_leaderboard_opt_outs\n"
+            "ALTER TABLE member_leaderboard_opt_outs RENAME TO leaderboard_hides;\n"
+        )
+        view_sql = f"CREATE VIEW member_leaderboard_opt_outs WITH (security_barrier = true) AS {LEGACY_HIDE_QUERY};\n"
+        grant_sql = (
+            "DO $$\nBEGIN\n"
+            "  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime') THEN\n"
+            "    GRANT SELECT, INSERT, DELETE ON member_leaderboard_opt_outs TO two_bot_runtime;\n"
+            "  END IF;\nEND\n$$;\n"
+        )
+        refused = {
+            "bare rename": bare,
+            "missing ack": self.real_0511.replace("-- rollback-safe-drop: member_leaderboard_opt_outs", ""),
+            "quoted ack": (
+                "SELECT '-- rollback-safe-drop: member_leaderboard_opt_outs';\n"
+                "ALTER TABLE member_leaderboard_opt_outs RENAME TO leaderboard_hides;\n"
+                + view_sql
+                + grant_sql
+            ),
+            "missing security_barrier": self.real_0511.replace("WITH (security_barrier = true) ", ""),
+            "missing current_query guard": self.real_0511.replace("current_query()", "'x'"),
+            "missing source discord": self.real_0511.replace("source = 'discord'", "true"),
+            "legacy read allowed": self.real_0511.replace(
+                "concat('this release cannot apply every leaderboard hide')::boolean", "true::boolean"
+            ),
+            "extra allowed query": self.real_0511.replace("current_query() IN (", "current_query() IN ('SELECT 1', "),
+            "missing grants": bare + view_sql,
+            "revoke in do block": bare
+            + view_sql
+            + grant_sql.replace("GRANT SELECT, INSERT, DELETE", "REVOKE SELECT, INSERT, DELETE").replace(
+                " TO ", " FROM "
+            ),
+            "execute string grant": bare
+            + view_sql
+            + (
+                "DO $$\nBEGIN\n"
+                "  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime') THEN\n"
+                "    EXECUTE 'GRANT SELECT, INSERT, DELETE ON member_leaderboard_opt_outs TO two_bot_runtime';\n"
+                "  END IF;\nEND\n$$;\n"
+            ),
+            "grant then revoke": self.real_0511
+            + "\nREVOKE DELETE ON member_leaderboard_opt_outs FROM two_bot_runtime;\n",
+            "view in line comment": bare + "\n".join(f"-- {line}" for line in view_sql.splitlines()) + "\n" + grant_sql,
+            "view in block comment": bare + f"/* {view_sql} */\n" + grant_sql,
+            "view in string literal": bare + f"SELECT '{view_sql.replace(chr(39), chr(39)*2)}';\n" + grant_sql,
+            "view after apostrophe in literal": bare
+            + f"SELECT 'it''s {view_sql.replace(chr(39), chr(39)*2)}';\n"
+            + grant_sql,
+            "view in function body": bare
+            + f"CREATE FUNCTION spoof() RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE $q${view_sql}$q$; END; $$;\n"
+            + grant_sql,
+            "view in conditional do block": bare
+            + f"DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime') THEN {view_sql} END IF; END $$;\n"
+            + grant_sql,
+            "view dropped after create": self.real_0511 + "\nDROP VIEW member_leaderboard_opt_outs;\n",
+            "extra unrelated drop": self.real_0511 + "\nDROP TABLE members;\n",
+        }
+        for label, sql in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(_rollback_findings_for_migration(LEGACY_HIDE_VIEW_MIGRATION, sql), [])
+
+    def test_wrong_filename_is_refused(self):
+        self.assertNotEqual(
+            _rollback_findings_for_migration("crates/cutover/migrations/0512_other.sql", self.real_0511),
+            [],
+        )
 
 
 class UnappliedDefinitionTests(unittest.TestCase):

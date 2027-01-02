@@ -559,12 +559,19 @@ Before the gateway starts on the restored database:
    [Before the bot starts on a restored database](rollback-delta.md#before-the-bot-starts-on-a-restored-database)
    says.
 
-Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
-the choices in the previous database for the latest. It refuses and changes nothing once
-the gateway has run on the restored database, also after an erasure or a cleared session.
-Do not import an empty file to get past that. If the gateway started before you repeated
-everything, stop it, restore the backup into another database and begin again at step 1.
-That loses what was stored since the start, also later choices.
+Then copy the current leaderboard choices from the previous database, as step 2 of
+[Reconcile and reopen](runbook.md#reconcile-and-reopen) says, and start the gateway only
+at its step 3. The copy comes after every step above and the rollback import below,
+because an erasure deletes the member's hides. An erasure run after the copy would
+remove a hide that a member saved after their deletion request. After the copy, do not run
+`repeat-privacy` again or repeat an erasure from before the restore. `repeat-privacy`
+also takes the choices in the previous database for the latest, and refuses and changes
+nothing once the gateway has run on the restored database, also after an erasure or a
+cleared session. Do not import an empty file to get past that. If the gateway started
+before you repeated everything, stop it, restore the backup into another database and
+begin again at step 1. That loses what was stored since the start, also later choices.
+If `repeat-privacy` ran again after the copy anyway, keep the boards closed and do
+that step 2 again.
 
 `repeat-privacy` does this:
 

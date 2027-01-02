@@ -39,6 +39,7 @@ const EXPECTED_DISPOSITIONS: &[(&str, &str)] = &[
     ("gateway_starts", ACCEPT_WITH_REASON),
     ("giveaway_draws", MANUAL_RECONCILE_REQUIRED),
     ("guild_settings_revision", ACCEPT_WITH_REASON),
+    ("leaderboard_hide_revision", ACCEPT_WITH_REASON),
     ("level_role_rewards", MANUAL_RECONCILE_REQUIRED),
     ("lfg_roles", ACCEPT_WITH_REASON),
     ("moderation_channel_executions", ACCEPT_WITH_REASON),

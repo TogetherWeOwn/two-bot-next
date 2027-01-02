@@ -278,7 +278,7 @@ class ViewSpec(NamedTuple):
     schema: str
     name: str
     col_list: str
-    options: tuple
+    options: tuple[tuple[str, str], ...]
     search_path: tuple
     query_norm: str
 
@@ -468,7 +468,7 @@ def _split_at(text, masked, pattern):
     return [p for p in parts if p]
 
 
-def split_top_level_statements(sql):
+def split_top_level_statements(sql: str) -> list[str]:
     """Split comment-stripped SQL on semicolons outside quotes and dollar-quoted strings."""
     cleaned = strip_sql_comments(sql)
     return _split_at(cleaned, mask_literals(cleaned), ";")
@@ -1309,7 +1309,7 @@ class SchemaState:
     def schema(self):
         return self.search_path[0]
 
-    def run_file(self, sql):
+    def run_file(self, sql: str) -> None:
         self.search_path = self.session_path
         for stmt in split_top_level_statements(sql):
             self.run(stmt)

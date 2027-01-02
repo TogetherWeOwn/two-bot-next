@@ -42,6 +42,7 @@ mod duplicate_refusal;
 mod force_identify;
 mod guild_dispatch_capture;
 mod interruptions;
+mod lost_session;
 mod member_journey;
 mod member_list;
 mod message_groups;
