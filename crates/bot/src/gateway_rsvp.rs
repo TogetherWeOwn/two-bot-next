@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(ack_err_lines[0]["outcome"], "failed");
         assert_eq!(ack_err_lines[0]["error_class"], "rsvp_ack_failed");
         assert!(logs.lines().iter().any(|line| {
-            line["msg"] == "interaction response failed; not replaying command"
+            line["message"] == "interaction response failed; not replaying command"
                 && line["interaction_id"] == ack_err_id.to_string()
                 && line["ref"] == ack_err_ref
         }));
