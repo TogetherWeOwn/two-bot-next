@@ -207,8 +207,9 @@ class ValidatedManifest(TypedDict):
 def validate_manifest(obj: object) -> ValidatedManifest:
     if not isinstance(obj, dict) or obj.get("kind") != "manifest":
         raise ProbeError("first line is not a manifest")
-    if not is_int(obj.get("version")) or obj["version"] not in DUMP_VERSIONS:
-        raise ProbeError(f"manifest version {obj.get('version')!r} is not one of {DUMP_VERSIONS}")
+    version = cast(dict[str, object], obj).get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version not in DUMP_VERSIONS:
+        raise ProbeError(f"manifest version {version!r} is not one of {DUMP_VERSIONS}")
     if not isinstance(obj.get("createdAt"), str):
         raise ProbeError("manifest has no createdAt timestamp")
     if not valid_created_at(obj["createdAt"]):
@@ -242,8 +243,8 @@ def validate_manifest(obj: object) -> ValidatedManifest:
             raise ProbeError(f"manifest table {name} has an invalid row count")
     marks = sequence_positions(obj["sequenceMarks"], names) if "sequenceMarks" in obj else {}
     missing = [".".join(key) for key, since in ROWLESS_MARK_REQUIRED_SINCE.items()
-               if obj["version"] >= since
-               and not (key == ("rollback_journal", "id") and obj["version"] == 24)
+               if version >= since
+               and not (key == ("rollback_journal", "id") and version == 24)
                and key not in marks]
     if missing:
         raise ProbeError(f"manifest has no sequence mark for {', '.join(missing)}")
