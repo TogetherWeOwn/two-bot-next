@@ -126,7 +126,6 @@ pub enum LanePolicy {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CallbackAdmission {
     RecoverReady,
-    StopAtCutoff,
     StartBy(Instant),
 }
 

@@ -354,7 +354,6 @@ pub struct RawResponse {
 #[derive(Clone)]
 enum AttemptPolicy {
     RecoverReady,
-    StopAtCutoff,
     /// Ask the lane and do not take it. See [`ActionExecutor::send_for_search`].
     CheckOnly {
         in_turn: bool,
@@ -374,7 +373,6 @@ impl From<CallbackAdmission> for AttemptPolicy {
     fn from(admission: CallbackAdmission) -> Self {
         match admission {
             CallbackAdmission::RecoverReady => Self::RecoverReady,
-            CallbackAdmission::StopAtCutoff => Self::StopAtCutoff,
             CallbackAdmission::StartBy(at) => Self::StartBy(at),
         }
     }
@@ -2192,7 +2190,6 @@ impl ActionExecutor {
             (None, CallbackAdmission::StartBy(end), None) | (None, _, Some(end)) => {
                 AttemptPolicy::StartBy(end)
             }
-            (None, CallbackAdmission::StopAtCutoff, None) => AttemptPolicy::StopAtCutoff,
             (None, CallbackAdmission::RecoverReady, None) => self
                 .send_if_async
                 .clone()
@@ -2802,7 +2799,7 @@ impl ActionExecutor {
                     Some(false),
                     deadline,
                     AttemptPolicy::ReplayGrant,
-                    |res| classify_accepted(res, &[200, 204], &|_: &RawResponse| Ok(())),
+                    |res| classify_accepted(res, &[200, 204], |_: &RawResponse| Ok(())),
                 )
                 .await?;
             return settled.value;
@@ -4907,6 +4904,11 @@ impl ActionExecutor {
         req: Request,
         accepted: &[u16],
     ) -> Result<(u16, Option<serde_json::Value>), DiscordError> {
+        let _gateway = if self.boot_lane_deadline().is_some() {
+            Some(self.inner.transport.turns.bootstrap().await)
+        } else {
+            None
+        };
         let res = self
             .call_get_with_policy(&req, accepted, Some(false), LanePolicy::BootWindow)
             .await?;
@@ -4948,6 +4950,11 @@ impl ActionExecutor {
                 LanePolicy::BootWindow
             } else {
                 LanePolicy::FailFast
+            };
+            let _gateway = if attempts == 0 && self.boot_lane_deadline().is_some() {
+                Some(self.inner.transport.turns.bootstrap().await)
+            } else {
+                None
             };
             let settled = policy
                 .execute(
