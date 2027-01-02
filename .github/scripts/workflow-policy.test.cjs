@@ -405,11 +405,11 @@ function liveCheckProblems(text) {
   expect(needs("deploy").includes("live_check") && /&&\n? *needs\.live_check\.result == 'success' &&/.test(header(all["deploy"])), "the deploy does not need the check");
   for (const name of ["migrate_plan", "live_check"]) expect(!/^ {4}["']?(?:if|continue-on-error)["']?\s*:/m.test(header(all[name] ?? "")), `${name} can be skipped`);
   const found = block ? steps(block) : [];
-  const check = found.find((step) => step.includes("scripts/shared-check live-base")) ?? "";
+  const check = found.find((step) => step.includes("python3 scripts/live_base_check.py")) ?? "";
   expect(!/^(?: {8})?["']?(?:if|continue-on-error|shell)["']?\s*:|\|\||set \+e/m.test(check), "the check can be skipped or its failure ignored");
   expect(check.includes("--worker two-bot-next-production "), "the Worker is not asked");
   const ledger = check.indexOf('python3 scripts/live_ledger.py "$RUNNER_TEMP/plan/production-migrate-manifest.json" "$RUNNER_TEMP"\n');
-  expect(ledger > 0 && ledger < check.indexOf("shared-check live-base"), "nothing reads the ledgers of the plan");
+  expect(ledger > 0 && ledger < check.indexOf("python3 scripts/live_base_check.py"), "nothing reads the ledgers of the plan");
   for (const chain of ["cutover", "store"]) expect(check.includes(`--pg "crates/${chain}/migrations/=$RUNNER_TEMP/${chain}.json" \\\n`), `the ${chain} migrations are not checked`);
   expect(/ -- python3 scripts\/check_migration_rollback_safe\.py --base \{base\}\n/.test(check), "the pending migrations are not checked");
   const upload = steps(all["migrate_plan"]).find((step) => step.includes("name: production-migrate-plan")) ?? "";

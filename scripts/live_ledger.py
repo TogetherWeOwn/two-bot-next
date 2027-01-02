@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write what production applied and lacks, for checks/live-base of mausbot-tools.
+"""Write what production applied and lacks, for scripts/live_base_check.py.
 
 usage: live_ledger.py PLAN FOLDER
 PLAN is the manifest of `staging-migrate --target production --plan`. The ledgers go to FOLDER/cutover.json and
