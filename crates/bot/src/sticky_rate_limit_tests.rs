@@ -46,6 +46,9 @@ impl State {
         if request.path.ends_with("/callback") {
             return ScriptedResponse::status(204);
         }
+        if request.path.contains("/webhooks/") {
+            return ScriptedResponse::json(200, json!({"id": "99"}));
+        }
         let Some((_, path)) = request.path.split_once("/channels/") else {
             // An answer to a command.
             return ScriptedResponse::json(200, json!({"id": "99"}));

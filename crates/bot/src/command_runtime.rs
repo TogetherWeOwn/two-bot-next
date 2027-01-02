@@ -1221,7 +1221,7 @@ impl CommandRuntime {
     pub(crate) fn dispatch_guard(self: &Arc<Self>) -> CommandDispatchGuard {
         // The scheduled ticker can post before the first READY or RESUMED.
         if self.automations {
-            self.run_sticky_cleanup(true);
+            self.run_sticky_cleanup();
         }
         CommandDispatchGuard(Arc::clone(self))
     }
