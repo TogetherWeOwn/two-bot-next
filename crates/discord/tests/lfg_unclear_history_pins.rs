@@ -571,7 +571,7 @@ async fn malformed_recovery_edit_retries_and_closes_when_deleted() {
         404,
         json!({"code": 10008, "message": "Unknown Message"}),
     ));
-    f.sweep(21).await;
+    f.sweep(30).await;
     assert_eq!(
         f.saved(&post).await,
         (LfgStatus::Closed, Some(post.message.clone()))
