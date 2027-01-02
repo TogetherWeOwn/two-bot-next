@@ -163,6 +163,10 @@ const BAD: &str = "9001";
 
 impl Bench {
     async fn new() -> Self {
+        Self::with_bypass(EXEMPT_ROLE).await
+    }
+
+    async fn with_bypass(bypass_role_ids: &str) -> Self {
         let _ = two_bot_testsupport::rustls_provider().install_default();
         let world = Arc::new(Mutex::new(World {
             messages: HashMap::new(),
@@ -191,7 +195,7 @@ impl Bench {
             ("TWO_AUTOMOD", "1"),
             ("TWO_AUTOMOD_ENFORCE", "1"),
             ("TWO_AUTOMOD_BAD_WORDS", "blocked"),
-            ("TWO_AUTOMOD_BYPASS_ROLE_IDS", EXEMPT_ROLE),
+            ("TWO_AUTOMOD_BYPASS_ROLE_IDS", bypass_role_ids),
         ]
         .map(|(key, value)| (key.to_owned(), value.to_owned()));
         let runtime = AutomodRuntime::new(
@@ -646,4 +650,204 @@ async fn a_delete_that_discord_may_have_seen_is_never_sent_again() {
         assert_eq!(bench.effects(), (1, 1), "answer {nth}");
         bench.mock.shutdown().await;
     }
+}
+
+struct RecoverOnceLedger {
+    inner: MemLedger,
+    matched: AutomodMatch,
+    recover_next: AtomicBool,
+}
+
+impl AutomodClaimLedger for RecoverOnceLedger {
+    type Claim = MemClaim;
+    type Error = String;
+
+    fn author_on_record(&self, author_id: &str) -> bool {
+        self.inner.author_on_record(author_id)
+    }
+
+    async fn ledger_claim(&self, key: &DeliveryKey) -> Result<LedgerClaim<MemClaim>, String> {
+        let claim = self.inner.ledger_claim(key).await?;
+        let LedgerClaim::Acquired(claim) = claim else {
+            return Ok(claim);
+        };
+        if !self.recover_next.swap(false, Ordering::SeqCst) {
+            return Ok(LedgerClaim::Acquired(claim));
+        }
+        assert!(self.inner.ledger_preserve(&claim, &self.matched).await?);
+        Ok(LedgerClaim::Recovered(
+            claim,
+            Some(self.matched.clone()),
+            false,
+        ))
+    }
+
+    fn ledger_preserve(
+        &self,
+        claim: &MemClaim,
+        matched: &AutomodMatch,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        self.inner.ledger_preserve(claim, matched)
+    }
+
+    fn ledger_mark_started(
+        &self,
+        claim: &MemClaim,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        self.inner.ledger_mark_started(claim)
+    }
+
+    fn ledger_complete(
+        &self,
+        claim: &MemClaim,
+        outcome: &StoredOutcome,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        self.inner.ledger_complete(claim, outcome)
+    }
+
+    fn ledger_release(
+        &self,
+        claim: &MemClaim,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        self.inner.ledger_release(claim)
+    }
+
+    fn ledger_record(
+        &self,
+        claim: &MemClaim,
+        subject: &MessageSubject,
+        filter: AutomodFilter,
+        at_iso: &str,
+    ) -> impl Future<Output = Result<ViolationRecord, String>> + Send {
+        self.inner.ledger_record(claim, subject, filter, at_iso)
+    }
+}
+
+/// Listing `@everyone` (the guild ID) in the bypass list gives the same answer
+/// with and without a wait, and on a recovered claim.
+#[tokio::test(start_paused = true)]
+async fn everyone_in_the_bypass_list_gives_the_same_answer_with_and_without_a_wait() {
+    let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
+    for before in [vec![], busy_at(0, SHORT), busy_at(4, SHORT)] {
+        let bench = Bench::with_bypass(STAGING_GUILD_ID).await;
+        bench.busy(before.clone());
+        let outcome = bench.process(create(BAD, "blocked")).await;
+        assert_eq!(
+            (outcome, bench.effects()),
+            (completed(true, CompletionKind::Deleted), (1, 1)),
+            "busy: {before:?}"
+        );
+        bench.mock.shutdown().await;
+    }
+    let bench = Bench::with_bypass(STAGING_GUILD_ID).await;
+    let recovered = RecoverOnceLedger {
+        inner: bench.ledger.clone(),
+        matched: AutomodMatch {
+            subject: MessageSubject {
+                guild_id: STAGING_GUILD_ID.into(),
+                channel_id: CHANNEL.into(),
+                message_id: BAD.into(),
+                author_id: AUTHOR.into(),
+            },
+            filter: AutomodFilter::BadWords,
+            funnel: FunnelDisposition::CaptureOnly,
+        },
+        recover_next: AtomicBool::new(true),
+    };
+    let outcome = bench
+        .activation
+        .process_with(&recovered, create(BAD, "blocked"), AT)
+        .await
+        .outcome;
+    assert_eq!(
+        (outcome, bench.effects()),
+        (completed(true, CompletionKind::Deleted), (1, 1)),
+        "recovered claim"
+    );
+    bench.mock.shutdown().await;
+}
+
+struct SlowFenceLedger {
+    inner: MemLedger,
+    delay: Duration,
+}
+
+impl AutomodClaimLedger for SlowFenceLedger {
+    type Claim = MemClaim;
+    type Error = String;
+
+    fn author_on_record(&self, author_id: &str) -> bool {
+        self.inner.author_on_record(author_id)
+    }
+
+    fn ledger_claim(
+        &self,
+        key: &DeliveryKey,
+    ) -> impl Future<Output = Result<LedgerClaim<MemClaim>, String>> + Send {
+        self.inner.ledger_claim(key)
+    }
+
+    fn ledger_preserve(
+        &self,
+        claim: &MemClaim,
+        matched: &AutomodMatch,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        self.inner.ledger_preserve(claim, matched)
+    }
+
+    async fn ledger_mark_started(&self, claim: &MemClaim) -> Result<bool, String> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.ledger_mark_started(claim).await
+    }
+
+    fn ledger_complete(
+        &self,
+        claim: &MemClaim,
+        outcome: &StoredOutcome,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        self.inner.ledger_complete(claim, outcome)
+    }
+
+    fn ledger_release(
+        &self,
+        claim: &MemClaim,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        self.inner.ledger_release(claim)
+    }
+
+    fn ledger_record(
+        &self,
+        claim: &MemClaim,
+        subject: &MessageSubject,
+        filter: AutomodFilter,
+        at_iso: &str,
+    ) -> impl Future<Output = Result<ViolationRecord, String>> + Send {
+        self.inner.ledger_record(claim, subject, filter, at_iso)
+    }
+}
+
+/// If the mutation fence finishes after `LAST_START` following a wait, the
+/// delete call's own start limit refuses to send it.
+#[tokio::test(start_paused = true)]
+async fn a_delete_delayed_past_last_start_after_a_wait_is_not_sent() {
+    let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
+    let bench = Bench::new().await;
+    bench.busy(busy_at(0, SHORT));
+    let slow = SlowFenceLedger {
+        inner: bench.ledger.clone(),
+        delay: LAST_START,
+    };
+    let outcome = bench
+        .activation
+        .process_with(&slow, create(BAD, "blocked"), AT)
+        .await
+        .outcome;
+    assert_eq!(
+        (outcome, bench.effects()),
+        (
+            ActivationOutcome::Retained(RetainReason::UncertainDelete),
+            (0, 1)
+        )
+    );
+    bench.mock.shutdown().await;
 }

@@ -367,8 +367,10 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             let gate = self.runtime().target_gate(matched, facts.as_ref());
             let stands = match gate {
                 TargetGate::Allowed | TargetGate::Protected(_) if lane.has_waited() => {
-                    let roles = facts.as_ref().map(|facts| &facts.target.role_ids[..]);
-                    self.still_matches(lane, case.delivery, matched, roles)
+                    let roles = facts
+                        .as_ref()
+                        .map(|facts| explicit_roles(facts, &matched.subject.guild_id));
+                    self.still_matches(lane, case.delivery, matched, roles.as_deref())
                         .await
                 }
                 TargetGate::Allowed | TargetGate::Protected(_) => Some(true),
@@ -449,9 +451,11 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         }
         if stands == Some(false)
             || recovered
-                && facts
-                    .as_ref()
-                    .is_some_and(|facts| self.runtime().bypasses_automod(facts))
+                && facts.as_ref().is_some_and(|facts| {
+                    let mut target_facts = facts.clone();
+                    target_facts.target.role_ids = explicit_roles(facts, &matched.subject.guild_id);
+                    self.runtime().bypasses_automod(&target_facts)
+                })
         {
             let receipt = receipt(true, false, CompletionKind::AlreadyProcessed);
             return self.settle(ledger, claim, matched.funnel, receipt).await;
@@ -809,6 +813,19 @@ impl AutomodFacts for RestAutomodFacts {
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
+}
+
+/// Target role IDs without the implicit `@everyone` role (equal to `guild_id`),
+/// matching Gateway `MESSAGE_CREATE` and REST member payloads so bypass checks
+/// give the same answer with and without a wait.
+fn explicit_roles(facts: &TargetFacts, guild_id: &str) -> Vec<String> {
+    facts
+        .target
+        .role_ids
+        .iter()
+        .filter(|id| id.as_str() != guild_id)
+        .cloned()
+        .collect()
 }
 
 fn member_roles(member: &Value) -> Option<Vec<String>> {

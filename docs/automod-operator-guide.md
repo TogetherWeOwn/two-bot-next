@@ -252,10 +252,11 @@ call again (`crates/discord/src/automod_lane.rs`):
   another try.
 
 The message stays up if the lane is busy for longer, or if Discord answers so slowly
-that the delete could not end within the 12 s that one delivery has. Before the count
-the claim is released, and only another delivery of the message acts on it. After the
-count the claim is `Retained(UncertainDelete)`. A timeout that follows a delete does not
-wait.
+that the delete could not end within the 12 s that one delivery has. It also stays up
+if the author leaves the server before the target lookup finishes, because automod
+cannot verify their roles or protection status. Before the count the claim is released,
+and only another delivery of the message acts on it. After the count the claim is
+`Retained(UncertainDelete)`. A timeout that follows a delete does not wait.
 
 The gateway processes events in order, so the events behind a bad message wait as long
 as it does. That includes everything the voice service answers: room commands such as
