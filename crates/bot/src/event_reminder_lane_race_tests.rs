@@ -190,8 +190,7 @@ async fn refused_reminder(pool: &PgPool, event: &EventReminder) -> NotPosted {
             &event.starts_at,
         )
         .await
-        .err()
-        .expect("refused post")
+        .expect_err("refused post")
         .not_posted
         .expect("send-lane refusal proof")
 }
