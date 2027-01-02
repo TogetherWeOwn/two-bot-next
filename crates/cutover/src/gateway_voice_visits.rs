@@ -10,7 +10,7 @@ use two_bot_core::voice_visits::{
 };
 use two_bot_core::{format_iso_millis, parse_iso_millis, EventType, FunnelEvent, Snowflake};
 
-fn is_voice_half(event: &FunnelEvent) -> bool {
+pub(super) fn is_voice_half(event: &FunnelEvent) -> bool {
     matches!(
         event.event_type,
         EventType::VoiceSessionStart | EventType::VoiceSessionEnd
@@ -65,7 +65,10 @@ pub(super) async fn keep_one_row_per_half(
                 kept.push(event);
                 continue;
             };
-            let history = histories.get_mut(&member).expect("history of every member");
+            let Some(history) = histories.get_mut(&member) else {
+                kept.push(event);
+                continue;
+            };
             let found = history.place(&event.source, at_ms, half, seen, |rows| rows.events);
             for event in still_to_insert(history, event, found) {
                 if let Some((_, at_ms, half)) = voice_half(guild, &event) {

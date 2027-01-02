@@ -31,7 +31,7 @@ use thiserror::Error;
 use super::dump_file::{
     cell_input, inspect, is_destination_owned, is_dump_table, DumpContents, DumpError,
     DumpManifest, DumpTableInfo, DumpWriter, SequenceMark, DUMP_TABLES, DUMP_VERSION,
-    OPTIONAL_LEGACY_TABLES,
+    OPTIONAL_LEGACY_TABLES, ROWLESS_ALLOCATORS,
 };
 use super::guild_config::unix_now_iso;
 
@@ -59,10 +59,24 @@ const CLEARED_EXCLUDED_TABLES: &[&str] = &[
     "music_playlists",
 ];
 
-const ERASURE_FENCES: &[(&str, &str)] = &[
+/// What an erasure leaves behind, and the time in it: the newer one always wins.
+pub const ERASURE_FENCES: &[(&str, &str)] = &[
     ("steam_member_erasure_fences", "erased_at"),
     ("music_member_erasure_fences", "fenced_at"),
 ];
+
+/// SQL: a fingerprint of the `events` row that a waiting message names. The
+/// gateway notes such a message in `backfill_cursors`, as the family
+/// `late-message:<guild>:<events row id>:<message time>`. NULL if that row is
+/// gone, and for every other cursor.
+///
+/// In another database, or after a restore, the same id can be another member's
+/// row. So a note may only stay with, or go to, a row with the same fingerprint.
+/// It is a hash because the key of the row has the member ID in it.
+pub const WAITING_FOR_ROW: &str = "(SELECT encode(sha256(convert_to(
+        events.idempotency_key || ' ' || extract(epoch FROM events.recorded_at::timestamptz), 'UTF8')), 'hex')
+    FROM events WHERE events.id =
+        CASE WHEN starts_with(family, 'late-message:') THEN split_part(family, ':', 3)::bigint END)";
 
 /// Total, locale-independent order even for composite keys or tables without
 /// a primary key. Text output is the archive's representation; equal sort keys
@@ -91,7 +105,7 @@ fn batch_size_for(column_count: usize) -> usize {
 /// Audit, in one place so every interpolation site shares it: each
 /// interpolated identifier is either an [`is_dump_table`] allowlist member
 /// (re-checked for file-supplied names), a fixed restore-only name from
-/// `CLEARED_EXCLUDED_TABLES`, or came from the target database itself
+/// `CLEARED_EXCLUDED_TABLES` or `ROWLESS_ALLOCATORS`, or came from the target database itself
 /// (`information_schema` / `pg_attribute`) and is double-quote-escaped;
 /// limits/offsets are integers; row values travel only as bound parameters.
 /// File-supplied *values* never reach this function.
@@ -152,13 +166,16 @@ async fn table_sequences(
     table: &str,
 ) -> Result<Vec<(String, String)>, DbDumpError> {
     let mut sequences: Vec<(String, String)> = sqlx::query_as(
-        "SELECT column_name::text, pg_get_serial_sequence(\
-         quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) \
-         FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND table_name = $1 \
-         AND pg_get_serial_sequence(\
-         quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) IS NOT NULL \
-         ORDER BY ordinal_position",
+        // Not information_schema: it hides a table whose rows the login may not read,
+        // and the backup login has only the sequences of ROWLESS_ALLOCATORS.
+        "SELECT attname::text, \
+         pg_get_serial_sequence(quote_ident(nspname) || '.' || quote_ident(relname), attname) \
+         FROM pg_attribute JOIN pg_class c ON c.oid = attrelid \
+         JOIN pg_namespace n ON n.oid = relnamespace \
+         WHERE nspname = current_schema() AND relname = $1 AND relkind IN ('r', 'p') \
+         AND attnum > 0 AND NOT attisdropped AND pg_get_serial_sequence(\
+         quote_ident(nspname) || '.' || quote_ident(relname), attname) IS NOT NULL \
+         ORDER BY attnum",
     )
     .bind(table)
     .fetch_all(&mut **tx)
@@ -363,11 +380,15 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
     };
 
     let mut sequence_marks = Vec::new();
-    for table in &tables {
-        for (column, sequence) in table_sequences(&mut tx, &table.name).await? {
+    let marked = tables.iter().map(|table| table.name.as_str());
+    for table in marked.chain(ROWLESS_ALLOCATORS.iter().map(|(table, _)| *table)) {
+        for (column, sequence) in table_sequences(&mut tx, table).await? {
+            if !is_dump_table(table) && !ROWLESS_ALLOCATORS.contains(&(table, &column)) {
+                continue;
+            }
             let state = sequence_state(&mut tx, &sequence).await?;
             sequence_marks.push(SequenceMark {
-                table: table.name.clone(),
+                table: table.to_owned(),
                 column,
                 last_value: state.last_value,
                 is_called: state.is_called,
@@ -376,9 +397,14 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
         }
     }
 
+    let has_journal: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.rollback_journal', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     let manifest = DumpManifest {
         kind: "manifest".to_owned(),
-        version: DUMP_VERSION,
+        version: if has_journal { DUMP_VERSION } else { 22 },
         created_at: unix_now_iso(),
         tables,
         events_sequence: seq.0,
@@ -456,6 +482,11 @@ pub struct RestoreReport {
     /// `voice_access_controls` rows the 0469/0470 replays inserted for
     /// guilds whose restrictions only the legacy stores held.
     pub voice_access_controls_added: u64,
+    /// Guilds the target had purged or queued for a purge, all queued after the
+    /// restore whatever the archive held. Retention still asks Discord first.
+    pub queued_guild_purges: u64,
+    /// Of those, queue rows the archive lacked.
+    queue_rows_added: u64,
     erasure_fence_counts: BTreeMap<&'static str, u64>,
     pub ok: bool,
 }
@@ -479,6 +510,7 @@ impl RestoreReport {
                 archived.saturating_sub(self.translated_voice_command_role_members)
             }
             "voice_access_controls" => archived + self.voice_access_controls_added,
+            "retention_guild_purge_queue" => archived + self.queue_rows_added,
             _ => self
                 .erasure_fence_counts
                 .get(table)
@@ -588,6 +620,25 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     } else {
         None
     };
+    // Rows from before a guild purge do not undo it: the guilds this target lists
+    // stay listed beside the archive's (migration 0516). Read through JSON, because
+    // an older target lacks the column.
+    let purged_guilds: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT guild FROM web_contract_meta meta,
+             jsonb_array_elements_text(COALESCE(to_jsonb(meta) -> 'purged_guild_ids', '[]')) AS guild",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    // Removals the target had queued, with their times: the archive may predate them.
+    let (pending_guilds, pending_since): (Vec<String>, Vec<String>) =
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT guild_id, enqueued_at::text FROM retention_guild_purge_queue
+             WHERE guild_id ~ '^[0-9]{17,20}$'",
+        )
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .unzip();
     let mut suspended = Vec::new();
     for (table, trigger) in [
         ("guild_settings", "trg_guild_settings_revision"),
@@ -621,6 +672,17 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         erasure_fence_counts.insert(table, count_of(&mut tx, table).await? as u64);
         cleared_tables.retain(|name| *name != table);
     }
+    let has_waiting = target_tables.contains(&"events")
+        && !columns_of(&mut tx, "backfill_cursors").await?.is_empty();
+    let waiting: Vec<(String, Option<String>)> = if has_waiting {
+        sqlx::query_as(audited(format!(
+            "SELECT family, {WAITING_FOR_ROW} FROM backfill_cursors WHERE starts_with(family, 'late-message:')"
+        )))
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
     sqlx::query(audited(format!("TRUNCATE {}", cleared_tables.join(", "))))
         .execute(&mut *tx)
         .await?;
@@ -636,6 +698,36 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     }
     if manifest.sequence_marks.is_empty() {
         tracing::warn!(version = manifest.version, "archive carries no sequence marks; allocators resume past the restored rows and the target's own position only");
+    }
+    let unmarked = manifest.missing_rowless_allocators();
+    if !unmarked.is_empty() {
+        tracing::warn!(
+            version = manifest.version,
+            "archive has no position for {}. A fresh target may reuse these ids",
+            unmarked.join(", ")
+        );
+    }
+    for (table, column) in ROWLESS_ALLOCATORS {
+        let mark = manifest.sequence_mark(table, column);
+        let sequences = table_sequences(&mut tx, table).await?;
+        match sequences.iter().find(|(name, _)| name == column) {
+            Some((_, sequence)) => {
+                if !cleared_tables.contains(table) {
+                    // The journal survives restore. Block inserts while reading
+                    // its current position and restarting the sequence.
+                    sqlx::query(audited(format!("LOCK TABLE {table} IN SHARE MODE")))
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                restart_sequence(&mut tx, &[(table, column)], sequence, mark).await?;
+            }
+            None if mark.is_none() => {}
+            None => {
+                return Err(DbDumpError::Refused(format!(
+                    "{table}.{column} is absent from target; refusing to lose its archived position — provision the matching schema first"
+                )))
+            }
+        }
     }
     for &table in &target_tables {
         for (column, sequence) in table_sequences(&mut tx, table).await? {
@@ -767,6 +859,23 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
                     "archive has event-store captures for suppressed members".into(),
                 ));
             }
+        }
+    }
+
+    if !waiting.is_empty() {
+        let (families, before): (Vec<String>, Vec<Option<String>>) = waiting.into_iter().unzip();
+        let dropped = sqlx::query(audited(format!(
+            "DELETE FROM backfill_cursors WHERE starts_with(family, 'late-message:') AND NOT EXISTS (
+                 SELECT FROM unnest($1::text[], $2::text[]) AS noted (noted_family, noted_row)
+                 WHERE noted_family = family AND noted_row = {WAITING_FOR_ROW})"
+        )))
+        .bind(families)
+        .bind(before)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if dropped > 0 {
+            tracing::warn!(dropped, "late messages waited for rows that the archive does not have; restore dropped them");
         }
     }
 
@@ -986,6 +1095,57 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         .await?;
     }
 
+    // The archive may be older than any purge or removal the target knows, whether or
+    // not the archive lists the guild too: a guild can return, be backed up, then leave
+    // and be purged again. Queue every one. The target's own queue time wins over the
+    // archive's, so a deadline keeps running; a guild only listed keeps any archived
+    // time. The bot's retention deletes the rows once Discord confirms the bot is out,
+    // holds them while that is unknown, and the gateway cancels the purge of a guild the
+    // bot is in. The list alone never purges.
+    let pending: Vec<bool> = sqlx::query_scalar(
+        "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+         SELECT guild, since::timestamptz FROM unnest($1::text[], $2::text[]) AS p(guild, since)
+         ON CONFLICT (guild_id) DO UPDATE SET enqueued_at = EXCLUDED.enqueued_at
+         RETURNING xmax = 0",
+    )
+    .bind(&pending_guilds)
+    .bind(&pending_since)
+    .fetch_all(&mut *tx)
+    .await?;
+    let listed: Vec<bool> = sqlx::query_scalar(
+        "INSERT INTO retention_guild_purge_queue (guild_id)
+         SELECT guild FROM unnest($1::text[]) AS listed(guild)
+         ON CONFLICT (guild_id) DO NOTHING
+         RETURNING xmax = 0",
+    )
+    .bind(&purged_guilds)
+    .fetch_all(&mut *tx)
+    .await?;
+    let queue_rows_added = pending
+        .iter()
+        .chain(&listed)
+        .filter(|&&added| added)
+        .count() as u64;
+    let mut queued: Vec<&String> = pending_guilds.iter().chain(&purged_guilds).collect();
+    queued.sort();
+    queued.dedup();
+    let queued_guild_purges = queued.len() as u64;
+    if !purged_guilds.is_empty() {
+        let kept = sqlx::query(
+            "UPDATE web_contract_meta
+             SET purged_guild_ids = ARRAY(SELECT DISTINCT unnest(purged_guild_ids || $1::text[]) ORDER BY 1)
+             WHERE singleton",
+        )
+        .bind(&purged_guilds)
+        .execute(&mut *tx)
+        .await?;
+        if kept.rows_affected() != 1 {
+            return Err(DbDumpError::Refused(
+                "the target lists purged guilds, and the restore left no web contract row to keep them in".into(),
+            ));
+        }
+    }
+
     if missing.contains(&"guild_settings_revision") {
         let columns = columns_of(&mut tx, "guild_settings_revision").await?;
         if columns.iter().any(|(name, _)| name == "singleton")
@@ -1057,6 +1217,8 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         translated_voice_command_role_members,
         translated_voice_creation_gates,
         voice_access_controls_added,
+        queued_guild_purges,
+        queue_rows_added,
         erasure_fence_counts,
         ok: true,
     };
@@ -1097,6 +1259,7 @@ pub async fn end_stay_proofs(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Er
             "verified_checkpoint",
             "UPDATE gateway_sessions SET verified_checkpoint = NULL",
         ),
+        ("gateway_starts", "singleton", "DELETE FROM gateway_starts"),
     ] {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM pg_attribute

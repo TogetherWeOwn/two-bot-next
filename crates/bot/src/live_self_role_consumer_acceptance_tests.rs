@@ -192,23 +192,23 @@ async fn reaction_entry_observes_off_moved_foreign_and_deleted_snapshots() {
     let (mut writer, live) = live_channel();
     service.set_live_settings(live);
     let old = reaction_on(&boot);
-    assert!(service.reaction_input(&old, false).is_some());
+    assert!(service.reaction_input(&old, false, "fixture", 1).is_some());
     publish(&mut writer, 1, SR_GUILD, Some(json!([])));
     assert!(
-        service.reaction_input(&old, false).is_none(),
+        service.reaction_input(&old, false, "fixture", 1).is_none(),
         "published off must reach reaction_input"
     );
     assert!(
-        service.reaction_input(&old, true).is_none(),
+        service.reaction_input(&old, true, "fixture", 1).is_none(),
         "removal uses the same live source"
     );
 
     let moved = catalogue(PanelMode::Reaction, SR_MOVED, "new", SR_LIVE_ROLE);
     publish(&mut writer, 2, SR_GUILD, Some(moved.clone()));
-    assert!(service.reaction_input(&old, false).is_none());
+    assert!(service.reaction_input(&old, false, "fixture", 1).is_none());
     for remove in [false, true] {
         let input = service
-            .reaction_input(&reaction_on(&panel(&moved)), remove)
+            .reaction_input(&reaction_on(&panel(&moved)), remove, "fixture", 1)
             .expect("new reaction source");
         assert_eq!(input.panel.message_id, "100000000000000018");
         assert_eq!(input.panel.options[0].role_id, SR_LIVE_ROLE);
@@ -217,20 +217,22 @@ async fn reaction_entry_observes_off_moved_foreign_and_deleted_snapshots() {
         );
     }
     publish(&mut writer, 3, SR_GUILD + 1, Some(json!([])));
-    assert!(service.reaction_input(&old, false).is_some());
+    assert!(service.reaction_input(&old, false, "fixture", 1).is_some());
     publish(&mut writer, 4, SR_GUILD, Some(json!([])));
-    assert!(service.reaction_input(&old, false).is_none());
+    assert!(service.reaction_input(&old, false, "fixture", 1).is_none());
     publish(&mut writer, 5, SR_GUILD, None);
     assert!(
-        service.reaction_input(&old, true).is_some(),
+        service.reaction_input(&old, true, "fixture", 1).is_some(),
         "delete restores boot"
     );
     let mut bot = old.clone();
     bot.user_id = Id::new(SR_BOT);
-    assert!(service.reaction_input(&bot, false).is_none());
+    assert!(service.reaction_input(&bot, false, "fixture", 1).is_none());
     let mut foreign = old;
     foreign.guild_id = Some(Id::new(SR_GUILD + 1));
-    assert!(service.reaction_input(&foreign, false).is_none());
+    assert!(service
+        .reaction_input(&foreign, false, "fixture", 1)
+        .is_none());
     assert!(mock.requests().is_empty());
     mock.shutdown().await;
 }

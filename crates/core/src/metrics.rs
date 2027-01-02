@@ -166,6 +166,7 @@ pub const JOBS: &[&str] = &[
     "event_social",
     "retention_alerts",
     "member_count",
+    "retention_unqueued",
     "giveaway_countdown",
     "giveaway_draw",
     "other",
@@ -805,11 +806,11 @@ struct Histogram {
 
 impl Histogram {
     fn observe(&mut self, duration: Duration, bounds: &[u64]) {
-        let micros = duration.as_micros().min(u64::MAX as u128) as u64;
+        let elapsed = crate::temporal::Span::from(duration);
         self.count = self.count.saturating_add(1);
-        self.sum_micros = self.sum_micros.saturating_add(micros);
+        self.sum_micros = self.sum_micros.saturating_add(elapsed.floor_micros());
         for (bucket, bound) in self.buckets.iter_mut().zip(bounds) {
-            if micros <= *bound {
+            if elapsed <= Duration::from_micros(*bound).into() {
                 *bucket = bucket.saturating_add(1);
             }
         }
@@ -886,7 +887,9 @@ struct Values {
     game_price_cache_hits: u64,
     game_price_link_renders: u64,
     rsvp_refused: u64,
+    choices_refused: u64,
     dispatch_waits: u64,
+    sessions_refused: u64,
     onboarding_start: [u64; 2],
     latency_micros: Option<u64>,
     handler: Histogram,
@@ -994,6 +997,7 @@ struct Values {
     retention_returns_unrecorded: u64,
     /// `None` until this process has read it from the database.
     retention_deletions_missed: Option<u64>,
+    retention_unqueued_servers: Option<u64>,
     /// `None` until READY has listed the servers.
     configured_guild_absent: Option<bool>,
     /// Ticket component interactions refused before spawning because the
@@ -1281,6 +1285,16 @@ impl Metrics {
         values.missed_events = values.missed_events.saturating_add(count);
     }
 
+    /// One choice or menu refused at reception: its member, or all members together, had
+    /// too many open. No job and no acknowledgement comes from it.
+    pub fn gateway_choice_refused(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.choices_refused = values.choices_refused.saturating_add(1);
+    }
+
     /// One RSVP interaction refused at reception: the in-flight RSVP bound
     /// (`RSVP_IN_FLIGHT_LIMIT`) was exhausted, so no prepare task spawned
     /// and nothing entered the serial drain. The dispatch advances without
@@ -1300,6 +1314,16 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.dispatch_waits = values.dispatch_waits.saturating_add(1);
+    }
+
+    /// Discord refused to continue a gateway session, so events may be lost.
+    /// Counts sessions, never events.
+    pub fn gateway_session_refused(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.sessions_refused = values.sessions_refused.saturating_add(1);
     }
 
     pub fn onboarding_start(&self, completed: bool) {
@@ -1905,6 +1929,16 @@ impl Metrics {
         values.retention_deletions_missed = Some(missed);
     }
 
+    /// At least this many servers have data and no queued purge, and the bot is not in
+    /// them. Only 0 is exact. `None` is unknown and takes the last count away.
+    pub fn set_retention_unqueued_servers(&self, servers: Option<u64>) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_unqueued_servers = servers;
+    }
+
     /// Is the connected bot outside its configured server?
     pub fn set_configured_guild_absent(&self, absent: bool) {
         let mut values = self
@@ -2369,9 +2403,21 @@ impl Metrics {
         );
         scalar(
             &mut out,
+            "two_bot_gateway_choices_refused_total",
+            "counter",
+            values.choices_refused,
+        );
+        scalar(
+            &mut out,
             "two_bot_gateway_dispatch_waits_total",
             "counter",
             values.dispatch_waits,
+        );
+        scalar(
+            &mut out,
+            "two_bot_gateway_sessions_refused_total",
+            "counter",
+            values.sessions_refused,
         );
         header(
             &mut out,
@@ -3156,6 +3202,10 @@ impl Metrics {
             let name = "two_bot_retention_deletions_missed";
             scalar(&mut out, name, "gauge", missed);
         }
+        if let Some(servers) = values.retention_unqueued_servers {
+            let name = "two_bot_retention_unqueued_servers";
+            scalar(&mut out, name, "gauge", servers);
+        }
         scalar(
             &mut out,
             "two_bot_ticket_component_drops_total",
@@ -3720,7 +3770,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 24);
+            assert_eq!(JOBS.len(), 25);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3769,7 +3819,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 24);
+            assert_eq!(JOBS.len(), 25);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -4602,6 +4652,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_count_of_unqueued_servers_is_not_zero() {
+        let metrics = Metrics::default();
+        let gauge = |servers| {
+            metrics.set_retention_unqueued_servers(servers);
+            let text = metrics.render(None);
+            let value = |line: &str| {
+                let value = line.strip_prefix("two_bot_retention_unqueued_servers ")?;
+                Some(value.to_owned())
+            };
+            text.lines().find_map(value)
+        };
+        assert_eq!(gauge(None), None);
+        assert_eq!(gauge(Some(0)).as_deref(), Some("0"));
+        assert_eq!(gauge(Some(2)).as_deref(), Some("2"));
+        assert_eq!(gauge(None), None, "the last count is gone");
+    }
+
+    #[test]
     fn configured_guild_gauge_is_absent_until_ready() {
         let metrics = Metrics::default();
         let gauge = |metrics: &Metrics| {
@@ -5081,16 +5149,22 @@ mod tests {
         assert!(text.contains("two_bot_gateway_disconnects_total 0\n"));
         assert!(text.contains("two_bot_gateway_missed_events_total 0\n"));
         assert!(text.contains("two_bot_gateway_rsvp_refused_total 0\n"));
+        assert!(text.contains("two_bot_gateway_choices_refused_total 0\n"));
+        assert!(text.contains("two_bot_gateway_sessions_refused_total 0\n"));
         metrics.gateway_disconnect();
         metrics.gateway_missed_events(0);
         metrics.gateway_missed_events(3);
         metrics.gateway_rsvp_refused();
+        metrics.gateway_choice_refused();
         metrics.gateway_dispatch_wait();
+        metrics.gateway_session_refused();
         let text = metrics.render(None);
         assert!(text.contains("two_bot_gateway_dispatch_waits_total 1\n"));
+        assert!(text.contains("two_bot_gateway_sessions_refused_total 1\n"));
         assert!(text.contains("two_bot_gateway_disconnects_total 1\n"));
         assert!(text.contains("two_bot_gateway_missed_events_total 3\n"));
         assert!(text.contains("two_bot_gateway_rsvp_refused_total 1\n"));
+        assert!(text.contains("two_bot_gateway_choices_refused_total 1\n"));
         {
             let mut values = metrics.0.lock().unwrap();
             values.disconnects = u64::MAX;

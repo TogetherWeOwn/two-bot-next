@@ -1,5 +1,6 @@
 //! Dev-only disposable Postgres fixtures. Never depend on this crate at runtime.
 
+pub mod exhaustive;
 pub mod pipeline_integrity;
 
 use anyhow::{bail, Context, Result};
@@ -16,6 +17,42 @@ use url::Url;
 /// offers hybrid X25519MLKEM768 key exchange first.
 pub fn rustls_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
+}
+
+/// Read time of the website's list that [`KNOWN_HIDES`] stores.
+pub const KNOWN_LIST: &str = "2026-12-20T00:00:00.000Z";
+
+/// Every source of leaderboard hides is known for the guild bound as `$1`, so
+/// its boards can be read once the website confirms [`KNOWN_LIST`].
+pub const KNOWN_HIDES: &str = "UPDATE web_contract_meta
+    SET web_hides_synced_at = '2026-12-20T00:00:00Z', support_hides_confirmed_at = now(),
+        hides_guild_id = $1";
+
+/// The website's answer to the bot's question about hides: status and body.
+/// Returns its origin. The thread serves until the test process ends.
+pub fn website_answering(status: u16, body: String) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind website double");
+    let origin = format!("http://{}", listener.local_addr().expect("bound address"));
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let _ = socket.read(&mut [0; 2048]);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 {status} Test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    origin
+}
+
+/// One website per test process, confirming [`KNOWN_LIST`].
+pub fn confirming_website() -> &'static str {
+    static ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(|| {
+        website_answering(200, serde_json::json!({ "list": KNOWN_LIST }).to_string())
+    })
 }
 
 /// Validate before any connection is opened. Errors never echo the URL.
@@ -219,7 +256,7 @@ fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
 /// Cluster roles that grant migrations check for, and some tests create. The
 /// template key includes which exist, so a template never freezes the grants
 /// of an earlier role state.
-const TEMPLATE_ROLE_GATES: [&str; 2] = ["two_bot_migrator_ro", "two_bot_runtime"];
+const TEMPLATE_ROLE_GATES: [&str; 3] = ["two_bot_migrator_ro", "two_bot_runtime", "two_web_reader"];
 
 /// Fingerprint everything that decides what `Migrator::run` applies, plus the
 /// gating roles that exist. Fields are length-prefixed so they cannot shift.
@@ -845,6 +882,41 @@ impl TestDatabase {
         &self.cleanup.as_ref().expect("fixture not closed").name
     }
 
+    /// Another database with all that this one has now. So several cases can start from one
+    /// state, without the setup for each of them. PostgreSQL copies a database only while
+    /// nobody is connected to it. So this closes the pool, and [`Self::pool`] is a new one.
+    pub async fn copy(&mut self) -> Result<Self> {
+        let source = self.cleanup.as_mut().expect("fixture not closed");
+        anyhow::ensure!(
+            source.independent_pools.get_mut().unwrap().is_empty(),
+            "a database with an independent pool cannot be copied"
+        );
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(source.admin.connect_options().as_ref().clone())
+            .await
+            .context("connect to test bootstrap database")?;
+        let name = fixture_name();
+        let pool = |name: &str| {
+            let options = source.pool.connect_options().as_ref().clone();
+            let options = options.database(name).application_name(name);
+            source.pool.options().clone().connect_lazy_with(options)
+        };
+        let (again, pool) = (pool(&source.name), pool(&name));
+        std::mem::replace(&mut source.pool, again).close().await;
+        let delays = &SETUP_DDL_RETRY_DELAYS;
+        clone_database_with_retry(&source.admin, &name, &source.name, delays).await?;
+        Ok(Self {
+            cleanup: Some(Cleanup {
+                admin,
+                pool,
+                independent_pools: std::sync::Mutex::new(Vec::new()),
+                name,
+            }),
+        })
+    }
+
     /// Await verified teardown without cancelling it if the caller is dropped.
     pub async fn close(mut self) -> Result<()> {
         let cleanup = self.cleanup.take().expect("fixture not closed");
@@ -1182,7 +1254,15 @@ mod tests {
             let roles: Vec<String> = roles.iter().map(|r| r.to_string()).collect();
             template_name_for(template_fingerprint(&m, &roles))
         };
-        assert_eq!(key(&TEMPLATE_ROLE_GATES), "two_bot_tpl_ded642b5b32f6d37");
+        assert_eq!(
+            key(&["two_bot_migrator_ro", "two_bot_runtime"]),
+            "two_bot_tpl_ded642b5b32f6d37"
+        );
+        assert_ne!(
+            key(&["two_bot_migrator_ro", "two_bot_runtime"]),
+            key(&TEMPLATE_ROLE_GATES)
+        );
+        assert_eq!(key(&TEMPLATE_ROLE_GATES), "two_bot_tpl_426ca7ac7127d66f");
         assert_ne!(key(&["two_bot_runtime"]), key(&TEMPLATE_ROLE_GATES));
         assert_ne!(key(&["two_bot_runtime"]), tpl_name(&m));
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");

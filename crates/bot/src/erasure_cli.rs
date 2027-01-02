@@ -2,7 +2,7 @@
 
 #![allow(clippy::print_stdout)]
 
-use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
+use two_bot_cutover::member_erasure::{erase_member, kept_for_unban, ErasureMode};
 
 pub(crate) const USAGE: &str = "\
   two-bot erase-member --guild <id> --user <id> [--execute]
@@ -83,11 +83,17 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
         }
     };
     let result = erase_member(db.pool(), &args.guild, &args.user, mode).await;
+    let kept = kept_for_unban(db.pool(), &args.guild, &args.user).await;
     db.close().await;
     match result {
         Ok(report) => {
             for row in report {
                 println!("{}\t{}", row.table, row.rows);
+            }
+            match kept {
+                Ok(0) => {}
+                Ok(rows) => println!("kept until the temporary ban has ended\t{rows}"),
+                Err(_) => println!("kept until the temporary ban has ended\tunknown"),
             }
             println!(
                 "{}",

@@ -646,12 +646,34 @@ pub(crate) async fn shutdown_requested(mut shutdown: tokio::sync::watch::Receive
 pub(crate) async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
 
-    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-    let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+    let mut term = match signal(SignalKind::terminate()) {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            tracing::error!(msg = "signal_handler_failed", signal = "SIGTERM", %error, "failed to install SIGTERM handler");
+            None
+        }
+    };
+    let mut int = match signal(SignalKind::interrupt()) {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            tracing::error!(msg = "signal_handler_failed", signal = "SIGINT", %error, "failed to install SIGINT handler");
+            None
+        }
+    };
 
     tokio::select! {
-        _ = term.recv() => tracing::info!(msg = "shutdown_started", signal = "SIGTERM", "SIGTERM received; draining"),
-        _ = int.recv() => tracing::info!(msg = "shutdown_started", signal = "SIGINT", "SIGINT received; draining"),
+        _ = async {
+            match term.as_mut() {
+                Some(stream) => { stream.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => tracing::info!(msg = "shutdown_started", signal = "SIGTERM", "SIGTERM received; draining"),
+        _ = async {
+            match int.as_mut() {
+                Some(stream) => { stream.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => tracing::info!(msg = "shutdown_started", signal = "SIGINT", "SIGINT received; draining"),
     }
 }
 

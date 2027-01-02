@@ -23,6 +23,9 @@ impl DiscordError {
     pub fn is_safe_pre_mutation(&self) -> bool {
         false
     }
+    pub fn is_admission_blocked(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -573,6 +576,14 @@ pub mod lfg_store {
         _next_at: time::OffsetDateTime,
     ) -> Result<(), Error> {
         panic!("close repair is outside this offline acceptance slice")
+    }
+    pub async fn free_departed_lfg_seats(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+        _now: time::OffsetDateTime,
+    ) -> Result<u64, Error> {
+        panic!("the sweep is outside this offline acceptance slice")
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]

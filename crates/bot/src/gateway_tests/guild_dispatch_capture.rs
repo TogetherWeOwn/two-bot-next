@@ -136,3 +136,56 @@ async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
     mock.task.abort();
     db.close().await;
 }
+
+const EXPECT_POLLS: &str = "POLL_CAPTURE_TEST_EXPECT_INTENT";
+
+#[test]
+fn isolated_poll_intents() {
+    let Ok(polls) = std::env::var(EXPECT_POLLS) else {
+        return;
+    };
+    let config = two_bot_core::Config::from_env().expect("synthetic config parses");
+    let intents = match crate::gateway_prerequisites(&config) {
+        Ok((_, _, guild)) => {
+            ShardState::for_deployment(Arc::new(RwLock::new(GatewayState::Armed)), guild)
+                .intents(Intents::empty())
+        }
+        Err(_) => Intents::empty(),
+    };
+    assert_eq!(
+        intents.contains(Intents::GUILD_MESSAGE_POLLS),
+        polls.parse::<bool>().unwrap()
+    );
+}
+
+#[test]
+fn poll_capture_gate_follows_the_deployment_config() {
+    const NAME: &str = "gateway_tests::guild_dispatch_capture::isolated_poll_intents";
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../wrangler/test/fixtures/event-store-polls.json"
+    ))
+    .expect("poll config fixture");
+    for on in [false, true] {
+        assert!(cases.iter().any(|case| case["polls"] == on), "polls {on}");
+    }
+    for case in &cases {
+        let env = case["env"].as_object().expect("case env");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env_clear()
+            .env(EXPECT_POLLS, case["polls"].to_string())
+            .envs(
+                env.iter()
+                    .map(|(name, value)| (name, value.as_str().unwrap())),
+            )
+            .output()
+            .expect("run the isolated config probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{}: {stdout}{stderr}",
+            case["name"]
+        );
+    }
+}

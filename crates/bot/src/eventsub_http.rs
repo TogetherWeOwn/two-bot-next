@@ -686,6 +686,10 @@ async fn receive(
     }
 
     two_bot_core::metrics::global().eventsub_received();
+    #[expect(
+        clippy::expect_used,
+        reason = "EventSub webhook secret RwLock critical sections only clone or swap the secret value"
+    )]
     let secret = state
         .secret
         .read()
@@ -801,6 +805,7 @@ async fn receive(
 
 #[cfg(test)]
 mod tests {
+    mod bug_53c967e6;
     use super::*;
     use axum::{body::Body, http::Request};
     use hmac::{Hmac, KeyInit, Mac};
@@ -1833,8 +1838,7 @@ mod tests {
                 assert!(rendered.contains("[REDACTED]"));
             }
         }
-        let capture = crate::tracing_capture::global();
-        let start = capture.text().len();
+        let mark = crate::tracing_capture::global().mark();
         let state = Arc::new(ReceiverState::new(&reload_config_for(&old_secret)));
         let bound = router(Arc::clone(&state));
         let body = challenge_body();
@@ -1862,7 +1866,7 @@ mod tests {
         assert_eq!(&accepted_bytes[..], b"synthetic-challenge-0001");
         tracing::info!("reload log capture live");
 
-        let text = capture.text().split_off(start);
+        let text = mark.text();
         assert!(
             text.contains("reload log capture live"),
             "log capture missed events; the redaction assertions would pass vacuously"

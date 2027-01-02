@@ -56,6 +56,8 @@ pub mod custom_command_service;
 pub mod custom_command_store;
 pub mod custom_commands;
 #[cfg(feature = "db")]
+pub mod database_pool;
+#[cfg(feature = "db")]
 pub mod database_roles;
 pub mod database_tls;
 pub mod database_url;
@@ -82,6 +84,10 @@ pub mod game_activity;
 #[cfg(feature = "db")]
 pub mod game_activity_store;
 pub mod game_night;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3500, #3720, and #3802 edit this module; audited 0 outside-data panics"
+)]
 pub mod gateway_funnel;
 pub mod gateway_session;
 pub mod giveaway;
@@ -98,6 +104,10 @@ pub mod interaction_scope;
 pub mod internal_action_config;
 #[cfg(feature = "db")]
 pub mod internal_action_store;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3451 edits this module; audited 0 outside-data panics"
+)]
 pub mod internal_actions;
 pub mod internal_settings;
 pub mod invites;
@@ -123,6 +133,10 @@ pub mod member_moderation;
 pub mod member_moderation_store;
 pub mod membership;
 pub mod message_safety;
+#[expect(
+    clippy::unwrap_used,
+    reason = "deferred while open PR #3696 edits this module; audited 0 outside-data panics"
+)]
 pub mod metrics;
 pub mod moderation;
 pub mod moderation_recent;
@@ -156,6 +170,7 @@ pub mod scheduled_events;
 pub mod scheduled_store;
 pub mod secret;
 pub mod tempban_inventory;
+pub mod temporal;
 pub use secret::Secret;
 #[cfg(feature = "db")]
 pub mod event_instance_store;
@@ -271,8 +286,9 @@ pub use containment::{
     ContainmentAlert, ContainmentDisposition, ContainmentEventState, ContainmentIncident,
     ContainmentIncidentState, ContainmentPolicy, ContainmentPolicyError, ContainmentReason,
     ContainmentRole, ContainmentSignal, DestructiveAction, DestructiveAuditEvent,
-    QuarantineFailure, QuarantinePlan, QuarantineRefusal, CONTAINMENT_ALERT_EVENT,
-    CONTAINMENT_ALERT_MAX_IDS, CONTAINMENT_SUPPRESSED_EVENT,
+    QuarantineFailure, QuarantinePlan, QuarantineRefusal, UnrecordedContainment,
+    UnrecordedObservation, CONTAINMENT_ALERT_EVENT, CONTAINMENT_ALERT_MAX_IDS,
+    CONTAINMENT_SUPPRESSED_EVENT,
 };
 #[cfg(feature = "db")]
 pub use custom_command_store::{
@@ -303,15 +319,15 @@ pub use feature_commands::{
 };
 pub use funnel::{
     format_iso_millis, idempotency_key, is_measurable_gate_clearing, now_iso, parse_iso_millis,
-    EventType, FunnelEvent, Snowflake, MESSAGE_RUNGS,
+    place_message, EventType, FunnelEvent, MessageLadder, Snowflake, MESSAGE_RUNGS,
 };
 pub use giveaway::{
-    adjudicate_eligibility, draw, draw_seed, eligible_hash, extend_deadline_ms, is_due,
-    mint_draw_nonce, parse_requirements, parse_reroll_kind, reroll_kind_single, resume_deadline_ms,
-    single_reroll_keep, single_reroll_pool, transition, validate_duration_seconds,
-    validate_new_giveaway, validate_prize, validate_winners_count, Eligibility, GiveawayError,
-    GiveawayEvent, GiveawayRequirements, GiveawayStatus, MemberStanding, NewGiveawayInput,
-    RerollKind, ValidatedGiveaway, DURATION_MAX_SECONDS, DURATION_MIN_SECONDS, EXTEND_MAX_SECONDS,
+    adjudicate_eligibility, draw, draw_seed, eligible_hash, is_due, mint_draw_nonce,
+    parse_requirements, parse_reroll_kind, reroll_kind_single, single_reroll_keep,
+    single_reroll_pool, transition, validate_duration_seconds, validate_new_giveaway,
+    validate_prize, validate_winners_count, Eligibility, GiveawayError, GiveawayEvent,
+    GiveawayRequirements, GiveawayStatus, MemberStanding, NewGiveawayInput, RerollKind,
+    ValidatedGiveaway, DURATION_MAX_SECONDS, DURATION_MIN_SECONDS, EXTEND_MAX_SECONDS,
     EXTEND_MIN_SECONDS, FIRST_DRAW_NO, PRIZE_MAX_CHARS, PRIZE_MIN_CHARS, REQUIREMENT_MAX_AGE_DAYS,
     REROLL_KIND_FULL, WINNERS_MAX, WINNERS_MIN,
 };
@@ -367,7 +383,8 @@ pub use leveling_store::{
     award_message as award_leveling_message, award_voice as award_leveling_voice,
     current_award as current_leveling_award, leaderboard as leveling_leaderboard,
     profile as leveling_profile, replace_role_rewards as replace_leveling_role_rewards,
-    role_rewards as leveling_role_rewards, LevelingStoreError,
+    role_rewards as leveling_role_rewards, seasonal_leaderboard_stamped, seasonal_sparks_stamped,
+    visibility_unchanged, visible_rank_stamped, LevelingStoreError, VisibilityStamp,
 };
 pub use lfg::{
     adjudicate_signup, close_reply, created_reply, iso_millis_utc, leave_reply, lfg_content,
@@ -453,8 +470,8 @@ pub use rsvp::{
 #[cfg(feature = "db")]
 pub use rsvp_store::{
     compensate_checkin_write, compensate_rsvp_write, list_rsvps, prune_rsvp_history, put_rsvp,
-    put_rsvp_with_audit, record_checkin, record_checkin_with_audit, write_audit, CheckinWrite,
-    RsvpStoreError,
+    put_rsvp_with_audit, put_rsvp_with_audit_waiting, record_checkin, record_checkin_with_audit,
+    record_checkin_with_audit_waiting, write_audit, CheckinWrite, LockWait, RsvpStoreError,
 };
 pub use scheduled::{
     advance_next_run_iso, advance_next_run_ms, clamp_retry_delay_ms, format_iso_ms, lease_until_ms,

@@ -85,7 +85,9 @@ async fn excluded_company(pool: &PgPool) -> usize {
     let tables = [
         "INSERT INTO member_exclusions VALUES ($1, $2, 'raid', 'now')",
         "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)",
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2)",
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source) VALUES ($1, $2, 'discord')",
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source) VALUES ($1, $2, 'web')",
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source) VALUES ($1, $2, 'support')",
         "INSERT INTO member_beacon_opt_outs (guild_id, member_id) VALUES ($1, $2)",
         "INSERT INTO retention_deletion_requests (request_id, guild_id, user_id) VALUES ('a', $1, $2)",
         // Erased since, so what is left from before does not count. They may start again.
