@@ -110,6 +110,7 @@ pub mod leveling;
 pub mod leveling_store;
 pub mod lfg;
 pub mod lfg_list;
+pub mod lfg_opening;
 #[cfg(feature = "db")]
 pub mod lfg_store;
 pub mod lobby_beacon;

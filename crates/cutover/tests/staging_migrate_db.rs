@@ -1400,7 +1400,10 @@ async fn applies_0509_after_0513_to_0515() -> TestResult {
         .map(|m| m.version)
         .filter(|v| *v > 508)
         .collect();
-    assert_eq!(newest, [511, 513, 514, 515, 516, 517, 518, 519, 520, 521]);
+    assert_eq!(
+        newest,
+        [511, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522]
+    );
     migrate_with_views(&fx, &Migrator::with_migrations(seed)).await?;
     let mut conn = fx.scratch().await?;
     conn.execute(
@@ -1490,7 +1493,7 @@ async fn applies_0509_after_0513_to_0515() -> TestResult {
     .await?;
     assert_eq!(
         order,
-        [511, 513, 514, 515, 516, 517, 518, 519, 520, 521, 509]
+        [511, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 509]
     );
     conn.close().await?;
     other.close().await?;
