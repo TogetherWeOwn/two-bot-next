@@ -737,6 +737,7 @@ mod posts {
         #[derive(Clone, Copy, Debug)]
         enum Op {
             Claim(&'static str),
+            Start(&'static str),
             Record(&'static str),
             Release(&'static str),
             Wait,
@@ -746,6 +747,7 @@ mod posts {
         let ops = [
             Op::Claim("a"),
             Op::Claim("b"),
+            Op::Start("a"),
             Op::Record("a"),
             Op::Release("a"),
             Op::Wait,
@@ -753,7 +755,7 @@ mod posts {
         let start = || {
             let guild = db.new_guild("sticky_messages");
             db.run(put(&db, &guild));
-            (guild, NOON * 1_000, None::<&str>, None::<i64>)
+            (guild, NOON * 1_000, None::<(&str, bool, i64)>, None::<i64>)
         };
         every_sequence(3, &ops, start, |(guild, clock, sending, posted), op| {
             let pool = db.pool();
@@ -770,12 +772,36 @@ mod posts {
                         ))
                         .map_err(|error| error.to_string())?
                         .is_some();
+                    let expired = sending.is_some_and(|(_, started, claimed_at)| {
+                        !started
+                            && *clock - claimed_at
+                                >= (two_bot_core::sticky::WAITING_CLAIM_EXPIRY_SECONDS * 1000)
+                                    as i64
+                    });
                     let due = posted.is_none_or(|last| *clock - last >= 60_000);
-                    ensure(won == (sending.is_none() && due), || {
+                    ensure(won == ((sending.is_none() || expired) && due), || {
                         format!("won {won}, {sending:?} is sending")
                     })?;
                     if won {
-                        *sending = Some(who);
+                        *sending = Some((who, false, *clock));
+                    }
+                }
+                Op::Start(who) => {
+                    let started = db
+                        .run(sticky::start_sticky_post(
+                            pool,
+                            guild,
+                            "200000000000000001",
+                            who,
+                            "invariants-db-sticky-lock",
+                        ))
+                        .map_err(|error| error.to_string())?;
+                    let expected = matches!(*sending, Some((owner, false, _)) if owner == who);
+                    ensure(started == expected, || {
+                        format!("started {started}, {sending:?} is sending")
+                    })?;
+                    if started {
+                        *sending = Some((who, true, 0));
                     }
                 }
                 Op::Record(who) => {
@@ -789,9 +815,8 @@ mod posts {
                             who,
                         ))
                         .map_err(|error| error.to_string())?;
-                    ensure(done == (*sending == Some(who)), || {
-                        format!("recorded {done}")
-                    })?;
+                    let expected = matches!(*sending, Some((owner, _, _)) if owner == who);
+                    ensure(done == expected, || format!("recorded {done}, {sending:?}"))?;
                     if done {
                         (*sending, *posted) = (None, Some(*clock));
                     }
@@ -805,7 +830,7 @@ mod posts {
                         proof,
                     ))
                     .map_err(|error| error.to_string())?;
-                    if *sending == Some(who) {
+                    if matches!(*sending, Some((owner, _, _)) if owner == who) {
                         *sending = None;
                     }
                 }
