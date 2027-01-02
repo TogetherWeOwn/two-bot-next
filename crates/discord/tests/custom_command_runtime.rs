@@ -714,12 +714,9 @@ async fn messages_behind_a_stuck_lookup_count_from_when_they_were_sent() {
     let (refused, answered) = tokio::join!(
         // An attempt from a second ago refuses the stuck lookup. Its window ends 4 s
         // from now, so it covers the message after 2 s and not the one after 6.5 s.
-        async {
-            left_queued(pool, 8200, 1).await;
-            behind_a_stuck_lookup(&db, &mock, 3333, 8201).await
-        },
+        behind_a_stuck_lookup(&db, &mock, 3333, 8201, Some(8200)),
         // Nothing refuses the stuck lookup. Its own window ends after 5 s.
-        behind_a_stuck_lookup(&db, &mock, 4444, 8301),
+        behind_a_stuck_lookup(&db, &mock, 4444, 8301, None),
     );
     assert_eq!(
         (refused, answered),
@@ -791,6 +788,7 @@ async fn behind_a_stuck_lookup(
     mock: &MockRest,
     member: u64,
     first: u64,
+    prior: Option<u64>,
 ) -> [Result<TextCommandOutcome, String>; 3] {
     let bot_pool = patient_pool(db).await;
     let bot = runtime(bot_pool.clone(), mock, true);
@@ -800,6 +798,11 @@ async fn behind_a_stuck_lookup(
         .execute(&mut *stuck)
         .await
         .unwrap();
+    // Queue the prior attempt only after setup finishes so pool connect and
+    // lock acquisition do not consume the remaining 4 s cooldown window.
+    if let Some(prior) = prior {
+        left_queued(db.pool(), prior, 1).await;
+    }
     let send = |id: u64, after: u64| {
         let (bot, mut input) = (bot.clone(), message(id, "!faq"));
         input.author.id = Id::new(member);
