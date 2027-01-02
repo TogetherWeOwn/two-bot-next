@@ -291,6 +291,10 @@ struct DispatchTasks {
     lanes: [Vec<tokio::task::AbortHandle>; DISPATCH_LIMITS.len()],
     other_guild_replies: Vec<tokio::task::AbortHandle>,
     sticky_waits: HashMap<u64, StickyWait>,
+    /// The last post that Discord answered per channel while its settlement task runs.
+    /// Kept independently of `StickyWait` so a timed-out or cancelled handler cannot drop
+    /// a receipt that a concurrent `/sticky` or `/sticky-remove` must save first.
+    sticky_last_posts: HashMap<u64, PostedSticky>,
     sticky_tasks: Vec<tokio::task::AbortHandle>,
     /// Per-lane drops (test-visible mirror of the global
     /// `two_bot_dispatch_drops_total{lane}` counter, incremented alongside by
@@ -306,9 +310,6 @@ struct StickyWait {
     waiting: Option<tokio::task::AbortHandle>,
     retry: Option<StickyRetry>,
     running_reposts: usize,
-    /// The last post that Discord answered. While its save waits for the database, only this
-    /// process knows it.
-    last_post: Option<PostedSticky>,
 }
 
 #[derive(Clone)]
@@ -3064,14 +3065,23 @@ impl CommandRuntime {
                         guard.armed = false;
                         return ActivityOutcome::Held;
                     }
-                    let state = tasks.sticky_waits.entry(channel).or_default();
-                    state.last_post = Some(post.clone());
+                    tasks.sticky_last_posts.insert(channel, post.clone());
                     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                     let task_handoff = Arc::clone(&handoff);
                     let task = tokio::spawn(async move {
                         let (outcome, lost) = runtime
                             .finish_sticky_post(&channel_id, &post, grant.previous_message_id)
                             .await;
+                        {
+                            let mut tasks = runtime.tasks.lock().expect("command task scope");
+                            if tasks
+                                .sticky_last_posts
+                                .get(&channel)
+                                .is_some_and(|cur| cur.claim_token == post.claim_token)
+                            {
+                                tasks.sticky_last_posts.remove(&channel);
+                            }
+                        }
                         let caller_gone = {
                             let mut state = task_handoff
                                 .lock()
@@ -4045,7 +4055,7 @@ impl CommandRuntime {
     ) -> Result<(), sqlx::Error> {
         let post = channel_id.parse::<u64>().ok().and_then(|channel| {
             let tasks = self.tasks.lock().expect("command task scope");
-            tasks.sticky_waits.get(&channel)?.last_post.clone()
+            tasks.sticky_last_posts.get(&channel).cloned()
         });
         if let Some(post) = post {
             // This changes nothing if the post has lost its claim or is saved already.

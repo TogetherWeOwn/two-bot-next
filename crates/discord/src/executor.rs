@@ -378,19 +378,6 @@ enum AttemptPolicy {
     ReplayGrant,
 }
 
-impl AttemptPolicy {
-    /// Whether an attempt that just got the send lane may still go out.
-    fn may_start(&self) -> bool {
-        match self {
-            Self::StartBy(end) => Instant::now() < *end,
-            Self::If(Wanted(wanted)) => wanted(),
-            Self::RecoverReady | Self::CheckOnly { .. } | Self::IfAsync(_) | Self::ReplayGrant => {
-                true
-            }
-        }
-    }
-}
-
 /// What a call does besides its request while it has the send lane.
 #[derive(Clone)]
 struct LaneStep<T>(Arc<dyn Fn() -> LaneStepFuture<T> + Send + Sync>);
