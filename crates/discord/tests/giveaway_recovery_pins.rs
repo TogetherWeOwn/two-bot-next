@@ -3004,7 +3004,11 @@ async fn a_worker() {
         return;
     };
     let url = std::env::var("TWO_TEST_DATABASE_URL").unwrap();
-    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let options = two_bot_core::database_tls::connect_options(
+        &url,
+        two_bot_core::database_tls::TlsPolicy::LocalOnly,
+    )
+    .unwrap();
     let pool = PgPoolOptions::new().connect_lazy_with(options.database(&database));
     let lane = PgSendAdmission::new(pool.clone(), "mock-token").unwrap();
     let token = "mock-token".to_owned();

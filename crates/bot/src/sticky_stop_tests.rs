@@ -158,7 +158,12 @@ async fn a_stop_during_the_first_try_leaves_the_sticky_open() {
 /// #1572: once the request may have left, only an administrator opens the sticky.
 #[tokio::test]
 async fn a_stop_after_the_request_left_still_locks_the_sticky() {
-    let mut world = World::new([rate_limited(1.0)]).await;
+    // Keep the second POST in flight long enough to stop the bot reliably under CI load.
+    let mut world = World::new([
+        rate_limited(1.0),
+        crate::discord_test_common::ScriptedResponse::status(500).delayed(Duration::from_secs(2)),
+    ])
+    .await;
     world.say_when_due().await;
     let sent = async {
         while world.posts().len() < 2 {

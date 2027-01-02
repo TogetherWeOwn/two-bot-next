@@ -3,10 +3,8 @@
 
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
-use std::str::FromStr as _;
 use std::sync::{atomic::AtomicUsize, Mutex};
 
-use sqlx::postgres::PgConnectOptions;
 use two_bot_core::automod_runtime::{CompletionKind, MessageDelivery, STAGING_GUILD_ID};
 use two_bot_core::gateway_session::ResumePolicy;
 use two_bot_core::send_admission::{
@@ -477,7 +475,11 @@ async fn restart_finishes_what_a_killed_process_left() {
     if let Ok(worker) = std::env::var(CRASH_WORKER) {
         let [database, gateway, rest]: [String; 3] = serde_json::from_str(&worker).unwrap();
         guard_database_url(&database).unwrap();
-        let options = PgConnectOptions::from_str(&database).unwrap();
+        let options = two_bot_core::database_tls::connect_options(
+            &database,
+            two_bot_core::database_tls::TlsPolicy::LocalOnly,
+        )
+        .unwrap();
         let pool = PgPoolOptions::new()
             .connect_with(options.application_name(CRASH_WORKER))
             .await

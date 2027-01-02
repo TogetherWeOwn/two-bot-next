@@ -1186,6 +1186,7 @@ impl HyperTransport {
             response: Some(response),
             accounting: Some(accounting),
             complete_on_receipt,
+            replay_grant,
             status,
             retry_after_header,
             permit,
@@ -1353,6 +1354,7 @@ pub struct PendingHeaders<'a> {
     response: Option<hyper::Response<hyper::body::Incoming>>,
     accounting: Option<crate::ratelimit_guard::ResponseAccounting<'a>>,
     complete_on_receipt: bool,
+    replay_grant: bool,
     status: u16,
     retry_after_header: Option<String>,
     permit: Option<AdmissionPermit>,
@@ -1442,6 +1444,11 @@ impl PendingHeaders<'_> {
                 LaneOutcome::Refused(res.cooldown_for_429())
             }
             VerdictKind::Refused if is_definitive_rejection(res.status) => {
+                LaneOutcome::Refused(None)
+            }
+            VerdictKind::Unknown | VerdictKind::Sent | VerdictKind::Refused
+                if self.replay_grant =>
+            {
                 LaneOutcome::Refused(None)
             }
             VerdictKind::Unknown | VerdictKind::Sent | VerdictKind::Refused => LaneOutcome::Unknown,
