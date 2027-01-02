@@ -15,7 +15,7 @@ use two_bot_core::sticky::store;
 
 /// What can happen to a sticky besides the clean-up.
 #[derive(Clone, Copy, Debug)]
-enum Step {
+pub(super) enum Step {
     /// An administrator changes the text, or makes the sticky again.
     Text,
     Remove,
@@ -26,7 +26,7 @@ enum Step {
 }
 use Step::{Claim, Remove, Text, Unknown};
 
-async fn take(step: Step, pool: &PgPool) {
+pub(super) async fn take(step: Step, pool: &PgPool) {
     match step {
         Text => put_sticky(pool, "new rules").await,
         Remove => {
@@ -48,7 +48,7 @@ async fn take(step: Step, pool: &PgPool) {
 }
 
 /// Whether the sticky is locked, and the attempt that has it. `None` without a sticky.
-async fn lock(pool: &PgPool) -> Option<(bool, Option<String>)> {
+pub(super) async fn lock(pool: &PgPool) -> Option<(bool, Option<String>)> {
     sqlx::query_as("SELECT delivery_uncertain, claim_token FROM sticky_messages")
         .fetch_optional(pool)
         .await

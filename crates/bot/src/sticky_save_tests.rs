@@ -23,18 +23,20 @@ const REMOVE: &str = "DELETE FROM sticky_messages";
 
 /// What happens to a statement when the connection breaks.
 #[derive(Clone, Copy)]
-enum Break {
+pub(super) enum Break {
     /// The database runs it, but the bot does not get the answer.
     AnswerLost,
     /// It never reaches the database.
     Lost,
     /// The database gets it after [`Relay::late`].
     Late,
+    /// Let this matching statement pass through normally so a later match can break.
+    Pass,
 }
-use Break::{AnswerLost, Late, Lost};
+use Break::{AnswerLost, Late, Lost, Pass};
 
 /// Passes everything on between the bot and its database, except what `breaks` says.
-struct Relay {
+pub(super) struct Relay {
     breaks: Mutex<VecDeque<Break>>,
     statement: &'static str,
     /// No connection reaches the database after the first break.
@@ -90,7 +92,7 @@ async fn relay_separates_coalesced_frames_and_reassembles_fragmented_frames() {
 
 impl Relay {
     /// A bot of `world` that reaches the database through the relay.
-    async fn between(
+    pub(super) async fn between(
         world: &mut World,
         statement: &'static str,
         breaks: &[Break],
@@ -151,7 +153,7 @@ impl Relay {
                     && packet[5..].split(|byte| *byte == 0).nth(1) == target.as_deref()
                 {
                     let next = self.breaks.lock().unwrap().pop_front();
-                    if let Some(next) = next {
+                    if let Some(next) = next.filter(|next| !matches!(next, Pass)) {
                         let mut batch = packet;
                         loop {
                             let part = frame(&mut input, true).await?;
@@ -180,7 +182,7 @@ impl Relay {
 
     async fn break_off(&self, next: Break, packet: &[u8], mut server: TcpStream) {
         match next {
-            Lost => return,
+            Lost | Pass => return,
             AnswerLost => {}
             Late => {
                 on(&self.late).await;
@@ -195,8 +197,12 @@ impl Relay {
         on(&self.away).await;
     }
 
-    fn end_the_outage(&self) {
+    pub(super) fn end_the_outage(&self) {
         self.away.send_replace(false);
+    }
+
+    pub(super) fn remaining_breaks(&self) -> usize {
+        self.breaks.lock().unwrap().len()
     }
 }
 
