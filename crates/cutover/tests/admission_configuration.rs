@@ -1,4 +1,6 @@
 //! Cutover's runtime authority parser must refuse before DB or Discord I/O.
+#[path = "support/bounded_command.rs"]
+mod bounded_command;
 #[path = "../../core/tests/support/tracing_capture.rs"]
 mod tracing_capture;
 
@@ -137,15 +139,15 @@ fn admission_bootstrap_tls_spy_child() {
 /// the bounded wait turns that hang into a failure instead of a stuck suite.
 #[test]
 fn admission_bootstrap_tls_spy_refuses_before_any_socket() {
-    use std::io::{ErrorKind, Read as _};
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::io::ErrorKind;
+    use std::time::Duration;
     let spy = std::net::TcpListener::bind("127.0.0.1:0").expect("spy listener");
     let port = spy.local_addr().expect("spy addr").port();
     let url = format!(
         "postgres://fixture-user:fixture-db-password@127.0.0.1:{port}/fixture-db?sslmode=disable"
     );
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
         .env_clear()
         .args([
             "admission_bootstrap_tls_spy_child",
@@ -153,39 +155,17 @@ fn admission_bootstrap_tls_spy_refuses_before_any_socket() {
             "--nocapture",
         ])
         .env("ADMISSION_SPY_PROBE", "1")
-        .env("TWO_DATABASE_URL", &url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn spy probe");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let (status, stdout, stderr) = loop {
-        match child.try_wait().expect("probe wait") {
-            Some(status) => {
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                child
-                    .stdout
-                    .take()
-                    .expect("probe stdout")
-                    .read_to_end(&mut stdout)
-                    .expect("drain probe stdout");
-                child
-                    .stderr
-                    .take()
-                    .expect("probe stderr")
-                    .read_to_end(&mut stderr)
-                    .expect("drain probe stderr");
-                break (status, stdout, stderr);
-            }
-            None if Instant::now() > deadline => {
-                child.kill().ok();
-                let _ = child.wait();
-                panic!("TLS spy probe timed out: from_env dialed instead of refusing");
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
+        .env("TWO_DATABASE_URL", &url);
+    let output = match bounded_command::run_bounded(&mut command, Duration::from_secs(30)) {
+        Ok(output) => output,
+        Err(bounded_command::BoundedError::TimedOut) => {
+            panic!("TLS spy probe timed out: from_env dialed instead of refusing");
+        }
+        Err(bounded_command::BoundedError::Io(error)) => {
+            panic!("probe wait failed: {error}");
         }
     };
+    let (status, stdout, stderr) = (output.status, output.stdout, output.stderr);
     assert!(status.success(), "isolated cutover TLS spy probe failed");
     assert!(String::from_utf8_lossy(&stdout).contains("running 1 test"));
     for text in [
