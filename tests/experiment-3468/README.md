@@ -157,32 +157,12 @@ It is a repository setting, not a file, so this change leaves it alone.
 - Faster SQL in `database_roles` waits for #3451, and so does one test that sleeps 30 s for a
   connection that never comes.
 
-## Repeat it
+## Measuring tools
 
-```sh
-cd tests/experiment-3468
-python3 history.py collect --limit 150 --out runs.json   # the starting numbers
-python3 history.py paths runs.json
-python3 history.py summary runs.json
-python3 history.py kinds runs.json
-
-# In a separate clone. Pushes the lab branch, which starts one run.
-lab-push.sh 8110ad0bb bot                 # before
-lab-push.sh <commit of this branch> bot   # after; also: script, page, and --cold <new name>
-lab-push.sh <commit of this branch> probe-file-fail --as push   # also: folder, data, both; pass
-python3 history.py collect --run <id> --run <id> --out after.json
-python3 history.py table after.json --also failure
-
-# Commit the workflow to a branch named experiment/ci-time-3468-replay and push it.
-python3 replay.py workflow <commit of this branch> .github/workflows/replay.yml
-python3 replay.py check <run id>
-python3 replay.py routes
-python3 same_tests.py <old run id> <new run id>
-bash docs_gap.sh                          # from the repository root
-```
-
-A new branch has no exact cache for these jobs until `main` has run once. `lab.py jobs --save-cache`
-stores one for the lab branch.
+The one-off measuring scripts used to collect these numbers (`docs_gap.sh`, `history.py`,
+`known-failures.json`, `lab-push.sh`, `lab.py`, `probe.sh`, `replay.py`, `same_tests.py`, and
+`timeline.py`) were removed after the experiment finished (see #3550). The recorded outputs remain
+in `results/`.
 
 `ci-security-docs.patch` updates three sentences in `docs/ci-security.md`. #3502 changes that page, so
 the patch waits for it and applies on top of it.

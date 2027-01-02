@@ -9,7 +9,6 @@
     "wrangler/scripts",
     "tests/event_write_cutoff",
     "tests/experiment-3458",
-    "tests/experiment-3468",
     "tests/voice_templates"
   ],
   "exclude": [

@@ -228,9 +228,6 @@ select = [
 "tests/experiment-3460/fake_discord.py" = ["TID251"]
 "tests/experiment-3460/measure.py" = ["TID251"]
 "tests/experiment-3460/run.py" = ["TID251"]
-"tests/experiment-3468/history.py" = ["TID251"]
-"tests/experiment-3468/replay.py" = ["TID251"]
-"tests/experiment-3468/same_tests.py" = ["TID251"]
 "tests/voice_templates/validate.py" = ["TID251"]
 "wrangler/scripts/test-music-deploy.py" = ["TID251"]
 # Files changed by open pull requests at adoption time.

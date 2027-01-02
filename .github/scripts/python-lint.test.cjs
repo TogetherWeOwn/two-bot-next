@@ -27,17 +27,12 @@ const ROLLBACK_PROBE_LIMITS_TEST = join(
   "scripts",
   "test_rollback_readiness_input_limits_acceptance.py",
 );
-const SAME_TESTS = join(ROOT, "tests", "experiment-3468", "same_tests.py");
-const REPLAY_3468 = join(ROOT, "tests", "experiment-3468", "replay.py");
-const HISTORY_3468 = join(ROOT, "tests", "experiment-3468", "history.py");
-const KNOWN_FAILURES_3468 = join(ROOT, "tests", "experiment-3468", "known-failures.json");
-
 const SYNTHETIC_PYRIGHT = JSON.stringify(
   {
     pythonVersion: "3.11",
     pythonPlatform: "Linux",
     typeCheckingMode: "basic",
-    extraPaths: ["scripts", "tests/experiment-3468"],
+    extraPaths: ["scripts"],
     reportAny: "error",
     reportUnknownVariableType: "error",
     reportUnknownArgumentType: "error",
@@ -804,47 +799,6 @@ test("removing #3580 missing-key guard from rollback_readiness_probe.py fails re
     assert.notEqual(badCommit.status, 0, "expected real git commit to refuse #3580 regression");
     const badFull = runLint(dir);
     assert.notEqual(badFull.status, 0, "expected full lint to refuse #3580 regression");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("tests/experiment-3468/same_tests.py has no unreachable tail hiding type errors", () => {
-  const customPyright = JSON.stringify(
-    {
-      pythonVersion: "3.11",
-      pythonPlatform: "Linux",
-      typeCheckingMode: "basic",
-      extraPaths: ["scripts", "tests/experiment-3468"],
-      reportAny: "error",
-      reportUnknownVariableType: "error",
-      reportUnknownArgumentType: "error",
-      reportUnknownMemberType: "error",
-      baselineFile: ".basedpyright/baseline.json",
-    },
-    null,
-    2,
-  );
-  const sameSrc = readFileSync(SAME_TESTS, "utf8");
-  const dir = makeSyntheticRepo(
-    {
-      "tests/experiment-3468/same_tests.py": sameSrc,
-      "tests/experiment-3468/replay.py": readFileSync(REPLAY_3468, "utf8"),
-      "tests/experiment-3468/history.py": readFileSync(HISTORY_3468, "utf8"),
-      "tests/experiment-3468/known-failures.json": readFileSync(KNOWN_FAILURES_3468, "utf8"),
-    },
-    { includeBaseline: true, customPyright },
-  );
-  try {
-    writeFileSync(
-      join(dir, "tests", "experiment-3468", "same_tests.py"),
-      `${sameSrc}\n\ndef broken_tail(x: int) -> int:\n    return "not_an_int"\n`,
-      "utf8",
-    );
-    git(dir, ["add", "tests/experiment-3468/same_tests.py"]);
-    const badCommit = gitCommit(dir, "planted type error at bottom of same_tests.py");
-    assert.notEqual(badCommit.status, 0, "expected type error after main guard in same_tests.py to fail commit");
-    assert.match(badCommit.stdout + badCommit.stderr, /reportReturnType/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
