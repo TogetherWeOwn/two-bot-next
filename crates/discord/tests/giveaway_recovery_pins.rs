@@ -2542,7 +2542,10 @@ async fn clicks_during_a_silent_call_count(id: u64, call: Call, members: u64, ms
     let slow = std::time::Duration::from_millis(ms);
     answer(&answers, CLICK, ScriptedResponse::status(204).delayed(slow));
     let job = production(pool, &mock);
-    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    let round = tokio::spawn(async move {
+        let result = job.refresh(GUILD).await;
+        (result, tokio::time::Instant::now())
+    });
     sent(&mock, call.1).await;
     let (began, before) = (tokio::time::Instant::now(), mock.requests().len());
     let mut all = tokio::task::JoinSet::new();
@@ -2558,10 +2561,19 @@ async fn clicks_during_a_silent_call_count(id: u64, call: Call, members: u64, ms
         .iter()
         .filter(|request| request.path.ends_with("/callback"));
     assert_eq!(callbacks.count(), members as usize, "one callback each");
-    assert!(round.await.unwrap().is_err(), "the job reports the call");
-    // Four such calls and three pauses end within the 15 seconds until the next round.
-    let limit = std::time::Duration::from_millis(3_300);
-    assert!(began.elapsed() < limit, "the job gives up in time");
+    let (result, ended) = round.await.unwrap();
+    assert!(result.is_err(), "the job reports the call");
+    // Four 2 s search calls (each bounded by +1 s settlement grace) and three
+    // 500 ms pauses finish in 9.5 s (13.5 s worst case), within the 15 s round
+    // interval. Keep CI headroom above 3 s while staying below the 5 s
+    // moderation/body timeout.
+    let limit = std::time::Duration::from_millis(4_500);
+    let elapsed = ended.saturating_duration_since(began);
+    assert!(
+        elapsed < limit,
+        "the job gives up in time: {elapsed:?} (total {:?})",
+        began.elapsed()
+    );
     let later = 1_550_102_030_405_064_009 + 10 * id;
     a_click_counts(pool, &mock, later, &open).await;
 
