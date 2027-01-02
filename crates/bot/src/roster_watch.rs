@@ -35,11 +35,42 @@ struct PendingMember {
     recorded_at: Instant,
 }
 
+struct PendingState {
+    members: BTreeMap<String, PendingMember>,
+    overflowed_at: Option<Instant>,
+}
+
+impl PendingState {
+    const fn new() -> Self {
+        Self {
+            members: BTreeMap::new(),
+            overflowed_at: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.members.clear();
+        self.overflowed_at = None;
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.members.retain(|_, entry| {
+            now.saturating_duration_since(entry.recorded_at) < ROSTER_RECONCILE_INTERVAL
+        });
+        if self
+            .overflowed_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= ROSTER_RECONCILE_INTERVAL)
+        {
+            self.overflowed_at = None;
+        }
+    }
+}
+
 pub(crate) struct RosterWatch {
     generation: AtomicU64,
     connected: AtomicBool,
     guild_available: AtomicBool,
-    pending: Mutex<BTreeMap<String, PendingMember>>,
+    pending: Mutex<PendingState>,
 }
 
 static GLOBAL: RosterWatch = RosterWatch::new();
@@ -52,7 +83,7 @@ impl RosterWatch {
             generation: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             guild_available: AtomicBool::new(true),
-            pending: Mutex::new(BTreeMap::new()),
+            pending: Mutex::new(PendingState::new()),
         }
     }
 
@@ -69,7 +100,7 @@ impl RosterWatch {
         watch
     }
 
-    fn pending_members(&self) -> MutexGuard<'_, BTreeMap<String, PendingMember>> {
+    fn pending_members(&self) -> MutexGuard<'_, PendingState> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -101,14 +132,15 @@ impl RosterWatch {
             return false;
         }
         let now = Instant::now();
-        pending.retain(|_, entry| {
-            now.saturating_duration_since(entry.recorded_at) < ROSTER_RECONCILE_INTERVAL
-        });
-        if pending.is_empty() {
+        pending.expire(now);
+        if pending.overflowed_at.is_some() {
+            return false;
+        }
+        if pending.members.is_empty() {
             return true;
         }
-        if roster_matches(&pending, members) {
-            pending.clear();
+        if roster_matches(&pending.members, members) {
+            pending.members.clear();
             true
         } else {
             false
@@ -181,17 +213,20 @@ impl RosterWatch {
                 pending.clear();
             } else if let Some((user_id, expected)) = expected {
                 let now = Instant::now();
-                pending.retain(|_, entry| {
-                    now.saturating_duration_since(entry.recorded_at) < ROSTER_RECONCILE_INTERVAL
-                });
-                if pending.len() < MAX_PENDING_MEMBER_CHECKS || pending.contains_key(&user_id) {
-                    pending.insert(
+                pending.expire(now);
+                if pending.members.len() < MAX_PENDING_MEMBER_CHECKS
+                    || pending.members.contains_key(&user_id)
+                {
+                    pending.members.insert(
                         user_id,
                         PendingMember {
                             expected,
                             recorded_at: now,
                         },
                     );
+                } else {
+                    // Fail closed until the overflow window expires or a guild reset arrives.
+                    pending.overflowed_at = Some(now);
                 }
             }
             self.mark_dirty();
@@ -229,4 +264,39 @@ fn roster_matches(pending: &BTreeMap<String, PendingMember>, members: &[RosterMe
         }
     }
     matched_present == expected_present
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member_remove(guild: &str, user_id: &str) -> Event {
+        Event::MemberRemove(
+            serde_json::from_value(serde_json::json!({
+                "guild_id": guild,
+                "user": { "id": user_id, "username": "m", "discriminator": "0" }
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn overflow_past_cap_fails_closed_until_guild_reset() {
+        let guild = "100";
+        let watch = RosterWatch::new();
+        for index in 0..=MAX_PENDING_MEMBER_CHECKS {
+            let id = (1_000 + index).to_string();
+            watch.observe(&member_remove(guild, &id), guild);
+        }
+        assert!(
+            !watch.settles(watch.generation(), &[]),
+            "scan must not settle while unverified members overflowed the pending cap"
+        );
+        let reset = Event::GuildDelete(
+            serde_json::from_value(serde_json::json!({ "id": guild, "unavailable": true }))
+                .unwrap(),
+        );
+        watch.observe(&reset, guild);
+        assert!(watch.settles(watch.generation(), &[]));
+    }
 }
