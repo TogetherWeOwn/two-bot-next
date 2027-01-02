@@ -49,6 +49,7 @@
 - [Signing v2](internal-action-signing-v2.md)
 - [Action ingress](internal-actions-receiver.md)
 - [Bot-site contract](bot-site-contract.md)
+- [Group openings](group-openings.md)
 
 ## Commands and moderation
 

@@ -601,6 +601,10 @@
       "sha256": "54d0792a4e2b40e41a3146439adf459b716041c9dde8c1534c07cbb047677c1c",
       "justification": "Add a singleton leaderboard_hide_revision counter maintained by deferred commit-time constraint triggers on all four hide/contract tables and exposed via web_v1.leaderboard_hide_revision so cross-database board and rank reads detect concurrent hide switches and retry or withhold."
     },
+    "crates/cutover/migrations/0522_lfg_group_opening_metadata.sql": {
+      "sha256": "a0dd11d1344cc7705caf52ae0c62c36ce439ac8cfbaaf8a2bb91682b72f473af",
+      "justification": "Add expand-only nullable/default-false game_data_id, platform, public_listing, and listing_approved_at columns plus NOT VALID checks on lfg_posts so existing posts remain unlisted and older releases keep working (#3955)."
+    },
     "crates/store/migrations/0400_initial.sql": {
       "sha256": "49c7136827484e0625cad889208a03e48026acb854282de3a0a9c5aa4d951b00",
       "justification": "Add unpublished S6 funnel foundation for TOG-9811 under an unused workspace number; preserve proposed SQL bytes."

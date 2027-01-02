@@ -427,6 +427,120 @@ pub async fn get_lfg(
     .transpose()
 }
 
+/// Read-only projection of host-approved public group openings for one Game Data
+/// API game and platform.
+///
+/// Enforces explicit `game_data_id`, lowercase `platform`, `public_listing = TRUE`,
+/// `listing_approved_at IS NOT NULL`, `status = 'open'`, future `starts_at`,
+/// valid Discord message snowflake, and positive configured seat count in SQL.
+/// Never selects `created_by` or any `lfg_signups.user_id` column, and never
+/// mutates posts, roles, or signups. Pass the UTC timestamp sampled when the
+/// read begins as `checked_at` so `checkedAt` can never skew into the future.
+pub async fn list_public_group_openings(
+    pool: &sqlx::PgPool,
+    game_id: &str,
+    platform: &str,
+    checked_at: time::OffsetDateTime,
+) -> Result<crate::lfg_opening::GroupOpeningFeed, sqlx::Error> {
+    use crate::lfg_opening::{is_valid_platform_slug, project_group_feed, GroupOpeningRecord};
+    let platform_slug = platform.trim().to_ascii_lowercase();
+    if game_id.trim().is_empty() || !is_valid_platform_slug(&platform_slug) {
+        return Ok(crate::lfg_opening::GroupOpeningFeed { data: Vec::new() });
+    }
+    type OpeningRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        time::OffsetDateTime,
+        bool,
+        Option<time::OffsetDateTime>,
+        String,
+        i64,
+        i64,
+    );
+    let rows: Vec<OpeningRow> = sqlx::query_as(
+        "SELECT p.id, p.guild_id, p.channel_id, p.message_id, p.game_data_id,
+                p.platform, p.title, p.starts_at, p.public_listing,
+                p.listing_approved_at, p.status,
+                COALESCE(r.places, 0)::bigint AS places,
+                COALESCE(s.taken, 0)::bigint AS taken
+         FROM lfg_posts p
+         LEFT JOIN (
+             SELECT lfg_id, SUM(slots)::bigint AS places
+             FROM lfg_roles
+             GROUP BY lfg_id
+         ) r ON r.lfg_id = p.id
+         LEFT JOIN (
+             SELECT lfg_id, COUNT(*)::bigint AS taken
+             FROM lfg_signups
+             GROUP BY lfg_id
+         ) s ON s.lfg_id = p.id
+         WHERE p.game_data_id = $1
+           AND p.platform = $2
+           AND p.public_listing = TRUE
+           AND p.listing_approved_at IS NOT NULL
+           AND p.status = 'open'
+           AND p.message_id ~ '^[0-9]{17,20}$'
+           AND p.guild_id ~ '^[0-9]{17,20}$'
+           AND p.channel_id ~ '^[0-9]{17,20}$'
+           AND isfinite(p.starts_at)
+           AND p.starts_at > $3
+           AND COALESCE(r.places, 0) >= 1
+         ORDER BY p.starts_at ASC, p.id ASC",
+    )
+    .bind(game_id)
+    .bind(&platform_slug)
+    .bind(checked_at)
+    .fetch_all(pool)
+    .await?;
+    let checked_at_iso = iso_millis_utc(checked_at);
+    let records: Vec<GroupOpeningRecord> = rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                guild_id,
+                channel_id,
+                message_id,
+                game_data_id,
+                platform,
+                title,
+                starts_at,
+                public_listing,
+                listing_approved_at,
+                status,
+                places,
+                taken,
+            )| GroupOpeningRecord {
+                id,
+                guild_id,
+                channel_id,
+                message_id,
+                game_id: game_data_id,
+                platform,
+                title,
+                starts_at: iso_millis_utc(starts_at),
+                public_listing,
+                listing_approved_at: listing_approved_at.map(iso_millis_utc),
+                status: LfgStatus::from_stored(&status).unwrap_or(LfgStatus::Closed),
+                places,
+                taken,
+                checked_at: checked_at_iso.clone(),
+            },
+        )
+        .collect();
+    Ok(project_group_feed(
+        &records,
+        game_id,
+        &platform_slug,
+        checked_at,
+    ))
+}
+
 /// Read one current-channel keyset page, plus one lookahead, without loading
 /// signup/role/member data or taking any mutation/delivery locks. Today's LFG
 /// policy has no start-time expiry unless a cutoff is requested. Every
@@ -1246,5 +1360,232 @@ mod tests {
         assert!(delete_lfg(&pool, &post.guild_id, id).await.expect("delete"));
         assert_eq!(get_lfg(&pool, &post.guild_id, id).await.expect("get"), None);
         assert!(list_lfg_roles(&pool, id).await.expect("roles").is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_group_openings_enforces_approval_constraints_and_leaves_signups_unchanged() {
+        use crate::lfg_opening::{select_group_opening, GroupOpening};
+        let pool = test_pool().await;
+        let ids = [
+            "lfg-open-legacy",
+            "lfg-open-private",
+            "lfg-open-withdrawn",
+            "lfg-open-closed",
+            "lfg-open-started",
+            "lfg-open-full",
+            "lfg-open-ok",
+        ];
+        for id in ids {
+            reset(&pool, id).await;
+        }
+        let game = "gda_test_3955";
+        let now = time::OffsetDateTime::from_unix_timestamp(1_798_891_200).unwrap();
+        let insert_post =
+            |id: &'static str, title: &'static str, starts: &'static str, status: &'static str| {
+                let mut p = test_post(id);
+                p.message_id = Some("333333333333333333".to_owned());
+                p.title = title.to_owned();
+                p.starts_at = starts.to_owned();
+                p.status = LfgStatus::from_stored(status).unwrap();
+                p
+            };
+        let approve = |id: &'static str, approved_at: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE lfg_posts
+                     SET game_data_id = $2, platform = 'pc', public_listing = TRUE,
+                         listing_approved_at = $3::timestamptz
+                     WHERE id = $1",
+                )
+                .bind(id)
+                .bind(game)
+                .bind(approved_at)
+                .execute(&pool)
+                .await
+                .expect("approve");
+            }
+        };
+
+        // Existing/default post stays unlisted even when title matches game & platform.
+        put_lfg(
+            &pool,
+            &insert_post(
+                "lfg-open-legacy",
+                "gda_test_3955 pc raid",
+                "2027-01-02T14:00:00Z",
+                "open",
+            ),
+            &test_roles("lfg-open-legacy"),
+            true,
+        )
+        .await
+        .expect("insert legacy");
+
+        // DB constraint rejects public_listing = TRUE without game_data_id/platform/approval.
+        let invalid = sqlx::query("UPDATE lfg_posts SET public_listing = TRUE WHERE id = $1")
+            .bind("lfg-open-legacy")
+            .execute(&pool)
+            .await;
+        assert!(
+            invalid.is_err(),
+            "public listing without approval metadata must fail"
+        );
+
+        // Private post with metadata but public_listing = FALSE.
+        put_lfg(
+            &pool,
+            &insert_post(
+                "lfg-open-private",
+                "Private raid",
+                "2027-01-02T14:00:00Z",
+                "open",
+            ),
+            &test_roles("lfg-open-private"),
+            true,
+        )
+        .await
+        .expect("insert private");
+        sqlx::query(
+            "UPDATE lfg_posts SET game_data_id = $2, platform = 'pc', public_listing = FALSE
+             WHERE id = $1",
+        )
+        .bind("lfg-open-private")
+        .bind(game)
+        .execute(&pool)
+        .await
+        .expect("set private metadata");
+
+        // Withdrawn post (approved then withdrawn).
+        put_lfg(
+            &pool,
+            &insert_post(
+                "lfg-open-withdrawn",
+                "Withdrawn raid",
+                "2027-01-02T14:00:00Z",
+                "open",
+            ),
+            &test_roles("lfg-open-withdrawn"),
+            true,
+        )
+        .await
+        .expect("insert withdrawn");
+        approve("lfg-open-withdrawn", "2027-01-02T11:00:00Z").await;
+        sqlx::query(
+            "UPDATE lfg_posts SET public_listing = FALSE, listing_approved_at = NULL WHERE id = $1",
+        )
+        .bind("lfg-open-withdrawn")
+        .execute(&pool)
+        .await
+        .expect("withdraw");
+
+        // Closed and started approved posts disappear.
+        for (id, starts, status) in [
+            ("lfg-open-closed", "2027-01-02T14:00:00Z", "closed"),
+            ("lfg-open-started", "2027-01-02T12:00:00Z", "open"),
+        ] {
+            put_lfg(
+                &pool,
+                &insert_post(id, id, starts, status),
+                &test_roles(id),
+                true,
+            )
+            .await
+            .expect("insert");
+            approve(id, "2027-01-02T11:00:00Z").await;
+        }
+
+        // Earlier full group + later open group.
+        put_lfg(
+            &pool,
+            &insert_post("lfg-open-full", "Full raid", "2027-01-02T13:00:00Z", "open"),
+            &test_roles("lfg-open-full"),
+            true,
+        )
+        .await
+        .expect("insert full");
+        approve("lfg-open-full", "2027-01-02T11:00:00Z").await;
+        signup_lfg(
+            &pool,
+            "111111111111111111",
+            "lfg-open-full",
+            "tank",
+            "member-1",
+            "2027-01-02T11:10:00Z",
+        )
+        .await
+        .expect("signup 1");
+        signup_lfg(
+            &pool,
+            "111111111111111111",
+            "lfg-open-full",
+            "dps",
+            "member-2",
+            "2027-01-02T11:11:00Z",
+        )
+        .await
+        .expect("signup 2");
+
+        put_lfg(
+            &pool,
+            &insert_post("lfg-open-ok", "Open raid", "2027-01-02T15:00:00Z", "open"),
+            &test_roles("lfg-open-ok"),
+            true,
+        )
+        .await
+        .expect("insert ok");
+        approve("lfg-open-ok", "2027-01-02T11:00:00Z").await;
+        signup_lfg(
+            &pool,
+            "111111111111111111",
+            "lfg-open-ok",
+            "tank",
+            "member-3",
+            "2027-01-02T11:12:00Z",
+        )
+        .await
+        .expect("signup 3");
+
+        let signups_before = list_lfg_signups(&pool, "lfg-open-ok")
+            .await
+            .expect("before");
+        let feed = list_public_group_openings(&pool, game, "pc", now)
+            .await
+            .expect("list openings");
+        let signups_after = list_lfg_signups(&pool, "lfg-open-ok").await.expect("after");
+        assert_eq!(
+            signups_after, signups_before,
+            "read must leave signups unchanged"
+        );
+
+        let returned_ids: Vec<&str> = feed.data.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(returned_ids, ["lfg-open-full", "lfg-open-ok"]);
+        let raw_json = serde_json::to_string(&feed).expect("serialize");
+        for (label, forbidden) in [
+            ("signup_1", "member-1"),
+            ("signup_2", "member-2"),
+            ("signup_3", "member-3"),
+            ("creator", "444444444444444444"),
+        ] {
+            assert!(!raw_json.contains(forbidden), "leaked {label} identity");
+        }
+
+        // Open group wins over earlier full group.
+        assert!(matches!(
+            select_group_opening(&feed, game, "PC", now),
+            GroupOpening::Open { ref id, places: 2, open: 1, .. } if id == "lfg-open-ok"
+        ));
+        // Full-only feed loses its join link.
+        let full_only = crate::lfg_opening::GroupOpeningFeed {
+            data: feed.data.iter().take(1).cloned().collect(),
+        };
+        let full_json = serde_json::to_value(select_group_opening(&full_only, game, "PC", now))
+            .expect("serialize full");
+        assert_eq!(full_json["state"], "full");
+        assert!(full_json.get("destination").is_none());
+
+        for id in ids {
+            reset(&pool, id).await;
+        }
     }
 }
