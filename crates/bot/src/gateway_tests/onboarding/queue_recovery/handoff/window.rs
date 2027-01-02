@@ -241,3 +241,33 @@ async fn onboarding_queue_erasure_holds_before_the_list() {
     .await;
     bench.finish(result).await;
 }
+
+#[tokio::test]
+async fn onboarding_queue_return_before_leave_receipt_is_still_a_new_stay() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        let discord = Discord::new().await;
+        let bots = two(&bench, &discord).await;
+        bots.link.send(list(2, &[])).await;
+        let first = now_millis_for_test() - 950;
+        let back = first + 900;
+        bench.world().here.insert(NEWCOMER, back);
+        bots.link.send(join(3, NEWCOMER, first)).await;
+        bots.link.send(left(4, NEWCOMER)).await;
+        bots.link.send(join(5, NEWCOMER, back)).await;
+        assert!(bench.reaches(&bots.new, "next", 5).await);
+        assert_eq!(bench.recorded("member_join").await.len(), 3);
+        assert_eq!(bench.jobs().await, 4);
+        let present: bool =
+            sqlx::query_scalar("SELECT left_at IS NULL FROM members WHERE member_id = $1")
+                .bind(NEWCOMER.to_string())
+                .fetch_one(bench.db.pool())
+                .await
+                .unwrap();
+        assert!(present);
+        bots.new.stop().await;
+        bots.old.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}

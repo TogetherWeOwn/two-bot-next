@@ -1,0 +1,60 @@
+{
+ "label": "d5c06d0b",
+ "runs": [
+  {
+   "delivery": "285 s quiet",
+   "effects": {
+    "copy": 1,
+    "first": 1,
+    "retry": 1
+   },
+   "exits": [],
+   "round": 1,
+   "unknown": []
+  },
+  {
+   "delivery": "310 s quiet",
+   "effects": {
+    "copy": 1,
+    "first": 1,
+    "retry": 2
+   },
+   "exits": [],
+   "round": 1,
+   "unknown": []
+  },
+  {
+   "delivery": "900 s quiet",
+   "effects": {
+    "copy": 1,
+    "first": 1,
+    "retry": 2
+   },
+   "exits": [],
+   "round": 1,
+   "unknown": []
+  },
+  {
+   "delivery": "310 s quiet, then a message",
+   "effects": {
+    "copy": 1,
+    "first": 1,
+    "retry": 2
+   },
+   "exits": [],
+   "round": 1,
+   "unknown": []
+  },
+  {
+   "delivery": "310 s quiet, then other typing",
+   "effects": {
+    "copy": 2,
+    "first": 1,
+    "retry": 2
+   },
+   "exits": [],
+   "round": 1,
+   "unknown": []
+  }
+ ]
+}

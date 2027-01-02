@@ -47,7 +47,7 @@ def psql(env, *statements):
     cmd = ["psql", "-XAt", "-v", "ON_ERROR_STOP=1"]
     for sql in statements:
         cmd.extend(["-c", sql])
-    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90, check=False)
     if result.returncode:
         raise ValueError("PostgreSQL row-lane command failed")
     return result.stdout.strip()

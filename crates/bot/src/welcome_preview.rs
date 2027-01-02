@@ -62,7 +62,7 @@ impl OnboardingRuntime {
         }
     }
 
-    fn preview_banner(&self) -> String {
+    pub(super) fn preview_banner(&self) -> String {
         let mode = match self
             .deployment
             .get("TWO_ONBOARDING_MODE")
@@ -164,24 +164,9 @@ impl OnboardingRuntime {
         }
         let components = picker_components(picker, &[], &config.session_picks);
         if components.is_empty() {
-            return self
-                .executor
-                .edit_interaction_response_with_blocked_retry(
-                    interaction.application_id.get(),
-                    &interaction.token,
-                    &content,
-                )
-                .await
-                .map_err(|_| RuntimeError::Discord);
+            return self.reply(interaction, &content).await;
         }
-        self.executor
-            .edit_interaction_response_with_components_and_blocked_retry(
-                interaction.application_id.get(),
-                &interaction.token,
-                &content,
-                &components,
-            )
+        self.reply_with_menu(interaction, &content, &components)
             .await
-            .map_err(|_| RuntimeError::Discord)
     }
 }

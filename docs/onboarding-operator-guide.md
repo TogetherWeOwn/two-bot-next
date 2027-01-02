@@ -211,9 +211,15 @@ line per pick; otherwise `Done. Here is where to go:` plus one
   executor re-resolves visibility after successful role writes — a
   just-added role can itself reveal the channel to link — so after role
   writes it reloads `MemberAccess`, recomputes visible channels, and calls
-  `plan_game_selection` before replying or recording. On role failure the executor replies `I could not set those
-  roles - my own permissions are wrong. Staff have been notified in the
-  logs.` and records nothing.
+  `plan_game_selection` before replying or recording.
+- If the first role change fails, the picker replies with a permissions
+  error and records no selection or route. If a later change fails,
+  earlier changes stay in effect. The reply lists applied changes and
+  pending changes separately and names unavailable games on their own
+  lines. Ask the member to reopen the menu and resubmit their desired
+  available games. For a pending removal, check whether the member still has the role.
+  Only successful grants are recorded as a selection, subject to privacy
+  settings. No route is recorded for a partial result.
 
 Static select ids: `two:onboarding:games` and `two:onboarding:session`
 (`GAME_SELECT_ID`, `SESSION_SELECT_ID`).
@@ -266,6 +272,7 @@ member data into evidence.
 | `stored TWO_ONBOARDING_DRY_RUN must be exactly "0" or "1" when set; keeping deployment value` (error) | Legacy stored dry-run row refused; deployment value kept, job keeps running. | Clean the stored row to `0`/`1` or delete it (restores deployment default). Never log or paste the stored value. |
 | `onboarding picker configuration unavailable after defer` (warn) | Settings/config failed after the 2.5 s defer; the member got an honest `couldn't load the menu configuration` edit. Terminal: no role or success writes. | Check settings-store health and deployment config; ask the member to re-open the menu. Do not replay roles. |
 | `onboarding picker failed; attempting deferred error reply` (warn, with handler) | Selection processing failed after defer. Role failures reply with the permissions message; other failures ask for a fresh menu submission. | For role failures check Manage Roles plus role positions; otherwise check member/channel reads and Discord status. A delivered error reply is terminal; only a failed error edit stays retryable. |
+| `the role of a game in the picker no longer exists` (warn, with game and role) | A selected game's role was absent from the guild role list. The bot logs this warning before changing roles. If Shooters is missing and Discord returns 403 on the first grant (Survival), no roles change and the reply mentions only permissions. | Check for subsequent picker errors. Before concluding the selection succeeded, verify which roles changed and what reply the member received. Recreate the missing role and update its ID in `GAME_PICKS` (`crates/core/src/onboarding.rs`), or remove the game there. |
 | `gateway onboarding job invalid` (warn) | Worker-built job failed to serialize. | Record the revision; do not restart to clear it. Escalate with the log line if it repeats. |
 | Silent skip: bot / still-pending / already-prompted; gated join with no later gate-clear | `decide_prompt` / `welcome_trigger` working as designed. | No action. Gated members prompt when `pending` flips true → false. |
 | Silent skip: welcome/goodbye simply absent, nothing logged | No postable destination (none configured or bot lacks View/Send/Embed), or dry run (legacy/anchor welcome, any goodbye). `welcome()`/`goodbye` return `Ok(())` with no log line (`crates/bot/src/onboarding.rs:490,506,425`); the `no_landing_channel` / `no_goodbye_channel` / `dry_run` reason strings live only in core `adjudicate_*` effects, never in logs — do not grep for them. | Check the mode's channel config and the bot's effective channel access via preflight. Dry run needs no action; session welcomes still post. |
@@ -273,25 +280,40 @@ member data into evidence.
 | Picker reply `No channel is available to you right now.` with saved roles | All picks unavailable (hub also dark). | Check channel visibility/overwrites; roles are correctly kept. |
 | Rising `degraded` in `channel_routed` rows | Primaries dark, members routed to the hub fallback. | Open or re-expose the real rooms; the count is the signal. |
 
-Delivery notes: at most 32 unfinished durable rows per shard owner with at
-most two onboarding workers; worker errors stop the essential runner and
+Delivery notes: at most two onboarding workers per shard owner; worker errors
+stop the essential runner and
 restart reclaims interrupted workers (at most three attempts per job).
 Exhaustion fails closed until an authorized correction resets that job —
 never substitute credentials or restart-loop to hide a
 permissions/configuration failure.
 
-A join or leave that finds the queue full is refused and its checkpoint stays
-put. The runner works off accepted jobs for up to 30 seconds, then stops, and the
-next start receives the refused event again if Discord still resumes the session.
-It takes no new job after 20 seconds and starts no message after 23. A message put
+A member can have 3 choices or menus open, and all members together 32. The bot
+refuses the next one, tells the member once for each rush, and counts it in
+`two_bot_gateway_choices_refused_total`. Joins and leaves have no limit: each is
+a durable row, and one welcome or goodbye goes out at a time. Neither ends the
+connection.
+
+A shutdown works off accepted jobs for up to 30 seconds. It takes no new job
+after 20 seconds and starts no message after 23. A message put
 off this way goes back to `pending` and the attempt does not count. A failure, a
-crash or a job still running when the 30 seconds end does count. A long backlog
-takes several such starts, and a ready gateway does not mean the backlog is done.
+crash or a job still running when the 30 seconds end does count. The next start
+goes on with a long backlog, and a ready gateway does not mean the backlog is done.
 
 A row whose message may already have arrived is closed as `interrupted`, with
 the warning `onboarding message outcome unknown; not sent again` and its job
 id. Interaction callbacks are never replayed after a process restart
-(`interrupted` receipt); the member re-submits from a fresh menu.
+(`interrupted` receipt); the member re-submits from a fresh menu. A choice that
+Discord gave up on before the bot could acknowledge it ends the same way, with the
+warning `onboarding interaction expired before its acknowledgement; member must
+reselect`. The bot applied nothing and keeps running.
+
+If Discord does not confirm an acknowledgement at all, or the bot loses its answer, the
+[send lane](discord-send-admission.md) stays held for up to a minute. That choice also
+ends as `interrupted`, with the warning `onboarding interaction not answered while the
+send lane is held; member must reselect`. Its member gets no message and has to choose
+again. A choice that was already acknowledged waits for the lane, for up to 62 seconds,
+and is then answered once. A queued welcome or goodbye waits as long. The bot keeps
+running.
 `completed` means worker handling ended, not that a message was sent.
 
 `queued onboarding message not sent` (warn) names a job that was completed
@@ -418,10 +440,12 @@ the bot does not resume its session, and what Discord held for it is lost.
   received since. `/readyz` reports the failure for 75 seconds, then the program exits
   with code 1. The next start does the same as after a pause. Rows that do not wait
   for the saved position are not written either: levels, activity, and what
-  `event_store` has about messages, threads, voice and presence. Still stop the bot
-  first. One that has never saved a position does not notice the erasure. A version from
-  before #3507 can go on writing such rows until the program exits. If it ran during an
-  erasure, run `erase-member` again before the next start.
+  `event_store` has about messages, threads, voice and presence. But automod violations,
+  Voice Seeding and what a command stores do not look at the saved position, so the bot
+  can still write those until the program exits (#3880). One that has never saved a
+  position does not notice the erasure, and a version from before #3507 writes all of
+  these. So stop the bot first. If one ran during an erasure, run `erase-member` again
+  before the next start.
 - If the pause was longer than 15 minutes, or Discord refuses to resume, the bot does
   not learn who left in it. They stay on record as here and their music data stays,
   until they join and leave again. The bot does not take a member's absence from a
@@ -468,23 +492,31 @@ made. `two-bot restore` and `rollback-delta import` end the
 [proof](#a-message-needs-proof-of-the-stay) of every stay and of every message in the
 queue. They also set `gateway_sessions.verified_checkpoint` to `NULL`, as
 `erase-member` does. So a member who came back with the backup gets no welcome or
-goodbye for that stay, and the next start still processes who left since. Their other
-data is back until you erase it again.
+goodbye for that stay. Their other data is back until you erase it again.
 
 What members asked for since the backup is on record only in the database that was in
 use until the restore. So restore into another database. A restore in place replaces
 that evidence. Use the previous database only to read from, and only as long as you may
-keep it anyway. Do not copy or export it. If you no longer have it, or cannot read it,
+keep it anyway. Copy it only as a whole, to replace it. If the bot can still run on it,
+do that instead of the steps below. See
+[Before the bot starts on a restored database](rollback-delta.md#before-the-bot-starts-on-a-restored-database).
+If you no longer have the previous database, or cannot read it,
 you cannot know who was erased or opted out since. Keep the restored database offline
 then, or leave the members' data out and start with an empty database.
 
 Before the gateway starts on the restored database:
 
 1. Stop the bot on the previous database, and let nobody write to it.
-2. After a native PostgreSQL restore, import an empty rollback file. Such a restore
+2. If the restored database lacks migrations, apply them first, whichever way it was
+   restored. Use `staging-migrate`, for production with `--target production`. Without
+   the migrations, `repeat-privacy` can stop with an error before it has repeated
+   everything. If it did, apply them and run it again.
+
+   After a native PostgreSQL restore, import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
-   import adds no rows, but it ends the proofs and the trust. Run it from an operator
-   checkout, with `TWO_DATABASE_URL` set to the restored database:
+   import adds no rows, but it ends the proofs and the trust. Without it,
+   `repeat-privacy` refuses to run. After `two-bot restore` you do not need it. Run it
+   from an operator checkout, with `TWO_DATABASE_URL` set to the restored database:
 
    ```sh
    : > empty.ndjson
@@ -499,8 +531,10 @@ Before the gateway starts on the restored database:
    two-bot repeat-privacy
    ```
 
-   It prints four totals and `DRY RUN: no changes`, but no IDs.
-4. Set `TWO_ERASURE_ACTOR` as for `erase-member`, and repeat them:
+   It prints five totals and `DRY RUN: no changes`, but no IDs.
+4. Set `TWO_ERASURE_ACTOR` to a nonblank name of at most 120 UTF-8 bytes with no
+   control characters. `repeat-privacy` adds the eight-byte prefix `restore:`
+   before storing the name. Then run the command below.
 
    ```sh
    two-bot repeat-privacy --execute
@@ -514,9 +548,30 @@ Before the gateway starts on the restored database:
    database offline.
 6. Check that the queue has no open rows if you also go back to an older version. See
    [Rollback](#rollback).
+7. Compare the two databases, with the same variables as in step 3:
 
-Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
-the choices in the previous database for the latest.
+   ```sh
+   rollback-delta compare > differences.txt
+   ```
+
+   Go on only with exit code 0. On any other code keep the bot off, repair nothing by
+   hand, and do what
+   [Before the bot starts on a restored database](rollback-delta.md#before-the-bot-starts-on-a-restored-database)
+   says.
+
+Then copy the current leaderboard choices from the previous database, as step 2 of
+[Reconcile and reopen](runbook.md#reconcile-and-reopen) says, and start the gateway only
+at its step 3. The copy comes after every step above and the rollback import below,
+because an erasure deletes the member's hides. An erasure run after the copy would
+remove a hide that a member saved after their deletion request. After the copy, do not run
+`repeat-privacy` again or repeat an erasure from before the restore. `repeat-privacy`
+also takes the choices in the previous database for the latest, and refuses and changes
+nothing once the gateway has run on the restored database, also after an erasure or a
+cleared session. Do not import an empty file to get past that. If the gateway started
+before you repeated everything, stop it, restore the backup into another database and
+begin again at step 1. That loses what was stored since the start, also later choices.
+If `repeat-privacy` ran again after the copy anyway, keep the boards closed and do
+that step 2 again.
 
 `repeat-privacy` does this:
 
@@ -538,30 +593,70 @@ the choices in the previous database for the latest.
 - It erases each member whose `/privacy delete` request came after the backup, or was
   completed after it. A request that was open then and is still open stays with the
   bot.
+- It repeats queued server purges. It also queues a purge if the previous database
+  lost all rows for the server, or lost its last member and event rows. A capture or
+  erasure fence can arrive after a purge. When the same tables remain and only these
+  rows suggest a departure, the command compares them. An unchanged copy adds no purge.
+  It queues servers before repeating member choices. If that fails, it leaves those
+  choices alone. A repeated choice can be the first row about a server. If the command
+  cannot queue it then, it fails and the next run queues it. The bot purges a
+  server only while Discord says that the bot is out of it, and drops the purge once
+  Discord names the server in a new session. So a server that is counted because all its
+  members opted out loses nothing else.
+- If the bot came back to a server after the backup and left it again, the purge gets the
+  deadline of the later removal.
+- It cannot see that the bot left a server in two cases: if the backup has no members, no
+  events and no captures (`event_store`) of that server and the previous database has
+  other rows of it, and if the bot came back since. The rows from before are then in the
+  restored database again. If you know of such a server, do not start the gateway on the
+  restored database, and do not delete single rows by hand. If the bot can still run on
+  the previous database, start it there again.
 - It checks everything again at the end. If something is left, it fails with the
   number. An unsettled moderation action can cause that, as for `erase-member`. Settle
   it and run the command again. A second run repeats only what is left.
 - It refuses to run if both URLs name one database, or if the restored database has
   later opt-outs than the previous one.
+- It also refuses if the restored database shows a gateway start that was not reset
+  since the restore, or one that is later than the previous database. Session clearing
+  (such as Discord close 4007 or 4009) and member erasure leave that marker in place.
+- It also refuses if a member opted in on the restored database after an opt-out that
+  both databases have on record, whatever the gateway state says.
 
-If a member asks for an opt-out before the bot is back, run steps 3 and 4 first. Then
-store the request with [`privacy-opt-out --execute`](runbook.md#opt-out-requests) of this
-version, also if the member is opted out already. After a new opt-out the command refuses
-to run again, because the restored database then knows more than the previous one.
+If a member asks for an opt-out before the bot is back, store it on the previous database
+with [`privacy-opt-out --execute`](runbook.md#opt-out-requests) of this version, also if
+the member is opted out already, and make the copy after that. If you already have the
+copy, or can only read the previous database, store it right after the bot has started on
+the restored one. Step 7 allows no change before that.
 
 For a rollback to a database from before a cutover, follow the
 [order of a rollback](rollback-delta.md#order-of-a-rollback). The
 last export has every receipt, and `rollback-delta import` itself repeats the opt-outs,
 the requested deletions and the operator erasures that came after the backup. So steps 2
-to 5 are not needed. Steps 3 and 4 before the import change nothing about the result. Do
-not do step 5, neither before nor after the import. It would also delete what a member who
-came back has stored since. After the import, step 3 shows if all of it is repeated: no
-opt-outs, no requested deletions and no operator erasures.
+to 5 are not needed. Skip them. Step 4 before the import can even keep a member out who
+is in again: one who had repeated their opt-out right before the backup, and opted in, out
+and in again after it. Step 5, before or after the import, would also delete what a member
+who came back has stored since. After the import, step 3 shows if all of it is repeated: no
+opt-outs, no requested deletions and no operator erasures. The import does not know which
+server purges the previous database has finished. So if step 3 shows servers to purge, run
+step 4 after the import. With no opt-outs, no opt-ins and no requested deletions left, it
+only queues these purges. If step 3 refuses with `the restored database knows of later
+changes than the previous one`, somebody stored an opt-out on the restored database, or the
+URLs are swapped. Steps 6 and 7 stay. If the previous database was in use since the backup,
+expect that such a database does not pass step 7.
 
-A restored session is resumed only if the backup is at most 15 minutes old. From an
-older one, or if Discord refuses to resume, the bot does not learn who left since, as
-after a long pause. If the bot started again between the backup and the restore, it
-does not learn who left since that start.
+Exit 0 or 3 from `rollback-delta import --apply` means the import committed. Exit 3
+means some rows were omitted. Review the [divergent rows](rollback-delta.md#what-an-import-changes)
+without editing them by hand. Start the bot on the restored database only if
+`rollback-delta compare` in step 7 exits with code 0.
+
+At startup, the bot can resume only if the saved session’s last refresh
+(`gateway_sessions.updated_at`) is at most 15 minutes old and Discord accepts the
+resume. Heartbeats can refresh that timestamp without advancing the saved sequence.
+Even a new backup can contain a stale session.
+On resume, the bot processes departures Discord replays after the saved sequence
+up to the first `RESUMED`. If the bot restarted between the backup and the restore,
+that first `RESUMED` marks the earlier restart. The bot misses departures after
+that point. Without a resume, it misses all departures since the backup.
 
 ### Rollback
 

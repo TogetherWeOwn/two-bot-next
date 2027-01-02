@@ -1,7 +1,8 @@
 //! Real websocket acceptance for the poll collectors beside the other captures,
 //! and for the two flushes a poll vote can wait for when no ordinary dispatch
-//! commits after it: the session-clear flush and the five-second timer. Also what the
-//! writers that do not wait for a checkpoint do after an erasure.
+//! commits after it: the session-clear flush and the five-second timer. Also
+//! what a store error during either flush, or in the gap marker before a dispatch,
+//! counts, keeps and lets a new runner retry, and writers that run after an erasure.
 use super::*;
 use crate::gateway::{DispatchCapture, ShardState};
 use std::collections::BTreeMap;
@@ -26,6 +27,13 @@ fn frame(sequence: u64, kind: &str, mut data: Value) -> Message {
     Message::text(json!({"op":0,"s":sequence,"t":kind,"d":data}).to_string())
 }
 
+/// A leave from the server of these tests.
+fn leave(sequence: u64) -> Value {
+    let mut leave = super::leave(sequence);
+    leave["d"]["guild_id"] = json!(GUILD);
+    leave
+}
+
 fn vote(sequence: u64, answer: u64) -> Message {
     let data = json!({"channel_id":"4","message_id":"17","user_id":MEMBER,"answer_id":answer});
     frame(sequence, "MESSAGE_POLL_VOTE_ADD", data)
@@ -41,8 +49,9 @@ fn message(sequence: u64, id: u64, member: &str) -> Message {
     frame(sequence, "MESSAGE_CREATE", data)
 }
 
-/// The gateway with every collector on. Its peer plays `script` once `deliver`
-/// releases it, then accepts one more handshake and stays silent.
+/// The gateway with every collector on. Its peer answers an IDENTIFY with READY,
+/// plays `script` once `deliver` releases it, then accepts one more handshake
+/// and stays silent.
 struct Fixture {
     db: TestDatabase,
     store: GatewaySessionStore,
@@ -59,12 +68,26 @@ impl Fixture {
         Self::start_with(script, |_| build_pipeline(vec![], None)).await
     }
 
+    /// A new runner in this process, so the global counters carry over.
+    async fn restart(self, script: Vec<Message>) -> Self {
+        assert!(self.runner.is_finished(), "one runner at a time");
+        self.peer.abort();
+        Self::open(self.db, script, |_| build_pipeline(vec![], None)).await
+    }
+
     async fn start_with(
         script: Vec<Message>,
         pipeline: impl FnOnce(&PgPool) -> crate::gateway::GatewayPipeline,
     ) -> Self {
+        Self::open(database().await, script, pipeline).await
+    }
+
+    async fn open(
+        db: TestDatabase,
+        script: Vec<Message>,
+        pipeline: impl FnOnce(&PgPool) -> crate::gateway::GatewayPipeline,
+    ) -> Self {
         ensure_crypto_provider();
-        let db = database().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
         let url = format!("ws://{}", listener.local_addr().expect("address"));
         let (sender, auth) = mpsc::channel(4);
@@ -88,9 +111,12 @@ impl Fixture {
                     if !matches!(packet["op"].as_u64(), Some(2 | 6)) {
                         continue;
                     }
+                    let identify = packet["op"] == 2;
                     sender.send(packet).await.expect("auth capture");
                     if let Some(mut parts) = parts.take() {
-                        ws.send(ready.clone()).await.expect("ready");
+                        if identify {
+                            ws.send(ready.clone()).await.expect("ready");
+                        }
                         while let Some(part) = parts.recv().await {
                             for frame in part {
                                 ws.send(frame).await.expect("scripted frame");
@@ -105,13 +131,20 @@ impl Fixture {
             .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
                 Some("ws://127.0.0.1:1"),
             ));
-        let shard = transport::test_shard(None, &url, None).expect("loopback transport");
+        let saved = store.load().await.expect("saved session");
+        let resume_url = saved.is_some().then_some(url.as_str());
+        let shard = transport::test_shard(saved.as_ref(), &url, resume_url).expect("loopback");
         let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
         state.capture_guild = Some(Id::new(guild));
         state.lifecycle_guild = Some(Id::new(guild));
         state.guild_dispatch_capture = DispatchCapture::all(guild);
-        let (capture, writer) =
-            two_bot::channel_activity::Capture::start(store.clone(), guild, Some("1")).unzip();
+        let (capture, writer) = two_bot::channel_activity::Capture::start(
+            store.clone(),
+            guild,
+            Some("1"),
+            state.fact_capture.gaps(),
+        )
+        .unzip();
         state.channel_activity = capture;
         let pipeline = Arc::new(pipeline(db.pool()));
         let runner = tokio::spawn(run_shard(
@@ -138,9 +171,19 @@ impl Fixture {
         }
     }
 
-    async fn identified(&mut self) {
+    async fn authentication(&mut self) -> Value {
         let packet = tokio::time::timeout(DEADLINE, self.auth.recv()).await;
-        assert_eq!(packet.expect("auth deadline").expect("auth")["op"], 2);
+        packet.expect("auth deadline").expect("auth")
+    }
+
+    async fn identified(&mut self) {
+        assert_eq!(self.authentication().await["op"], 2);
+    }
+
+    async fn resumed_from(&mut self, sequence: u64) {
+        let packet = self.authentication().await;
+        assert_eq!(packet["op"], 6);
+        assert_eq!(packet["d"]["seq"], sequence);
     }
 
     fn deliver(&mut self) {
@@ -176,6 +219,14 @@ impl Fixture {
     async fn sequence(&self) -> Option<u64> {
         let saved = self.store.load().await.expect("checkpoint");
         saved.map(|saved| saved.sequence)
+    }
+
+    async fn sequence_is(&self, expected: Option<u64>) {
+        let deadline = Instant::now() + DEADLINE;
+        while self.sequence().await != expected {
+            assert!(Instant::now() < deadline, "cursor {expected:?} expected");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn close(self) {
@@ -292,10 +343,7 @@ async fn clear_stores_votes_first(end: Message) {
         (vec![1, 2], 3),
         "votes and cursor at the first clearing"
     );
-    while fixture.sequence().await.is_some() {
-        assert!(Instant::now() < deadline, "the session row stays");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    fixture.sequence_is(None).await;
     assert!(!fixture.runner.is_finished());
     fixture.close().await;
 }
@@ -412,4 +460,139 @@ async fn a_message_after_an_erasure_leaves_no_row_about_its_author() {
     assert_eq!(about(OTHER).await, kept);
     fixture.peer.abort();
     fixture.db.close().await.expect("close fixture");
+}
+
+/// `[pre_commit, commit]`
+fn checkpoint_failures() -> [u64; 2] {
+    ["pre_commit", "commit"].map(|stage| {
+        rsvp::global_series(&format!(
+            "two_bot_gateway_checkpoint_failures_total{{stage=\"{stage}\"}} "
+        ))
+    })
+}
+
+/// The store refuses the checkpoint writes that match `when`, which leaves the
+/// cursor at `kept`. It works again on return.
+async fn refused_write(script: Vec<Message>, when: &str, kept: u64) -> Fixture {
+    let mut fixture = Fixture::start(script).await;
+    fixture.identified().await;
+    fixture.sequence_is(Some(1)).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION refuse_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture checkpoint failure'; END $$;
+         CREATE TRIGGER refuse_checkpoint BEFORE INSERT OR UPDATE ON gateway_sessions
+             FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION refuse_checkpoint();",
+    )))
+    .execute(fixture.db.pool())
+    .await
+    .expect("refusing trigger");
+    let [pre_commit, commit] = checkpoint_failures();
+    fixture.deliver();
+    let stopped = tokio::time::timeout(DEADLINE, &mut fixture.runner).await;
+    let error = stopped
+        .expect("runner deadline")
+        .expect("runner")
+        .expect_err("a refused checkpoint stops the runner");
+    assert!(
+        error.to_string().contains("fixture checkpoint failure"),
+        "{error}"
+    );
+    assert_eq!(checkpoint_failures(), [pre_commit, commit + 1]);
+    assert_eq!(fixture.sequence().await, Some(kept));
+    sqlx::raw_sql("DROP TRIGGER refuse_checkpoint ON gateway_sessions")
+        .execute(fixture.db.pool())
+        .await
+        .expect("store recovers");
+    fixture
+}
+
+/// `end` picks the refused write: the timer when `None`, else the session clear
+/// or an ordinary dispatch.
+async fn refused_votes(end: Option<Message>) -> Fixture {
+    let mut script = vec![vote(2, 1), vote(3, 2)];
+    script.extend(end);
+    let fixture = refused_write(script, "true", 1).await;
+    assert_eq!(fixture.rows().await, Vec::<Value>::new());
+    fixture
+}
+
+/// The RESUME starts before the votes, so Discord sends them again.
+async fn replay_stores_votes_once(fixture: Fixture) {
+    let counted = checkpoint_failures();
+    let resumed = Message::text(json!({"op":0,"s":4,"t":"RESUMED","d":{}}).to_string());
+    let mut fixture = fixture.restart(vec![vote(2, 1), vote(3, 2), resumed]).await;
+    fixture.resumed_from(1).await;
+    fixture.deliver();
+    fixture.sequence_is(Some(4)).await;
+    let rows = fixture.rows().await;
+    let answers: Vec<_> = rows.iter().map(|row| &row["dispatch_answer_id"]).collect();
+    assert_eq!(answers, [1, 2], "{rows:?}");
+    assert_eq!(checkpoint_failures(), counted);
+    fixture.close().await;
+}
+
+// The counter is process-global, so each exact count runs in its own process.
+
+#[tokio::test]
+async fn a_refused_timer_flush_counts_once_and_replays() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    replay_stores_votes_once(refused_votes(None).await).await;
+}
+
+#[tokio::test]
+async fn a_refused_dispatch_with_votes_counts_once_and_replays() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let dispatch = Message::text(leave(4).to_string());
+    replay_stores_votes_once(refused_votes(Some(dispatch)).await).await;
+}
+
+/// The first leave commits a checkpoint without a gap. Sequence 3 never arrives,
+/// so the writer marks the gap on that checkpoint before it applies the next one.
+/// The RESUME starts before the gap.
+#[tokio::test]
+async fn a_refused_gap_marker_counts_once_and_replays() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let leaves = |sequences: [u64; 2]| {
+        sequences
+            .map(|sequence| Message::text(leave(sequence).to_string()))
+            .to_vec()
+    };
+    let marks_gap = "NEW.verified_checkpoint LIKE '% gap'";
+    let fixture = refused_write(leaves([2, 4]), marks_gap, 2).await;
+    let counted = checkpoint_failures();
+    let mut fixture = fixture.restart(leaves([3, 4])).await;
+    fixture.resumed_from(2).await;
+    fixture.deliver();
+    fixture.sequence_is(Some(4)).await;
+    assert_eq!(checkpoint_failures(), counted);
+    fixture.close().await;
+}
+
+/// The session is over at Discord, so the next RESUME is refused and the clear
+/// runs again.
+#[tokio::test]
+async fn a_refused_clear_flush_counts_once_and_clears_on_restart() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let invalid = || Message::text("{\"op\":9,\"d\":false}".to_owned());
+    let expired = tokio_websockets::CloseCode::try_from(4009).expect("close code");
+    for end in [invalid(), Message::close(Some(expired), "expired")] {
+        let fixture = refused_votes(Some(end)).await;
+        let counted = checkpoint_failures();
+        let mut fixture = fixture.restart(vec![invalid()]).await;
+        fixture.resumed_from(1).await;
+        fixture.deliver();
+        fixture.identified().await;
+        fixture.sequence_is(None).await;
+        assert_eq!(fixture.rows().await, Vec::<Value>::new());
+        assert_eq!(checkpoint_failures(), counted);
+        fixture.close().await;
+    }
 }

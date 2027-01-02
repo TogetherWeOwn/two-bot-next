@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::funnel::format_iso_millis;
 use crate::onboarding::MentionPolicy;
+use crate::temporal::{Moment, Span};
 
 pub const DEFAULT_RAID_WINDOW_SECONDS: f64 = 60.0;
 pub const DEFAULT_RAID_THRESHOLD: f64 = 5.0;
@@ -16,6 +17,8 @@ pub const DEFAULT_RAID_COOLDOWN_SECONDS: f64 = 900.0;
 pub const DEFAULT_RAID_MAX_IDS: usize = 50;
 pub const DEFAULT_JOIN_RISK_WINDOW_SECONDS: f64 = 60.0;
 pub const DEFAULT_JOIN_RISK_THRESHOLD: f64 = 5.0;
+const DEFAULT_RAID_WINDOW_MS: u64 = 60_000;
+const DEFAULT_RAID_COOLDOWN_MS: u64 = 900_000;
 const DAY_MS: i128 = 86_400_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -32,14 +35,14 @@ pub enum RaidConfigError {
 /// thresholds/windows are supported, as in legacy numeric readers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RaidTuning {
-    window_seconds: f64,
+    window: Span,
     threshold: f64,
 }
 
 impl Default for RaidTuning {
     fn default() -> Self {
         Self {
-            window_seconds: DEFAULT_RAID_WINDOW_SECONDS,
+            window: Span::from_millis(DEFAULT_RAID_WINDOW_MS),
             threshold: DEFAULT_RAID_THRESHOLD,
         }
     }
@@ -47,21 +50,18 @@ impl Default for RaidTuning {
 
 impl RaidTuning {
     pub fn new(window_seconds: f64, threshold: f64) -> Result<Self, RaidConfigError> {
-        if !window_seconds.is_finite() || window_seconds <= 0.0 {
-            return Err(RaidConfigError::Window);
-        }
+        let window = Span::ceil_from_seconds(window_seconds)
+            .filter(|window| *window > Span::from_millis(0))
+            .ok_or(RaidConfigError::Window)?;
         if !threshold.is_finite() || threshold <= 0.0 {
             return Err(RaidConfigError::Threshold);
         }
-        Ok(Self {
-            window_seconds,
-            threshold,
-        })
+        Ok(Self { window, threshold })
     }
 
     #[must_use]
     pub fn window_seconds(self) -> f64 {
-        self.window_seconds
+        self.window.seconds_for_display()
     }
 
     #[must_use]
@@ -161,31 +161,32 @@ impl RaidAlert {
 struct RecentJoin {
     /// Unknown for a join that the bot must not record.
     member_id: Option<String>,
-    at_ms: i64,
+    at: Moment,
 }
 
 #[derive(Debug, Clone)]
 pub struct RaidWatch {
-    cooldown_ms: f64,
+    cooldown: Span,
     max_ids: usize,
     recent: HashMap<String, Vec<RecentJoin>>,
-    last_alert_at: HashMap<String, i64>,
+    last_alert_at: HashMap<String, Moment>,
 }
 
 impl Default for RaidWatch {
     fn default() -> Self {
-        Self::new(DEFAULT_RAID_COOLDOWN_SECONDS, DEFAULT_RAID_MAX_IDS)
-            .expect("default raid configuration is valid")
+        Self {
+            cooldown: Span::from_millis(DEFAULT_RAID_COOLDOWN_MS),
+            max_ids: DEFAULT_RAID_MAX_IDS,
+            recent: HashMap::new(),
+            last_alert_at: HashMap::new(),
+        }
     }
 }
 
 impl RaidWatch {
     pub fn new(cooldown_seconds: f64, max_ids: usize) -> Result<Self, RaidConfigError> {
-        if !cooldown_seconds.is_finite() || cooldown_seconds < 0.0 {
-            return Err(RaidConfigError::Cooldown);
-        }
         Ok(Self {
-            cooldown_ms: cooldown_seconds * 1000.0,
+            cooldown: Span::ceil_from_seconds(cooldown_seconds).ok_or(RaidConfigError::Cooldown)?,
             max_ids,
             recent: HashMap::new(),
             last_alert_at: HashMap::new(),
@@ -202,6 +203,21 @@ impl RaidWatch {
         at_ms: i64,
         tuning: RaidTuning,
     ) -> Option<RaidAlert> {
+        self.observe_at(
+            guild_id,
+            member_id,
+            Moment::from_unix_millis(at_ms)?,
+            tuning,
+        )
+    }
+
+    fn observe_at(
+        &mut self,
+        guild_id: &str,
+        member_id: &str,
+        at: Moment,
+        tuning: RaidTuning,
+    ) -> Option<RaidAlert> {
         let known = self.recent.get(guild_id).is_some_and(|list| {
             list.iter()
                 .any(|row| row.member_id.as_deref() == Some(member_id))
@@ -209,7 +225,7 @@ impl RaidWatch {
         if known {
             return None;
         }
-        self.count(guild_id, Some(member_id.to_owned()), at_ms, tuning)
+        self.count(guild_id, Some(member_id.to_owned()), at, tuning)
     }
 
     /// [`Self::observe`] for a join that the bot must not record. The caller passes
@@ -220,48 +236,45 @@ impl RaidWatch {
         at_ms: i64,
         tuning: RaidTuning,
     ) -> Option<RaidAlert> {
-        self.count(guild_id, None, at_ms, tuning)
+        self.count(guild_id, None, Moment::from_unix_millis(at_ms)?, tuning)
     }
 
     fn count(
         &mut self,
         guild_id: &str,
         member_id: Option<String>,
-        at_ms: i64,
+        at: Moment,
         tuning: RaidTuning,
     ) -> Option<RaidAlert> {
         let list = self.recent.entry(guild_id.to_owned()).or_default();
-        list.push(RecentJoin { member_id, at_ms });
-        list.sort_by_key(|row| row.at_ms);
-        let newest = list.last().expect("the new join exists").at_ms;
-        let cutoff = newest as f64 - tuning.window_seconds * 1000.0;
-        list.retain(|row| row.at_ms as f64 > cutoff);
-        if list.is_empty() || (list.len() as f64) < tuning.threshold {
+        list.push(RecentJoin { member_id, at });
+        list.sort_by_key(|row| row.at);
+        let newest = list.last()?.at;
+        list.retain(|row| newest.elapsed_since(row.at) < tuning.window);
+        if (list.len() as f64) < tuning.threshold {
             return None;
         }
         let last = self.last_alert_at.get(guild_id).copied();
-        if last
-            .is_some_and(|last| ((i128::from(newest) - i128::from(last)) as f64) < self.cooldown_ms)
-        {
+        if last.is_some_and(|last| newest < last || newest.elapsed_since(last) < self.cooldown) {
             return None;
         }
         self.last_alert_at.insert(guild_id.to_owned(), newest);
-        let first = list[0].at_ms;
+        let first = list[0].at;
         let count_only = list.iter().any(|row| row.member_id.is_none());
-        let joined_at = |at_ms| {
+        let joined_at = |at: Moment| {
             if count_only {
                 String::new()
             } else {
-                format_iso_millis(at_ms)
+                at.floor_iso_millis()
             }
         };
         Some(RaidAlert {
             guild_id: guild_id.to_owned(),
             count: list.len(),
-            window_seconds: tuning.window_seconds,
+            window_seconds: tuning.window_seconds(),
             first_join_at: joined_at(first),
             last_join_at: joined_at(newest),
-            span_seconds: ((i128::from(newest) - i128::from(first) + 500) / 1000) as u64,
+            span_seconds: newest.elapsed_since(first).round_seconds(),
             member_ids: list
                 .iter()
                 .filter(|_| !count_only)
@@ -313,24 +326,17 @@ pub fn scan_joins_for_bursts(
     options: RaidScanOptions,
 ) -> Result<Vec<RaidAlert>, RaidConfigError> {
     let mut watch = RaidWatch::new(options.cooldown_seconds, options.max_ids)?;
-    let mut ordered: Vec<(i64, &HistoricalJoin)> = joins
+    let mut ordered: Vec<_> = joins
         .iter()
-        .filter_map(|join| parse_rfc3339_millis(&join.occurred_at).map(|at_ms| (at_ms, join)))
+        .filter_map(|join| Some((Moment::parse(&join.occurred_at)?, join)))
         .collect();
-    ordered.sort_by_key(|(at_ms, _)| *at_ms);
+    ordered.sort_by_key(|(at, _)| *at);
     Ok(ordered
         .into_iter()
-        .filter_map(|(at_ms, join)| {
-            watch.observe(&join.guild_id, &join.member_id, at_ms, options.tuning)
+        .filter_map(|(at, join)| {
+            watch.observe_at(&join.guild_id, &join.member_id, at, options.tuning)
         })
         .collect())
-}
-
-/// Strict RFC 3339 to epoch milliseconds; sub-millisecond digits truncate.
-fn parse_rfc3339_millis(value: &str) -> Option<i64> {
-    use time::format_description::well_known::Rfc3339;
-    let parsed = time::OffsetDateTime::parse(value, &Rfc3339).ok()?;
-    Some(parsed.unix_timestamp() * 1000 + i64::from(parsed.millisecond()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,11 +363,23 @@ impl JoinRiskPolicy {
         join_threshold: f64,
         bulk_join_window_until_ms: Option<i64>,
     ) -> Result<Self, RaidConfigError> {
-        Ok(Self {
+        Ok(Self::from_tuning(
             guild_id,
-            tuning: RaidTuning::new(window_seconds, join_threshold)?,
+            RaidTuning::new(window_seconds, join_threshold)?,
             bulk_join_window_until_ms,
-        })
+        ))
+    }
+
+    pub fn from_tuning(
+        guild_id: String,
+        tuning: RaidTuning,
+        bulk_join_window_until_ms: Option<i64>,
+    ) -> Self {
+        Self {
+            guild_id,
+            tuning,
+            bulk_join_window_until_ms,
+        }
     }
 
     /// No executor trusted/protected list applies to joining members. Legacy
@@ -421,7 +439,12 @@ pub struct JoinRiskObservation {
 impl JoinRiskObservation {
     #[must_use]
     pub fn window_seconds(&self) -> f64 {
-        self.tuning.window_seconds
+        self.tuning.window_seconds()
+    }
+
+    #[cfg(feature = "db")]
+    pub(crate) fn first_in_window_ms(&self, now_ms: i64) -> Option<i64> {
+        self.tuning.window.first_in_window_ms(now_ms)
     }
 
     /// `prior_join_count` includes unflagged and bulk-suppressed observations
@@ -436,7 +459,7 @@ impl JoinRiskObservation {
             score += 2;
             reasons.push(format!(
                 "{join_count} joins inside {}s",
-                self.tuning.window_seconds
+                self.tuning.window_seconds()
             ));
         }
         let flagged = !self.bulk_join_window && score >= 3;
@@ -499,12 +522,14 @@ pub fn count_recent_join_risks(
     processing_now_ms: i64,
     window_seconds: f64,
 ) -> u64 {
-    let cutoff = processing_now_ms as f64 - window_seconds * 1000.0;
+    let Some(first) = Span::ceil_from_seconds(window_seconds)
+        .and_then(|window| window.first_in_window_ms(processing_now_ms))
+    else {
+        return 0;
+    };
     rows.iter()
         .filter(|row| {
-            row.guild_id == guild_id
-                && row.created_at_ms as f64 > cutoff
-                && row.created_at_ms <= processing_now_ms
+            row.guild_id == guild_id && (first..=processing_now_ms).contains(&row.created_at_ms)
         })
         .count() as u64
 }
@@ -543,6 +568,20 @@ mod tests {
         assert_eq!(alert.span_seconds, 4);
         assert!(!alert.repeat);
         assert_eq!(alert.member_ids, ["0", "1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn historical_scan_skips_invalid_timestamp_separators() {
+        let mut joins = [0, 1, 2, 3, 4].map(|i| HistoricalJoin {
+            guild_id: "g1".into(),
+            member_id: i.to_string(),
+            occurred_at: format!("2025-01-01T00:00:0{i}Z"),
+        });
+        for (separator, expected) in [('T', 1), ('t', 1), ('X', 0)] {
+            joins[4].occurred_at = format!("2025-01-01{separator}00:00:04Z");
+            let alerts = scan_joins_for_bursts(&joins, RaidScanOptions::default()).unwrap();
+            assert_eq!(alerts.len(), expected, "separator {separator}");
+        }
     }
 
     #[test]
@@ -643,5 +682,18 @@ mod tests {
             },
         ];
         assert_eq!(count_recent_join_risks(&rows, "g", 60_000, 60.0), 2);
+    }
+
+    #[test]
+    fn defaults_match_public_constants() {
+        assert_eq!(
+            RaidTuning::default(),
+            RaidTuning::new(DEFAULT_RAID_WINDOW_SECONDS, DEFAULT_RAID_THRESHOLD).unwrap()
+        );
+        let default_watch = RaidWatch::default();
+        let parsed_watch =
+            RaidWatch::new(DEFAULT_RAID_COOLDOWN_SECONDS, DEFAULT_RAID_MAX_IDS).unwrap();
+        assert_eq!(default_watch.cooldown, parsed_watch.cooldown);
+        assert_eq!(default_watch.max_ids, parsed_watch.max_ids);
     }
 }

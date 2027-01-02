@@ -191,7 +191,7 @@ upload command; argv and child output never echoed):
 ## The format
 
 Gzipped NDJSON, one object per line: `manifest` / `row` / `end`. New dumps
-write **v21** (including guild event templates and reminder rules, Steam and music erasure cutoffs, durable voice-create reservations, the retention
+write **v23** (including guild event templates and reminder rules, Steam and music erasure cutoffs, durable voice-create reservations, the retention
 queues, the seasonal XP projection, the event store: voice capture plus
 presence capture plus member-capture deltas plus message/reaction capture
 plus thread lifecycle plus stage/interaction-observe/audit-log capture plus
@@ -204,7 +204,9 @@ pre-stream-ledger **v7**, pre-guild-counters **v8**, pre-epoch-claim **v9**,
 pre-tombstone **v10**, pre-registry **v11**, pre-event-voice **v12** and
 pre-starboard **v13**, pre-giveaways **v14**, pre-instance-windows **v15** and
 pre-attendance **v16**, pre-Voice Seeding **v17**, pre-Steam-cutoff **v18** and
-pre-music-cutoff **v19** and pre-event-tools **v20**.
+pre-music-cutoff **v19**, pre-event-tools **v20**, pre-music-positions **v21**
+and **v22** without the journal position. Databases with only the cutover
+migrations lack `rollback_journal` and still produce v22 archives.
 
 **0480 rollback:** A pre-0480 binary refuses v17 archives and cannot run member
 erasure or drain guild purges on the migrated schema, even with empty attendance
@@ -213,14 +215,37 @@ a fallback. Before applying 0480, qualify a compatible recovery build and
 archive on a migrated test database (restore, erasure and guild purge). Use
 that build for forward recovery if no compatible rollback image exists.
 
+**0511 rollback:** A pre-0511 binary cannot dump, run member erasure or drain
+guild purges, because 0511 renames `member_leaderboard_opt_outs` to
+`leaderboard_hides`. The break is deliberate: see
+[Roll back past migration 0511](runbook.md#roll-back-past-migration-0511).
+Archives made before 0511 still restore, with each row as a Discord hide.
+
+**Whole database copies:** A provider backup or another copy of the whole database
+keeps the old leaderboard confirmation, which this archive leaves out. Close the copy
+before either service reads it: see
+[Close a copy of the whole database](runbook.md#close-a-copy-of-the-whole-database).
+
+**v23 rollback:** Older binaries refuse v23 archives. Keep a build that reads
+v23 to recover the journal position on a fresh target.
+
+**v22 rollback:** A binary that writes v21 refuses v22 archives. Before you
+roll back past v22, keep a v21 archive or a build that reads v22. A v21 archive
+does not protect favorite and playlist ids on a fresh target (see below).
+
 The manifest carries per-table `{name, columns, column_types, count}` taken
 inside one `REPEATABLE READ` transaction, the `events` high-water mark, the
 source's applied migrations and `sequenceMarks`: for every serial, identity and
 standalone settings allocator, `{table, column, lastValue, isCalled, increment}`
-read from the sequence itself. Rows cannot show values that were handed out
-and then deleted; the marks can. Sequences are not MVCC, so a mark is the
-position when the dump read it, at or beyond every value in the snapshot. The
-dump role needs `SELECT` on those sequences. It also needs `SELECT` on the
+read from the sequence itself. From v22, the manifest must include marks for
+`music_favorites.id` and `music_playlists.id`. From v23, it must also include
+`rollback_journal.id`. The rows of all three tables stay excluded.
+Rows cannot show values that were handed out and then deleted; the marks can.
+Sequences are not MVCC, so a mark is the position when the dump read it, at or
+beyond every value in the snapshot. The backup login in `TWO_DATABASE_URL`
+needs `SELECT` on all those sequences, including `music_favorites_id_seq`,
+`music_playlists_id_seq` and `rollback_journal_id_seq` when present. It needs
+no read access to the three excluded tables. It also needs `SELECT` on the
 cutover migration ledger (`_sqlx_migrations`) when that table exists: the
 manifest records the applied cutover migrations as restore's evidence for the
 0469/0470 replay gates, and an existing ledger the dump role cannot read refuses the
@@ -317,6 +342,8 @@ versioned additions introduced later:
 | v19 | Full inventory. Restore clears derived Steam links and games and keeps the latest erasure cutoff from the archive or destination. |
 | v20 | Adds music erasure cutoffs. Restore keeps the latest cutoff for each guild and member digest. Favorites and naming preferences are excluded from logical archives and cleared on restore. |
 | v21 | Adds guild event templates and reminder rules. Restoring a v20 or earlier archive clears these guild settings and returns reminders to their default timing. |
+| v22 | Full inventory. Adds the id positions of music favorites and playlists, without their rows. |
+| v23 | Adds the position of `rollback_journal.id`. Journal and watermark rows stay excluded. |
 
 These are narrow waivers, not permission to omit arbitrary tables. An
 incomplete new archive refuses at inspection. The frozen 85-table v4 fixture
@@ -410,24 +437,30 @@ the entry is stored as an `update` without a pre-image. Every other update or
 delete still needs a pre-image, for writing and for reading.
 
 The moves that one message causes and their entries commit together, or none of
-them does. If the database refuses one, or a lock takes longer than half a second,
-the milestones stay as they are and the message waits. The gateway commits the
-rest, and with it a note in `backfill_cursors`: the row id of one of the member's
-milestones, the message time and the channel. The bot tries these messages again
-when it starts and every 30 seconds, and stops at the first that fails again. The
-note goes in the transaction that moves the milestones. While messages wait, the bot
-logs `late_messages_waiting` with their number.
+them does. If the database refuses one, somebody else holds one of the member's
+milestones, or another lock takes longer than half a second, the milestones stay as
+they are and the message waits. The gateway commits the rest, and with it a note in
+`backfill_cursors`: the row id of one of the member's milestones, the message time
+and the channel. The bot tries these messages again when it starts and every 30
+seconds, and stops at the first that fails again. The note goes in the transaction
+that moves the milestones. While messages wait, the bot logs `late_messages_waiting`
+with their number.
+
+A backfill that moves a milestone waits at most two seconds for each lock, because it
+can hold rows that the bot needs. If that is not enough, it prints `write failed` and
+stops. Run it again.
 
 A backup leaves these notes out. In a rollback, [`rollback-delta`](rollback-delta.md)
 takes them from the live database. If only the backup is left, they are lost with
 everything else since then, and those milestones stay on the later message. A restore
 keeps a note that is already in the target only if the backup has the same row for it.
 
-If the note can't be written either, or the connection is lost, the whole gateway
-commit fails, the saved position stays where it was, and the bot stops. The next
-process asks Discord to resume from that position. If Discord accepts, it sends that
-message and the later ones again. If Discord refuses, the bot starts a new session,
-and those messages are lost.
+If the note can't be written either, somebody else holds the member's row in
+`members` for too long, or the connection is lost, the whole gateway commit fails, the
+saved position stays where it was, and the bot stops. The next process asks Discord to
+resume from that position. If Discord accepts, it sends that message and the later
+ones again. If Discord refuses, the bot starts a new session, and those messages are
+lost.
 
 Migration ledgers (`_sqlx_migrations`, `schema_migrations` and the store
 chain's `_two_bot_migrations`) describe target DDL and are never restored.
@@ -449,6 +482,10 @@ the bot starts. The alerts keep their IDs, so the receiver recognizes those it h
 the old database is lost, no copy shows which alerts were waiting. The responsible person
 then reviews the held and overdue purges in the `retention_run` lines since the last
 alert that the receiver completed.
+The archive also leaves out `sticky_old_messages`, the old sticky messages that the bot still
+has to delete. A restore keeps the destination's rows. In a replacement database they are
+missing, so a moderator has to delete such a message. If `claim_token` in `sticky_messages`
+starts with `orphans`, that sticky waits for such a message, and `/sticky` starts it again.
 Replay guards, idempotency records, gateway sessions, lease-bearing durable
 tables and audit history are **not** ephemeral exclusions. Derived `web_v1`
 views contain no independent table data; the website service's own separate
@@ -511,9 +548,16 @@ A restore ends every [proof of a stay](onboarding-operator-guide.md#a-message-ne
 `members.stay_proven` and `gateway_sessions.verified_checkpoint` are not archived, and
 the welcomes and goodbyes in the target's queue lose their proof. The archive can
 bring back the record of a member who was erased or opted out after it was written.
-It also holds the gateway session. If the archive is at most 15 minutes old, the next
-start resumes that session and processes who left since, but records nobody new from
-it. Before the gateway starts, repeat the later erasures and opt-outs, as
+It also holds the gateway session. At startup, the bot can resume only if the saved
+session’s last refresh (`gateway_sessions.updated_at`) is at most 15 minutes old and
+Discord accepts the resume. Heartbeats can refresh that timestamp without advancing
+the saved sequence. Even a new archive can contain a stale session. The bot records
+nobody new from the replay.
+On resume, the bot processes departures Discord replays after the saved sequence
+up to the first `RESUMED`. If the bot restarted between the backup and the restore,
+that first `RESUMED` marks the earlier restart. The bot misses departures after
+that point. Without a resume, it misses all departures since the backup.
+Before the gateway starts, repeat the later erasures and opt-outs, as
 [the operator guide](onboarding-operator-guide.md#restored-databases) says. You need the
 database that was in use until the restore. The guide also has the extra step for a
 native PostgreSQL restore.
@@ -534,14 +578,39 @@ to the dump: take a cutover or recovery dump with writers stopped.
 standalone sequences against those marks. It fails when a live position is past
 its mark or has none, which a new dump fixes.
 
-Sequences of excluded tables have no mark, and restore never moves them. An
-in-place restore keeps their positions. A fresh target counts from the start
-again. `scripts/rollback_readiness_probe.py` accepts that for
-`gateway_onboarding_jobs.id`, because the id is not used outside the bot. It
-accepts `music_favorites.id` and `music_playlists.id` only while the live
-sequence has never been used. The music Worker holds tokens made from favorite
-ids, and members type playlist ids into `/music playlist`, so a reused id could
-validate an old token or select a different playlist.
+The rows of `music_favorites` and `music_playlists` are never archived, but
+their ids outlive them. The music Worker holds tokens made from favorite ids, and
+members type playlist ids into `/music playlist`, so a reused id could validate
+an old token or select a different playlist. Archives from v22 carry both positions,
+and restore moves both sequences like any other allocator. A v21 or older archive
+cannot. An in-place restore from one keeps the target's positions, but a fresh
+target counts from 1 again. Restore and `--dry-run` then print a warning, and
+`scripts/rollback_readiness_probe.py` fails if either sequence was ever used. To
+fix that, take a new backup.
+
+Rollback deltas carry journal ids. If a fresh target reuses an id, the importer
+can skip a different row with the same id. A v23 restore resumes past the
+source's issued ids and keeps any higher target position. A v22 or older archive
+lacks that position. Restore and `--dry-run` name the missing `rollback_journal.id`
+in a warning. If the live journal has issued ids, the probe rejects such an
+archive. Take a new backup with the writers stopped.
+
+Restore never moves the sequences of other excluded tables. The probe accepts
+that for `gateway_onboarding_jobs.id`, because the id is not used outside the bot.
+
+The probe still reads every live sequence, including that one. A login that also runs
+the live query from `--print-sequences-query` needs `SELECT` on
+`gateway_onboarding_jobs_id_seq` in addition to the dump role's grants. `USAGE` is not
+enough. Without it, the `sequences` check fails and names the sequence. The backup
+itself does not need this grant.
+
+A restore or a rollback import sets the next id of a sequence without allocating
+it, and `pg_sequences` shows such a sequence as never used. The probe therefore
+reads each sequence itself and counts every id before the next one as issued.
+
+After upgrading, run the SQL from `--print-sequences-query` again and replace
+the JSON file you pass to `--sequences`. The probe rejects older results because
+they cannot distinguish an unused sequence from a restarted one.
 
 PostgreSQL behavior references:
 - [Serial/identity ownership discovery](https://www.postgresql.org/docs/16/functions-info.html)
@@ -906,44 +975,16 @@ cutover plan and gates separately; these examples are scratch-only.
 
 ### Second CHANGES verification — 2026-09-30
 
-- Clean integrated-tree `cargo fmt --all --check`,
-  `cargo clippy --workspace --all-targets --locked -- -D warnings` and
-  `cargo test --workspace --locked` pass after preserving current main's
-  configuration, voice and gateway integrations. The unrelated dirty manifest
-  is excluded from this archived-tree check. Optional database harnesses skip
-  without a URL; their default result is not database execution evidence.
-- 27 guild-config regressions cover duplicate/renamed role identities, swapped
-  channels, renamed categories, parent moves, editable `@everyone`, actual-target
-  hierarchy checks, unchanged/reordered overwrite sets and zero-write dependency
-  refusals, including public/mutated plans. Discord execution is loopback-only.
-- Writer/reader tests accept exact boundaries and refuse one-byte excess for all
-  four budgets using reduced caps on the same production accounting paths.
-  Full 1 GiB compressed/decoded and 256 MiB retained boundaries were not
-  materialized. Real database coverage separately accepts an exact 8 MiB
-  complete decoded line (including envelope/newline) and refuses one byte more.
-- Separately built the integrated bot, set `TWO_BOT_TEST_BACKUP_BIN` to it, and
-  ran the `backup_roundtrip` and `backup_dump_publication` tests with `db` on
-  dedicated agent-testdb `two_next_backup_publication_f2561193_final`: both pass.
-  The actual CLI child alone receives `RLIMIT_FSIZE=500`; returned EFBIG cleans
-  its temporary, while SIGXFSZ leaves only an ignored temporary. Previous valid
-  archives survive; failure neither prunes nor uploads; the shipped drill
-  selector ignores partial output and a successful retry retains correctly.
-- Scratch databases were dropped and verified absent. No parent/global process
-  limits, production/staging resources, usable Discord credentials or off-box
-  buckets were used. Physical power-loss durability and real Discord behavior
-  remain outside this test evidence.
-- CodeQL CLI 2.27.1's name heuristic classified the former `account_decoded`
-  byte-budget helper as an account-ID source despite its exclusively numeric
-  inputs. It is now accurately named `reserve_decoded_bytes`; no logging,
-  scanner configuration, alert disposition or dataflow behavior was weakened.
-  Public pinned-model evidence is recorded in the author verification report;
-  fresh exact-head CI remains required, not an alert dismissal.
+[Read the full test results and limitations](backup-verification.md).
 
 ## S6 hook (Founding Engineer)
 
 `cmd_restore` does **not** run migrations. Provision the target with the current
-`crates/cutover/migrations` schema through the separately authorized cutover path;
-backup/restore refuses a missing required table rather than migrating implicitly.
+`crates/cutover/migrations` schema through the separately authorized cutover path.
+Those migrations do not create `rollback_journal`, so also apply
+`crates/store/migrations/0406_rollback_journal.sql`, as the restore drill does.
+Backup/restore refuses a missing required table rather than migrating implicitly,
+and a v23 archive needs `rollback_journal`.
 The reader tolerates archived columns the target lacks (`dropped_columns` report,
 target types win), but it never silently drops nonempty archived legacy tables
 that have no target. Cutover execution and production restore remain separately

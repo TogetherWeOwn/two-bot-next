@@ -936,6 +936,34 @@ async fn wire_timeout_keeps_pending_but_later_item_delivers_and_history_miss_nev
     db.close().await.unwrap();
 }
 
+/// Another job has the send lane, so the item never leaves the bot. The next
+/// poll posts it.
+#[tokio::test]
+async fn an_item_that_was_never_sent_is_posted_by_the_next_poll() {
+    use two_bot_core::send_admission::{PgSendAdmission, SendAdmission};
+
+    let db = fixture().await;
+    store::add_feed(db.pool(), &feed("lane")).await.unwrap();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id":"9001"}))).await;
+    crate::gateway::ensure_crypto_provider();
+    let token = "synthetic-feed-test-token";
+    let lane = Arc::new(PgSendAdmission::new(db.pool().clone(), token).unwrap());
+    let other_job = lane.admit().await.expect("free lane");
+    let rest = ActionExecutor::with_admission(token.to_owned(), Some(mock.origin()), lane).unwrap();
+    let http = FixtureHttp::items(1);
+    let refused = run_once(db.pool(), &rest, GUILD, &http).await;
+    assert_eq!(refused.err(), Some(ErrorClass::Rest));
+    assert_eq!(post_count(&mock), 0);
+    assert_eq!(states(db.pool()).await, (0, 0), "nothing waits for staff");
+
+    other_job.complete(None).await.expect("release the lane");
+    run_once(db.pool(), &rest, GUILD, &http).await.unwrap();
+    assert_eq!(post_count(&mock), 1);
+    assert_eq!(states(db.pool()).await, (1, 0));
+    mock.shutdown().await;
+    db.close().await.unwrap();
+}
+
 struct SlowFeeds {
     healthy: String,
     healthy_delay: Duration,

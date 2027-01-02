@@ -79,7 +79,10 @@ async fn keep_new_halves(
                 kept.push(event);
                 continue;
             };
-            let history = histories.get_mut(&member).expect("history of every member");
+            let Some(history) = histories.get_mut(&member) else {
+                kept.push(event);
+                continue;
+            };
             let found = history.place(&event.source, at_ms, half, seen, |rows| rows.events);
             for event in still_to_insert(history, event, found) {
                 if let Some((_, at_ms, half)) = voice_half(guild, &event) {

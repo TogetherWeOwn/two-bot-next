@@ -1,0 +1,60 @@
+The tests of real events after something the bot missed, on two versions of the code.
+ffa88bdb7 has the new tests on the code of e7f90fd44. 0cf1fad0e is the fix.
+Run on a Boat cloud machine, in a network of its own with a throwaway PostgreSQL 18. All events and IDs are made up.
+"it" is the test program of crates/cutover, "bot" the one of crates/bot. One thread, with ignored tests included.
+
+## ffa88bdb7
+
+== it guild_dispatch_capture: listed 15; test result: FAILED. 10 passed; 5 failed; 0 ignored; 0 measured; 251 filtered out; finished in 2.73s; exit 101
+thread 'suites::guild_dispatch_capture::a_ban_counts_again_after_the_log_was_off' panicked
+  left: 1
+ right: 2
+thread 'suites::guild_dispatch_capture::a_ban_counts_again_after_the_log_was_off' panicked
+FAILED
+thread 'suites::guild_dispatch_capture::a_ban_counts_again_while_the_clock_is_set_back' panicked
+  left: 1
+ right: 2
+thread 'suites::guild_dispatch_capture::a_ban_counts_again_while_the_clock_is_set_back' panicked
+FAILED
+thread 'suites::guild_dispatch_capture::a_leave_or_ban_after_missed_events_counts_again' panicked
+  left: 1
+ right: 2
+thread 'suites::guild_dispatch_capture::a_leave_or_ban_after_missed_events_counts_again' panicked
+FAILED
+thread 'suites::guild_dispatch_capture::a_leave_or_ban_after_missed_events_counts_again_in_the_same_millisecond' panicked
+  left: 1
+ right: 2
+thread 'suites::guild_dispatch_capture::a_leave_or_ban_after_missed_events_counts_again_in_the_same_millisecond' panicked
+FAILED
+thread 'suites::guild_dispatch_capture::only_the_newest_connection_stores_what_can_happen_twice' panicked
+  left: 1
+ right: 2
+thread 'suites::guild_dispatch_capture::only_the_newest_connection_stores_what_can_happen_twice' panicked
+FAILED
+== bot gateway_tests::redelivery: listed 5; test result: FAILED. 2 passed; 3 failed; 0 ignored; 0 measured; 1335 filtered out; finished in 9.00s; exit 101
+thread 'gateway_tests::redelivery::a_reaction_after_a_clear_counts_whichever_is_saved_first' panicked
+  left: {"MESSAGE_REACTION_ADD": 1, "MESSAGE_REACTION_REMOVE_ALL": 1}
+ right: {"MESSAGE_REACTION_ADD": 2, "MESSAGE_REACTION_REMOVE_ALL": 1}
+FAILED
+thread 'gateway_tests::redelivery::a_reaction_after_a_lost_batch_counts' panicked
+  left: {"MESSAGE_REACTION_ADD": 1}
+ right: {"MESSAGE_REACTION_ADD": 2}
+FAILED
+thread 'gateway_tests::redelivery::an_event_repeats_the_one_before_only_if_nothing_was_missed' panicked
+  left: {"GUILD_BAN_ADD": 1, "GUILD_MEMBER_REMOVE": 2, "GUILD_ROLE_UPDATE": 1, "GUILD_SCHEDULED_EVENT_USER_ADD": 1, "MESSAGE_POLL_VOTE_ADD": 1, "MESSAGE_REACTION_ADD": 1, "VOICE_STATE_UPDATE": 1}
+ right: {"GUILD_BAN_ADD": 2, "GUILD_MEMBER_REMOVE": 2, "GUILD_ROLE_UPDATE": 2, "GUILD_SCHEDULED_EVENT_USER_ADD": 2, "MESSAGE_POLL_VOTE_ADD": 2, "MESSAGE_REACTION_ADD": 2, "VOICE_STATE_UPDATE": 2}
+FAILED
+
+## 0cf1fad0e
+
+== it guild_dispatch_capture: listed 15; test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 251 filtered out; finished in 3.42s; exit 0
+== bot gateway_tests::redelivery: listed 6; test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 1335 filtered out; finished in 47.83s; exit 101
+thread 'gateway_tests::redelivery::an_event_repeats_the_one_before_only_if_nothing_was_missed' panicked
+FAILED
+
+The one failure is a fault of the test. Its server ID was four digits long, and the bot stops on a removal from such a server.
+5ab93b8b2 gives it a full ID and changes nothing else.
+
+## 5ab93b8b2
+
+== bot gateway_tests::redelivery: listed 6; test result: ok. 6 passed; 0 failed

@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::temporal::Span;
 use crate::{self_roles::DISCORD_EPOCH_MS, voice_config::ChannelKind};
 
 pub const SOLO_VOICE_XP_PER_MINUTE: u64 = 2;
@@ -99,7 +100,7 @@ pub fn solo_days(interval: Range<u64>) -> impl Iterator<Item = SoloDay> {
             let to = end.min(from.saturating_add(DAY_MS));
             SoloDay {
                 utc_day,
-                eligible_solo_seconds: to / 1000 - start.max(from) / 1000,
+                eligible_solo_seconds: Span::from_millis(to - start.max(from)).floor_seconds(),
                 blocks: (to - start) / BLOCK_MS - from.saturating_sub(start) / BLOCK_MS,
             }
         })
@@ -309,6 +310,14 @@ mod tests {
         assert!(!room.eligible(m));
         state.discard_unflushed();
         assert!(state.observe(DAY_MS * 2, room, &[m], None).0.is_none());
+    }
+
+    #[test]
+    fn solo_time_across_midnight_does_not_round_up_to_a_streak() {
+        let days: Vec<_> = solo_days(DAY_MS - 899_999..DAY_MS + 1).collect();
+        assert_eq!((days[0].eligible_solo_seconds, days[0].blocks), (899, 2));
+        assert_eq!((days[1].eligible_solo_seconds, days[1].blocks), (0, 1));
+        assert!(!qualified_starter_day(days[0].eligible_solo_seconds, 0));
     }
 
     #[test]

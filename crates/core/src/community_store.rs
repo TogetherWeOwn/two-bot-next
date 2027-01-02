@@ -859,7 +859,7 @@ mod tests {
     use two_bot_testsupport::TestDatabase;
 
     use super::*;
-    use crate::voice_visits::LastRows;
+    use crate::voice_visits::{LastRows, SeenLeave};
 
     static MIGRATIONS: Migrator = sqlx::migrate!("../cutover/migrations");
 
@@ -1210,6 +1210,96 @@ mod tests {
         let own_end = end("own", 7, Some(4)).with_seen(seen);
         assert!(!record_fact(pool, &own_end).await.expect("no key conflict"));
         assert_eq!(rows().await, before);
+        db.close().await.expect("drop community test database");
+    }
+
+    /// The bot restarts in a visit, and its first frame can be a mute. The member leaves, and
+    /// comes back for a moment. Then the bot has no answer for a leave that is stored.
+    #[tokio::test]
+    async fn a_leave_that_is_sent_again_adds_no_visit() {
+        let Some(db) = test_db().await else {
+            eprintln!("skipping community_store test: TWO_TEST_DATABASE_URL not set");
+            return;
+        };
+        let pool = db.pool();
+        let at = |ms: i64| format_iso_millis(1_788_343_200_000 + ms);
+        for sends in [1, 2, 3] {
+            let input = actor(&format!("human-{sends}"));
+            let start = |ms, seen| {
+                let class = verdict("eligible_human");
+                voice_started_fact(GUILD, &input, "voice", &at(ms), None, class)
+                    .1
+                    .with_seen(seen)
+            };
+            let end = |from: i64, to: i64, seen| {
+                let key = start(from, seen).source_event_id;
+                let (started, seconds) = (at(from), (to - from) / 1_000);
+                let class = verdict("eligible_human");
+                let started = Some(started.as_str());
+                voice_ended_fact(
+                    GUILD,
+                    &input,
+                    &key,
+                    "voice",
+                    &at(to),
+                    started,
+                    Some(seconds),
+                    class,
+                )
+                .with_seen(seen)
+            };
+            assert!(record_fact(pool, &start(0, Seen::default())).await.unwrap());
+            let restarted: i64 = sqlx::query_scalar("SELECT max(id) FROM community_facts")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            let restarted = LastRows {
+                community_facts: restarted,
+                ..LastRows::default()
+            };
+            let first = Seen {
+                can_be_mute: true,
+                before_start: restarted,
+                ..Seen::default()
+            };
+            let back = Seen {
+                before_session: restarted,
+                before_start: restarted,
+                leave: Some(SeenLeave {
+                    started_ms: parse_iso_millis(&at(3_000)),
+                    ended_ms: parse_iso_millis(&at(3_500)).unwrap(),
+                }),
+                ..Seen::default()
+            };
+            for fact in [
+                start(3_000, first),
+                end(3_000, 3_500, first),
+                start(4_000, back),
+                end(4_000, 7_000, back),
+            ] {
+                for _ in 0..sends {
+                    record_fact(pool, &fact).await.unwrap();
+                }
+            }
+            let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+                "SELECT event_type, occurred_at, metadata::jsonb->>'startedAt'
+                 FROM community_facts WHERE actor_id = $1 ORDER BY id",
+            )
+            .bind(&input.actor_id)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            let row = |kind: &str, ms, from: Option<i64>| {
+                (format!("voice_session_{kind}"), at(ms), from.map(at))
+            };
+            let expected = [
+                row("started", 0, None),
+                row("ended", 3_500, None),
+                row("started", 4_000, None),
+                row("ended", 7_000, Some(4_000)),
+            ];
+            assert_eq!(rows, expected, "each fact sent {sends} times");
+        }
         db.close().await.expect("drop community test database");
     }
 

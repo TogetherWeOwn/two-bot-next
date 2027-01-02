@@ -9,8 +9,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from typing import Callable, TypedDict, cast
 
 import yaml
 
@@ -32,31 +34,51 @@ def load(name):
     return document
 
 
+Step = TypedDict("Step", {
+    "id": str, "name": str, "if": str, "uses": str, "run": str,
+    "with": dict[str, str], "continue-on-error": bool,
+}, total=False)
+DeployJob = TypedDict("DeployJob", {
+    "steps": list[Step], "outputs": dict[str, str], "if": str,
+    "environment": dict[str, str], "timeout-minutes": int, "runs-on": str,
+    "permissions": dict[str, str],
+})
+
+
+class RollbackJob(TypedDict):
+    steps: list[Step]
+
+
+class ProductionJobs(TypedDict):
+    deploy: DeployJob
+    rollback: RollbackJob
+
+
 class DeployProduction(unittest.TestCase):
     def setUp(self):
         self.workflow = load("deploy-production.yml")
-        self.deploy = self.workflow["jobs"]["deploy"]
+        self.jobs = cast(ProductionJobs, self.workflow["jobs"])
+        self.deploy = self.jobs["deploy"]
 
-    def test_runs_on_push_to_main_and_manual_redeploy_only(self):
+    def test_starts_by_hand_only(self):
         triggers = self.workflow["on"]
-        self.assertEqual(set(triggers), {"push", "workflow_dispatch"})
-        self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertEqual(set(triggers), {"workflow_dispatch"})
         self.assertFalse((triggers["workflow_dispatch"] or {}).get("inputs"), "no SHA or rollback inputs")
 
     def test_serializes_without_cancelling_a_running_deploy(self):
         self.assertEqual(self.workflow["concurrency"],
                          {"group": "two-bot-production", "cancel-in-progress": False})
 
-    def test_deploy_job_is_main_only_with_one_branch_policy_environment(self):
-        self.assertIn("github.ref == 'refs/heads/main'", self.deploy["if"])
+    def test_deploy_job_runs_only_from_a_production_tag_in_one_environment(self):
+        self.assertIn("startsWith(github.ref, 'refs/tags/production-')", self.deploy["if"])
         self.assertEqual(self.deploy["environment"], {"name": "production"})
         self.assertEqual(self.deploy["timeout-minutes"], 15)
         self.assertEqual(self.deploy["runs-on"], "ubuntu-latest")
 
     def test_posts_the_deploy_status_last(self):
         step = self.deploy["steps"][-1]
-        self.assertIn("deploy / production", step["with"]["script"])
-        self.assertEqual(step["if"], "always()")
+        self.assertIn("deploy / production", step.get("with", {})["script"])
+        self.assertEqual(step.get("if"), "always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'")
         self.assertEqual(self.deploy["permissions"]["statuses"], "write")
 
     def test_no_manual_gate_or_input_survives(self):
@@ -71,7 +93,7 @@ class DeployProduction(unittest.TestCase):
         self.assertNotIn("Roll back", " ".join(step.get("name", "") for step in self.deploy["steps"]))
         self.assertIn("cancelled", jobs["rollback"]["if"])
         upload = next(s for s in self.deploy["steps"] if "upload-artifact" in s.get("uses", ""))
-        self.assertIn("run_attempt", upload["with"]["name"], "a rerun must not read an earlier attempt's snapshot")
+        self.assertIn("run_attempt", upload.get("with", {})["name"], "a rerun must not read an earlier attempt's snapshot")
         download = next(s for s in jobs["rollback"]["steps"] if "download-artifact" in s.get("uses", ""))
         self.assertEqual(download["with"]["name"], "${{ needs.deploy.outputs.snapshot }}")
         self.assertIn("outputs.snapshot != ''", download["if"], "an empty name downloads every artifact")
@@ -79,15 +101,15 @@ class DeployProduction(unittest.TestCase):
     def test_migrations_apply_before_the_deploy_job(self):
         jobs = self.workflow["jobs"]
         self.assertIn("migrate_apply", jobs["deploy"]["needs"])
-        self.assertEqual(jobs["migrate_apply"]["needs"], "migrate_plan")
+        self.assertEqual(jobs["migrate_apply"]["needs"], ["changes", "migrate_plan", "live_check"])
         self.assertEqual(jobs["migrate_plan"]["environment"], {"name": "production-migrate-plan"})
         self.assertEqual(jobs["migrate_apply"]["environment"], {"name": "production-migrate-apply"})
 
-    def test_a_rerun_of_an_older_push_refuses_before_anything_runs(self):
-        first = self.deploy["steps"][0]
-        self.assertEqual(first.get("if"), "github.run_attempt != '1'")
-        self.assertIn('if [ "$head" != "$SHA" ]', first["run"])
-        self.assertIn("exit 1", first["run"])
+    def test_a_rerun_checks_its_commit_before_anything_runs(self):
+        checkout, check = self.deploy["steps"][:2]
+        self.assertIn("actions/checkout@", checkout.get("uses", ""))
+        self.assertEqual(check.get("if"), "needs.changes.outputs.attempt != github.run_attempt")
+        self.assertEqual(check.get("run"), "bash .github/scripts/release-gate.sh")
 
     def test_deploys_never_restore_caches_from_pull_request_checks(self):
         for name, job in self.workflow["jobs"].items():
@@ -103,9 +125,45 @@ class DeployProduction(unittest.TestCase):
             self.assertIs(step.get("continue-on-error"), True, name)
 
     def test_rollback_restarts_production_only_when_the_deploy_changed_it(self):
-        steps = self.workflow["jobs"]["rollback"]["steps"]
+        steps = self.jobs["rollback"]["steps"]
         restore = next(s for s in steps if s.get("name", "").startswith("Roll back to the pre-deploy"))
-        self.assertEqual(restore["if"], "steps.changed.outputs.changed == 'true'")
+        self.assertEqual(restore.get("if"), "steps.changed.outputs.changed == 'true'")
+
+    def restores(self, outcome: str, serves: str) -> bool:
+        """Whether the rollback job restores the snapshot, after `Deploy to production` ended as `outcome`."""
+        match = re.fullmatch(r"\$\{\{ (.+) \}\}", self.deploy["outputs"]["snapshot"])
+        if match is None:
+            self.fail("deploy.outputs.snapshot must be a GitHub Actions expression")
+        expression = match[1]
+        values = {"steps.deploy.outcome": outcome, "steps.snapshot_artifact.outputs.name": "production-rollback-snapshot-1"}
+        python = re.sub(r"steps\.[\w.]+", lambda m: repr(values[m[0]]), expression).replace("&&", "and").replace("||", "or")
+        name = cast(object, eval(python, {"__builtins__": {}}))  # noqa: S307
+        steps = {s.get("id"): s for s in self.jobs["rollback"]["steps"]}
+        self.assertEqual(steps["snapshot"].get("if"), "needs.deploy.outputs.snapshot != ''")
+        self.assertEqual(steps["changed"].get("if"), "steps.snapshot.outcome == 'success'")
+        if not name:
+            return False
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory, "snapshot/production-rollback-snapshot.json")
+            snapshot.parent.mkdir()
+            snapshot.write_text(json.dumps({"has_previous": True, "serving_version": "before"}))
+            output = Path(directory, "output")
+            if "run" not in steps["changed"]:
+                self.fail("rollback changed step must have a run command")
+            subprocess.run(["bash", "-e", "-c", steps["changed"]["run"]], check=True, env={
+                "PATH": os.environ["PATH"], "RUNNER_TEMP": directory, "GITHUB_OUTPUT": str(output),
+                "ACTIVE": json.dumps({"versions": [{"version_id": serves, "percentage": 100}]})})
+            return output.read_text() == "changed=true\n"
+
+    def test_a_deploy_that_stopped_before_its_upload_leaves_a_manual_change_in_place(self):
+        """The rollback job sees only that another version serves. Before the upload, that can't be this run's version."""
+        upload = next(s for s in self.deploy["steps"] if s.get("id") == "deploy")
+        self.assertNotIn("if", upload, "so it is skipped once an earlier step fails or the job is cancelled")
+        self.assertFalse(self.restores("skipped", "by hand"))
+        for outcome in ("success", "failure", "cancelled"):
+            with self.subTest(outcome):
+                self.assertTrue(self.restores(outcome, "this run's upload"))
+                self.assertFalse(self.restores(outcome, "before"), "production did not change")
 
 
 class Previews(unittest.TestCase):
@@ -152,6 +210,14 @@ class RemovedGates(unittest.TestCase):
         self.assertIn("migration", ci["jobs"]["check"]["needs"])
 
 
+class WorkerEnvironment(TypedDict, total=False):
+    vars: dict[str, object]
+
+
+class WorkerConfig(WorkerEnvironment):
+    env: dict[str, WorkerEnvironment]
+
+
 class DeployGateScript(unittest.TestCase):
 
     SHA = "a" * 40
@@ -162,7 +228,7 @@ class DeployGateScript(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def call(self, *argv):
+    def call(self, *argv: str) -> tuple[str | int | None, str]:
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             try:
@@ -193,6 +259,36 @@ class DeployGateScript(unittest.TestCase):
         self.assertEqual(production["vars"]["CONTAINER_RELEASE"], self.SHA)
         self.assertFalse(set(production["vars"]) & set(production_deploy.CAPTURE_FLAGS))
         self.assertTrue(Path(config["main"]).is_absolute())
+
+    def test_no_committed_environment_turns_on_poll_capture(self):
+        config = cast(WorkerConfig, tomllib.loads((ROOT / "wrangler/wrangler.toml").read_text()))
+        self.assertLessEqual({"staging", "production"}, set(config["env"]))
+        self.assertNotIn("TWO_EVENT_STORE_POLLS", config.get("vars", {}))
+        for name, environment in config["env"].items():
+            with self.subTest(environment=name):
+                self.assertNotIn("TWO_EVENT_STORE_POLLS", environment.get("vars", {}))
+
+    def test_production_render_strips_poll_capture(self):
+        source, out = self.root / "wrangler.toml", self.root / "deploy.json"
+        for value in ("0", "1"):
+            with self.subTest(value=value):
+                source.write_text(f"""
+name = "two-bot-next"
+main = "src/index.ts"
+[[env.production.containers]]
+class_name = "TwoBotContainer"
+image = "../Dockerfile"
+max_instances = 1
+[env.production.vars]
+TWO_RETENTION_MODE = "execute"
+TWO_EVENT_STORE_POLLS = "{value}"
+""")
+                code, message = self.call("render", "--config", str(source), "--out", str(out),
+                                          "--sha", self.SHA, "--run-id", "900", "--attempt", "1",
+                                          "--deploy-id", self.DEPLOY_ID)
+                self.assertEqual(code, 0, message)
+                self.assertEqual(json.loads(out.read_text())["env"]["production"]["vars"],
+                                 {"TWO_RETENTION_MODE": "execute", "CONTAINER_RELEASE": self.SHA})
 
     def test_preview_stamps_only_the_staging_build_and_refuses_a_malformed_sha(self):
         out = self.root / "preview.json"
@@ -253,6 +349,17 @@ print(json.dumps({
     "plan_manifest_sha256": "a" * 64, "store_plan_manifest_sha256": "b" * 64,
 }))
 """
+GATE_WITHHELD = "HTTP/2 503\r\ncache-control: private, no-store\r\nx-leaderboard-gate: withheld\r\n"
+GATE_PASSED = "HTTP/2 302\r\ncache-control: no-store, private\r\nx-leaderboard-gate: passed\r\n"
+GATE_WAITING = GATE_PASSED.replace("passed", "waiting")
+FAKE_WEBSITE = """#!/bin/sh
+for url; do :; done
+echo "$url" >> "$FAKE_WEBSITE_LOG"
+case "$url" in
+  ${FAKE_BYPASS:-none}) printf 'HTTP/2 200\\r\\n' ;;
+  *) [ -n "$FAKE_WEBSITE" ] || exit 7; printf '%s' "$FAKE_WEBSITE" ;;
+esac
+"""
 PLAN_VARS = {"vars.TWO_BOT_PRODUCTION_HOST": "db.example.test", "vars.TWO_BOT_PRODUCTION_DATABASE": "synthetic",
              "vars.TWO_BOT_PRODUCTION_BRANCH_ID": "branch01"}
 EXPRESSION = re.compile(r"\$\{\{\s*([A-Za-z0-9_.]+)\s*\}\}")
@@ -273,8 +380,12 @@ class MigrationStepsRun(unittest.TestCase):
         tools.mkdir()
         (tools / "apt-get").write_text("#!/bin/sh\nexit 0\n")
         (tools / "apt-get").chmod(0o755)
+        for name, body in (("curl", FAKE_WEBSITE), ("sleep", "#!/bin/sh\n")):
+            (tools / name).write_text(body)
+            (tools / name).chmod(0o755)
         self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "GITHUB_SHA": "c" * 40, "GITHUB_RUN_ID": "1",
-                    "FAKE_RUNNER_LOG": str(self.tmp / "calls.jsonl"), "FAKE_PENDING": "509,510"}
+                    "FAKE_RUNNER_LOG": str(self.tmp / "calls.jsonl"), "FAKE_PENDING": "509,510",
+                    "FAKE_WEBSITE": GATE_WITHHELD, "FAKE_WEBSITE_LOG": str(self.tmp / "website.log")}
 
     def run_step(self, job, name, cwd, settings):
         step = next(s for s in self.jobs[job]["steps"] if s.get("name") == name)
@@ -291,7 +402,7 @@ class MigrationStepsRun(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
         return done.returncode, outputs
 
-    def plan(self):
+    def plan(self) -> tuple[Path, dict[str, str]]:
         work = self.tmp / "plan"
         (work / "target/debug").mkdir(parents=True)
         runner = work / "target/debug/staging-migrate"
@@ -301,11 +412,13 @@ class MigrationStepsRun(unittest.TestCase):
         self.assertEqual(code, 0)
         return work, outputs
 
-    def apply(self, plan_work, outputs, change=None):
+    def apply(self, plan_work: Path, outputs: dict[str, str], change: Callable[[Path], None] | None = None) -> int:
         work = self.tmp / "apply"
         (work / "plan/target/debug").mkdir(parents=True)
         shutil.copyfile(plan_work / "production-migrate-manifest.json", work / "plan/production-migrate-manifest.json")
         shutil.copyfile(plan_work / "target/debug/staging-migrate", work / "plan/target/debug/staging-migrate")
+        (work / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/require-web-leaderboard-gate.sh", work / "scripts")
         if change:
             change(work / "plan")
         settings = {"secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL": "postgres://synthetic"}
@@ -331,13 +444,13 @@ class MigrationStepsRun(unittest.TestCase):
         self.assertEqual(self.destination(apply_call), self.destination(plan_call))
 
     def test_apply_refuses_a_changed_plan_or_runner_before_running_it(self):
-        def retarget(plan):
+        def retarget(plan: Path) -> None:
             manifest = plan / "production-migrate-manifest.json"
             document = json.loads(manifest.read_text())
             document["target"]["host"] = "db.elsewhere.test"
             manifest.write_text(json.dumps(document))
 
-        def swap_runner(plan):
+        def swap_runner(plan: Path) -> None:
             with (plan / "target/debug/staging-migrate").open("a") as runner:
                 runner.write("# changed\n")
 
@@ -355,6 +468,37 @@ class MigrationStepsRun(unittest.TestCase):
         outputs.pop("plan_sha256")
         self.assertNotEqual(self.apply(work, outputs), 0)
         self.assertEqual(len(self.calls()), 1, "apply must not start the runner")
+
+    def test_leaderboard_hides_wait_for_the_websites_gate(self):
+        site = "https://togetherweown.com"
+        cases = {
+            "withheld by the gate": (GATE_WITHHELD, "", True),
+            "passed by the gate": (GATE_PASSED, "", True),
+            "a gate that waits for 0511": (GATE_WAITING, "", True),
+            "a waiting answer a cache may keep": (GATE_WAITING.replace("no-store", "max-age=60"), "", False),
+            "no gate": ("HTTP/2 200\r\ncache-control: private, no-store\r\n", "", False),
+            "website down": ("", "", False),
+            "a cached answer": (GATE_PASSED + "age: 30\r\n", "", False),
+            "a withheld answer that is not a 503": (GATE_WITHHELD.replace("503", "200"), "", False),
+            "a withheld answer a cache may keep": (GATE_WITHHELD.replace("private, no-store", "public"), "", False),
+            "data requests go around the gate": (GATE_PASSED, f"{site}/leaderboards/members/__data.json", False),
+            "encoded addresses go around the gate": (GATE_PASSED, f"{site}/leaderboards/%6Dembers", False),
+        }
+        for name, (website, bypass, applies) in cases.items():
+            with self.subTest(name):
+                Path(self.env["FAKE_RUNNER_LOG"]).unlink(missing_ok=True)
+                shutil.rmtree(self.tmp / "plan", ignore_errors=True)
+                shutil.rmtree(self.tmp / "apply", ignore_errors=True)
+                self.env |= {"FAKE_PENDING": "510,511", "FAKE_WEBSITE": website, "FAKE_BYPASS": bypass}
+                work, outputs = self.plan()
+                self.assertEqual(self.apply(work, outputs) == 0, applies)
+                self.assertEqual(len(self.calls()), 2 if applies else 1)
+
+    def test_other_migrations_do_not_wait_for_the_website(self):
+        self.env |= {"FAKE_PENDING": "512", "FAKE_WEBSITE": ""}
+        work, outputs = self.plan()
+        self.assertEqual(self.apply(work, outputs), 0)
+        self.assertFalse(Path(self.env["FAKE_WEBSITE_LOG"]).exists())
 
     def test_nothing_pending_skips_apply(self):
         self.env["FAKE_PENDING"] = ""

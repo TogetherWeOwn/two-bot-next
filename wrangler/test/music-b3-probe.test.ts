@@ -167,6 +167,25 @@ test("every case runs through a synthetic session, reaches only Discord, and lea
   for (const id of IDS) assert.ok(!JSON.stringify(receipts).includes(id), "receipts carry no IDs");
 });
 
+test("the probe checks Connect again before leasing a free player for a member start", async (t) => {
+  const run = staging(t);
+  let channels = 0;
+  run.faults.read = (path) => {
+    if (path === `/channels/${ROOM}` && ++channels === 2) {
+      run.overwrites.set(`${ROOM}:${MEMBER}`, { ...EXISTING, deny: String(1n << 20n) });
+    }
+    return undefined;
+  };
+  const answer = await run.probe("play", ROOM, MEMBER, "ab".repeat(16)) as { status: number; reads: { by: string; read: string }[] };
+  if (SERVED === "baseline") {
+    assert.equal(answer.status, 204, "the baseline checks only voice presence");
+    return;
+  }
+  assert.equal(answer.status, 403);
+  assert.deepEqual(answer.reads.filter(({ read }) => read === "channel").map(({ by }) => by), ["guild", "guild"]);
+  assert.deepEqual((await run.sessions([ROOM, OTHER], "ac".repeat(16))).rooms, [null, null]);
+});
+
 test("a refusal shows the member in the room and the permission reads; absence shows neither", async (t) => {
   const run = staging(t);
   const answers: Record<string, unknown>[] = [];
@@ -1577,14 +1596,18 @@ esac
  */
 async function workflow(t: TestContext, run: ReturnType<typeof staging>, asked: (request: Asked) => Promise<Response>) {
   const dir = await mkdtemp(join(tmpdir(), "b3-steps-")), bin = join(dir, "bin"), started: ChildProcess[] = [];
-  const server = createServer(async (request, response) => {
-    let body = "";
-    for await (const chunk of request) body += chunk;
-    const [, step, path] = /^\/(\w+)(\/.*)$/.exec(request.url!)!, method = request.method!;
-    const serve = () => path === "/b3-probe" ? run.call(JSON.parse(body), { headers: { "x-b3-run": request.headers["x-b3-run"] } })
-      : run.unrecorded(`https://discord.com${path}`, { method, headers: { authorization: request.headers.authorization! }, ...(body ? { body } : {}) });
-    const answer = await asked({ step: step!, method, path: path!, serve, gone: () => once(request.socket, "close") });
-    response.writeHead(answer.status).end(await answer.text());
+  const server = createServer((request, response) => {
+    void (async () => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const [, step, path] = /^\/(\w+)(\/.*)$/.exec(request.url!)!, method = request.method!;
+      const serve = () => path === "/b3-probe" ? run.call(JSON.parse(body), { headers: { "x-b3-run": request.headers["x-b3-run"] } })
+        : run.unrecorded(`https://discord.com${path}`, { method, headers: { authorization: request.headers.authorization! }, ...(body ? { body } : {}) });
+      const answer = await asked({ step: step!, method, path: path!, serve, gone: () => once(request.socket, "close") });
+      response.writeHead(answer.status).end(await answer.text());
+    })().catch((error: unknown) => {
+      if (!response.headersSent) response.writeHead(500).end(String(error));
+    });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => {

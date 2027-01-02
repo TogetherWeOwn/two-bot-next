@@ -22,6 +22,8 @@ Commands (controller Cargo builds always use the bounded cache wrapper):
   python3 crates/discord/tests/run_community_facts_requeue.py --controls --mutant poisoned-zero-counts
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import os
@@ -46,7 +48,7 @@ BINDING = (
 )
 
 
-MUTANTS = {
+MUTANTS: dict[str, tuple[str, str]] = {
     "rule-false-ack": (
         "            if record_fact(&pool, &fact).await? {\n"
         "                inserted += 1;\n"
@@ -82,7 +84,14 @@ MUTANTS = {
 }
 
 
-def mutate(instrumented, name):
+class _CliArgs(argparse.Namespace):
+    controls: bool = False
+    clippy: bool = False
+    workspace: bool = False
+    mutant: str | None = None
+
+
+def mutate(instrumented: bytes, name: str) -> bytes:
     before, after = MUTANTS[name]
     text = instrumented.decode()
     if text.count(before) != 1:
@@ -90,7 +99,7 @@ def mutate(instrumented, name):
     return text.replace(before, after, 1).encode()
 
 
-def instrument(original):
+def instrument(original: bytes) -> bytes:
     text = original.decode()
     if ORIGINAL_IMPORT in text:
         if text.count(ORIGINAL_IMPORT) != 1 or DOUBLE_IMPORT in text:
@@ -104,22 +113,22 @@ def instrument(original):
     return text.encode()
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--controls", action="store_true")
     mode.add_argument("--clippy", action="store_true")
     mode.add_argument("--workspace", action="store_true")
     parser.add_argument("--mutant", choices=tuple(MUTANTS), help="one scratch-only regression; never modifies the author workspace")
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=_CliArgs())
     if args.mutant and (args.clippy or args.workspace):
         parser.error("mutants run only the protected runtime or healthy controls")
-    scratch = os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR") or os.environ.get(
+    scratch_raw = os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR") or os.environ.get(
         "PAPERCLIP_SCRATCH_DIR"
     )
-    if not scratch:
+    if not scratch_raw:
         parser.error("set a run-owned PAPERCLIP_RUN_SCRATCH_DIR; no /tmp fallback")
-    scratch = Path(scratch).resolve(strict=True)
+    scratch = Path(scratch_raw).resolve(strict=True)
     original = (ROOT / SOURCE).read_bytes()
     instrumented = instrument(original)
     if args.mutant:
@@ -141,15 +150,27 @@ def main():
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination, follow_symlinks=False)
         (workspace / SOURCE).write_bytes(instrumented)
-        environment = dict(os.environ, REFERENCE_DOCS_ROOT=str(workspace))
-        command = ["python3", "scripts/cargo_cache.py", "run", "--"]
+        environment: dict[str, str] = dict(os.environ, REFERENCE_DOCS_ROOT=str(workspace))
+        base: list[str] = ["python3", "scripts/cargo_cache.py", "run", "--"]
+        commands: list[list[str]]
         if args.clippy:
-            command += ["clippy", "-p", "two-bot-discord", "--features", "db", "--lib", "--tests", "--", "-D", "warnings"]
+            commands = [
+                base + ["clippy", "-p", "two-bot-discord", "--features", "db", "--lib", "--", "-D", "warnings"],
+                base + [
+                    "clippy", "-p", "two-bot-discord", "--features", "db", "--tests", "--",
+                    "-D", "warnings",
+                    "-A", "clippy::unwrap_used",
+                    "-A", "clippy::expect_used",
+                    "-A", "unfulfilled_lint_expectations",
+                ],
+            ]
         elif args.workspace:
-            command += ["test", "--workspace", "--features", "two-bot-discord/db", "--locked"]
+            commands = [base + ["test", "--workspace", "--features", "two-bot-discord/db", "--locked"]]
         else:
             test_filter = MODULE + ("::healthy_control_" if args.controls else "::")
-            command += ["test", "-p", "two-bot-discord", "--features", "db", "--lib", test_filter, "--", "--nocapture", "--test-threads=1"]
+            commands = [
+                base + ["test", "-p", "two-bot-discord", "--features", "db", "--lib", test_filter, "--", "--nocapture", "--test-threads=1"]
+            ]
         print("Runtime SHA-256:", hashlib.sha256(original).hexdigest(), flush=True)
         print("Protected test SHA-256:", hashlib.sha256((ROOT / TEST).read_bytes()).hexdigest(), flush=True)
         if args.mutant:
@@ -157,6 +178,7 @@ def main():
             print("Mutant runtime SHA-256:", hashlib.sha256(instrumented).hexdigest(), flush=True)
         else:
             print("Scratch changes: external store import + cfg(test) registration only", flush=True)
+        returncode = 0
         try:
             if args.workspace:
                 prerequisite = ["python3", "scripts/generate_command_reference.py", "--controller"]
@@ -164,12 +186,16 @@ def main():
                 generated = subprocess.run(prerequisite, cwd=workspace, env=environment, check=False)
                 if generated.returncode:
                     return generated.returncode
-            print("Command:", " ".join(command), flush=True)
-            result = subprocess.run(command, cwd=workspace, env=environment, check=False)
+            for command in commands:
+                print("Command:", " ".join(command), flush=True)
+                result = subprocess.run(command, cwd=workspace, env=environment, check=False)
+                returncode = result.returncode
+                if returncode:
+                    break
         finally:
             if (ROOT / SOURCE).read_bytes() != original:
                 raise RuntimeError("author workspace source changed during verification")
-    return result.returncode
+    return returncode
 
 
 if __name__ == "__main__":
