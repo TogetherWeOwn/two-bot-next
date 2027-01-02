@@ -160,6 +160,12 @@ struct DiscordState {
     fail_role: Option<String>,
     /// Role id that the server no longer has.
     deleted_role: Option<String>,
+    /// Role id deleted after the initial role-list read, right before its write.
+    delete_role_on_write: Option<String>,
+    /// Role id whose write observes the member leaving (404 Unknown Member).
+    depart_on_role_write: Option<String>,
+    /// Member 44 left the guild (404 Unknown Member on member reads).
+    member_gone: bool,
     member_reads: usize,
     reject_member_read: Option<usize>,
     reject_next_reply: bool,
@@ -184,6 +190,12 @@ async fn discord(state: Arc<Mutex<DiscordState>>) -> MockRest {
             ("GET", path) if path.starts_with("/guilds/22/members/") => {
                 let id = path.strip_prefix("/guilds/22/members/").unwrap();
                 if id == "44" {
+                    if state.member_gone {
+                        return ScriptedResponse::json(
+                            404,
+                            json!({"code":10007,"message":"Unknown Member"}),
+                        );
+                    }
                     state.member_reads += 1;
                     if state.reject_member_read == Some(state.member_reads) {
                         return ScriptedResponse::status(403);
@@ -214,6 +226,17 @@ async fn discord(state: Arc<Mutex<DiscordState>>) -> MockRest {
                 if state.reject_roles { return ScriptedResponse::status(403); }
                 let role = path.rsplit('/').next().unwrap();
                 if state.fail_role.as_deref() == Some(role) { return ScriptedResponse::status(403); }
+                if state.depart_on_role_write.as_deref() == Some(role) {
+                    state.member_gone = true;
+                    return ScriptedResponse::json(
+                        404,
+                        json!({"code":10007,"message":"Unknown Member"}),
+                    );
+                }
+                if state.delete_role_on_write.as_deref() == Some(role) {
+                    state.deleted_role = Some(role.to_owned());
+                    state.roles.remove(role);
+                }
                 if state.deleted_role.as_deref() == Some(role) {
                     return ScriptedResponse::json(404, json!({"code":10011,"message":"Unknown Role"}));
                 }
@@ -1661,6 +1684,248 @@ async fn onboarding_runtime_deleted_game_role_leaves_the_other_choices_alone() {
         );
         assert!(said().contains("Nothing was changed"), "{}", said());
         assert_eq!(selected_picks(&db).await, recorded);
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+/// An admin deletes a game's role after the guild role list is read and before its write.
+#[tokio::test]
+async fn onboarding_runtime_role_deleted_after_lookup_keeps_applying_and_names_it() {
+    // 1. Deleted game alongside valid games: remaining games apply and reply names it.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            delete_role_on_write: Some(role_id_of("shooters")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let wanted = HashSet::from([role_id_of("survival"), role_id_of("horror")]);
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(
+                component(GAME_SELECT_ID, &["shooters", "survival", "horror"]),
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().roles, wanted, "{}", said());
+        assert!(said().starts_with("Done."), "{}", said());
+        assert!(
+            said().contains("\nShooters is no longer available."),
+            "{}",
+            said()
+        );
+        assert_eq!(
+            selected_picks(&db).await,
+            [r#"{"picks":["survival","horror"]}"#]
+        );
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 2. Only the deleted game is picked: existing roles stay and reply names it.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            delete_role_on_write: Some(role_id_of("shooters")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(component(GAME_SELECT_ID, &["shooters"]), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().roles,
+            HashSet::from([role_id_of("retro")]),
+            "{}",
+            said()
+        );
+        assert!(said().contains("Nothing was changed"), "{}", said());
+        assert!(
+            said().contains("\nShooters is no longer available."),
+            "{}",
+            said()
+        );
+        assert!(selected_picks(&db).await.is_empty());
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 3. Deleted role mid-choice AND another role returns 403: partial reply still names it.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            delete_role_on_write: Some(role_id_of("shooters")),
+            fail_role: Some(role_id_of("horror")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(
+                component(GAME_SELECT_ID, &["shooters", "survival", "horror"]),
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().roles,
+            HashSet::from([role_id_of("retro"), role_id_of("survival")]),
+            "{}",
+            said()
+        );
+        assert!(
+            said().contains("Applied: Survival. Still pending: Horror, Retro (removed)."),
+            "{}",
+            said()
+        );
+        assert!(
+            said().contains("\nShooters is no longer available."),
+            "{}",
+            said()
+        );
+        assert_eq!(selected_picks(&db).await, [r#"{"picks":["survival"]}"#]);
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 4. Member leaves mid-choice (404 Unknown Member): must not claim the role was deleted.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            depart_on_role_write: Some(role_id_of("shooters")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(component(GAME_SELECT_ID, &["shooters", "survival"]), NOW)
+            .await
+            .unwrap();
+        assert_eq!(said(), PICKER_ROLE_FAILURE_REPLY);
+        assert_eq!(
+            state.lock().unwrap().roles,
+            HashSet::from([role_id_of("retro")])
+        );
+        assert!(selected_picks(&db).await.is_empty());
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 5. Real 403 permission error keeps its existing reply.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            reject_roles: true,
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(component(GAME_SELECT_ID, &["shooters", "survival"]), NOW)
+            .await
+            .unwrap();
+        assert_eq!(said(), PICKER_ROLE_FAILURE_REPLY);
+        assert!(selected_picks(&db).await.is_empty());
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 6. Removed role deleted after lookup: remaining game applies and reply names it.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            delete_role_on_write: Some(role_id_of("retro")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(component(GAME_SELECT_ID, &["survival"]), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().roles,
+            HashSet::from([role_id_of("survival")]),
+            "{}",
+            said()
+        );
+        assert!(said().starts_with("Done."), "{}", said());
+        assert!(
+            said().contains("\nRetro is no longer available."),
+            "{}",
+            said()
+        );
+        assert_eq!(selected_picks(&db).await, [r#"{"picks":["survival"]}"#]);
     })
     .catch_unwind()
     .await;

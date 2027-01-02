@@ -1561,11 +1561,10 @@ impl OnboardingRuntime {
         // A game whose role was deleted counts as unknown, like one that left the menu.
         // Its role change can only fail, and that would end the whole choice.
         let known = |key: &&str| !gone.iter().any(|pick| pick.key == *key);
-        let keys: Vec<_> = keys
+        let mut keys: Vec<&str> = keys
             .iter()
             .map(|key| Some(*key).filter(known).unwrap_or_default())
             .collect();
-        let keys = keys.as_slice();
         let mut gone_note = String::new();
         for pick in &gone {
             tracing::warn!(
@@ -1583,7 +1582,7 @@ impl OnboardingRuntime {
         let role_refs: Vec<_> = roles.iter().map(String::as_str).collect();
         let Some(mut outcome) = adjudicate_game_select(
             config.gates.mode,
-            keys,
+            &keys,
             &role_refs,
             &|_| false,
             config.guild_id,
@@ -1605,11 +1604,41 @@ impl OnboardingRuntime {
             .collect();
         let mut applied: Vec<(&str, bool)> = Vec::with_capacity(writes.len());
         for (index, (role, add)) in writes.iter().enumerate() {
-            if self
-                .set_chosen_role(&guild, &member, role, *add)
-                .await
-                .is_err()
-            {
+            if let Err(error) = self.set_chosen_role(&guild, &member, role, *add).await {
+                // Re-read membership and guild roles on 404 so a role deleted
+                // after the initial read is treated like one already gone, while
+                // Unknown Member, Unknown Guild, or a failed re-read stays fail-closed.
+                if is_not_found_role_error(&error)
+                    && self
+                        .choosing_member(member_id)
+                        .await
+                        .is_ok_and(|access| !access.guild_has_role(role))
+                {
+                    if let Some(pick) = pick_for_role(role) {
+                        if !gone.iter().any(|existing| existing.role_id == pick.role_id) {
+                            tracing::warn!(
+                                game = pick.key,
+                                role = pick.role_id,
+                                "the role of a game in the picker no longer exists"
+                            );
+                            let note = format!("\n{} is no longer available.", pick.label);
+                            gone_note += &note;
+                            outcome.reply += &note;
+                            gone.push(pick);
+                        }
+                        for key in &mut keys {
+                            if *key == pick.key {
+                                *key = "";
+                            }
+                        }
+                        if !keys.is_empty() && keys.iter().all(|key| pick_by_key(key).is_none()) {
+                            return Ok(ProcessedSelection::unfinished(format!(
+                                "{PICKER_STALE_REPLY}{gone_note}"
+                            )));
+                        }
+                        continue;
+                    }
+                }
                 return self
                     .game_partial_failure(
                         lock,
@@ -1649,7 +1678,7 @@ impl OnboardingRuntime {
                 visible.insert(channel.to_owned());
             }
         }
-        let mut plan = plan_game_selection(keys, &|channel| visible.contains(channel));
+        let mut plan = plan_game_selection(&keys, &|channel| visible.contains(channel));
         let selected: Vec<_> = plan
             .destinations
             .iter()
@@ -2029,6 +2058,10 @@ impl OnboardingRuntime {
             .await
             .map_err(answer_error)
     }
+}
+
+fn is_not_found_role_error(error: &DiscordError) -> bool {
+    matches!(error, DiscordError::Rejected(detail) if detail == "Discord refused the request with 404")
 }
 
 fn answer_error(error: DiscordError) -> RuntimeError {
