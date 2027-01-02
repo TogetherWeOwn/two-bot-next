@@ -11,7 +11,9 @@ use twilight_model::{
     },
     util::Timestamp,
 };
-use two_bot_cutover::gateway_session::LifecycleCapture;
+use two_bot_cutover::{
+    gateway_session::LifecycleCapture, guild_dispatch_capture::event_identity::EventIdentity,
+};
 
 use two_bot::channel_activity::Kind;
 
@@ -45,6 +47,7 @@ pub(crate) fn message(guild: Id<GuildMarker>, kind: Kind, text: &str) -> Option<
         return None;
     }
     Some(LifecycleCapture {
+        identity: EventIdentity::of_dispatch(event_type, text).map(Box::new),
         event_type,
         channel_id: Some(d.channel_id),
         message_id: Some(d.id),
@@ -71,7 +74,57 @@ pub(crate) fn attribute_message(
     }
 }
 
-pub(crate) fn dispatch(guild: Id<GuildMarker>, event: &Event) -> Vec<LifecycleCapture> {
+/// Only hashes cross the gateway queue. Compute them before Twilight discards
+/// unmodeled fields. Other collectors read their own dispatches directly.
+#[derive(Default)]
+pub(crate) struct Identities {
+    pub single: Option<EventIdentity>,
+    members: Vec<Option<EventIdentity>>,
+}
+
+impl Identities {
+    pub fn read(kind: &str, text: &str) -> Self {
+        let mut ids = Self::default();
+        match kind {
+            "THREAD_MEMBERS_UPDATE" => {
+                ids.members = EventIdentity::thread_entries(text).unwrap_or_default()
+            }
+            "CHANNEL_CREATE"
+            | "CHANNEL_UPDATE"
+            | "CHANNEL_DELETE"
+            | "GUILD_UPDATE"
+            | "GUILD_SCHEDULED_EVENT_CREATE"
+            | "GUILD_SCHEDULED_EVENT_UPDATE"
+            | "GUILD_SCHEDULED_EVENT_DELETE"
+            | "GUILD_SCHEDULED_EVENT_USER_ADD"
+            | "GUILD_SCHEDULED_EVENT_USER_REMOVE"
+            | "INVITE_CREATE"
+            | "INVITE_DELETE"
+            | "GUILD_MEMBER_ADD"
+            | "GUILD_MEMBER_UPDATE"
+            | "GUILD_MEMBER_REMOVE"
+            | "PRESENCE_UPDATE"
+            | "GUILD_ROLE_CREATE"
+            | "GUILD_ROLE_UPDATE"
+            | "GUILD_ROLE_DELETE"
+            | "STAGE_INSTANCE_CREATE"
+            | "STAGE_INSTANCE_UPDATE"
+            | "STAGE_INSTANCE_DELETE"
+            | "VOICE_STATE_UPDATE"
+            | "THREAD_MEMBER_UPDATE" => {
+                ids.single = EventIdentity::of_dispatch(kind, text);
+            }
+            _ => {}
+        }
+        ids
+    }
+}
+
+pub(crate) fn dispatch(
+    guild: Id<GuildMarker>,
+    event: &Event,
+    ids: Identities,
+) -> Vec<LifecycleCapture> {
     if event.guild_id() != Some(guild) {
         return Vec::new();
     }
@@ -92,51 +145,56 @@ pub(crate) fn dispatch(guild: Id<GuildMarker>, event: &Event) -> Vec<LifecycleCa
         Event::MemberAdd(event) => row.user_id = Some(event.user.id),
         Event::MemberRemove(event) => row.user_id = Some(event.user.id),
         Event::ThreadMemberUpdate(event) => {
-            return event
-                .id
-                .into_iter()
-                .flat_map(|id| thread_members("THREAD_MEMBER_UPDATE", id, event.user_id))
-                .collect();
+            let Some((thread, user)) = event.id.zip(event.user_id) else {
+                return Vec::new();
+            };
+            row.channel_id = Some(thread);
+            row.thread_id = Some(thread);
+            row.user_id = Some(user);
         }
         Event::ThreadMembersUpdate(event) => {
-            return thread_members(
-                "THREAD_MEMBER_ADD",
-                event.id,
-                event
-                    .added_members
-                    .iter()
-                    .filter_map(|member| member.user_id),
-            )
-            .chain(thread_members(
-                "THREAD_MEMBER_REMOVE",
-                event.id,
-                event.removed_member_ids.iter().copied(),
-            ))
-            .collect();
+            // Pair before filtering so a missing user cannot shift the next identity.
+            let added = event
+                .added_members
+                .iter()
+                .map(|m| ("THREAD_MEMBER_ADD", m.user_id));
+            let removed = event
+                .removed_member_ids
+                .iter()
+                .map(|id| ("THREAD_MEMBER_REMOVE", Some(*id)));
+            return added
+                .chain(removed)
+                .zip(ids.members.into_iter().chain(std::iter::repeat(None)))
+                .filter_map(|((event_type, user), identity)| {
+                    Some(LifecycleCapture {
+                        event_type,
+                        channel_id: Some(event.id),
+                        thread_id: Some(event.id),
+                        user_id: Some(user?),
+                        identity: identity.map(Box::new),
+                        ..LifecycleCapture::default()
+                    })
+                })
+                .collect();
         }
         _ => return Vec::new(),
     }
+    row.identity = ids.single.map(Box::new);
     vec![row]
 }
 
-fn thread_members(
-    event_type: &'static str,
-    thread: Id<ChannelMarker>,
-    users: impl IntoIterator<Item = Id<UserMarker>>,
-) -> impl Iterator<Item = LifecycleCapture> {
-    users.into_iter().map(move |user| LifecycleCapture {
-        event_type,
-        channel_id: Some(thread),
-        thread_id: Some(thread),
-        user_id: Some(user),
-        ..LifecycleCapture::default()
-    })
-}
+#[cfg(test)]
+#[path = "gateway_edit_capture_tests.rs"]
+mod edit_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use twilight_model::gateway::payload::incoming::GuildDelete;
+    use two_bot_core::gateway_session::GatewaySession;
+    use two_bot_cutover::gateway_session::GatewaySessionStore;
+    use two_bot_testsupport::TestDatabase;
 
     #[test]
     fn message_scope_and_edit_metadata() {
@@ -169,20 +227,72 @@ mod tests {
             let payload = json!({"id": "10", "unavailable": unavailable});
             let event = Event::GuildDelete(serde_json::from_value(payload).expect("guild delete"));
             let expected = usize::from(!unavailable);
-            assert_eq!(dispatch(Id::new(10), &event).len(), expected);
+            assert_eq!(
+                dispatch(Id::new(10), &event, Identities::default()).len(),
+                expected
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn each_removal_of_the_bot_is_stored() {
+        const GUILD: &str = "100000000000000001";
+        let url =
+            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+        let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("test database");
+        let server = include_str!("../tests/fixtures/voice_guild.json")
+            .replace("\"100\"", &format!("\"{GUILD}\""));
+        let removed: GuildDelete = serde_json::from_value(json!({"id": GUILD})).expect("removal");
+        let deliveries = [
+            (1, 0, Event::GuildDelete(removed.clone())),
+            (
+                2,
+                30,
+                Event::GuildCreate(serde_json::from_str(&server).expect("server")),
+            ),
+            (3, 60, Event::GuildDelete(removed)),
+        ];
+        let start = two_bot_core::funnel::now_millis_for_test();
+        for (sequence, seconds, event) in deliveries {
+            let session = GatewaySession {
+                session_id: "one".into(),
+                sequence,
+                resume_url: "wss://gateway.discord.gg".into(),
+                updated_at_ms: start + seconds * 1_000,
+            };
+            let rows = dispatch(
+                event.guild_id().expect("server ID"),
+                &event,
+                Identities::default(),
+            );
+            GatewaySessionStore::new(db.pool().clone(), GUILD.into(), 0)
+                .commit_dispatch_with_captures(&session, Default::default(), None, None, &rows)
+                .await
+                .expect("lifecycle commit");
+        }
+        let stored: Vec<String> =
+            sqlx::query_scalar("SELECT event_type FROM event_store ORDER BY id")
+                .fetch_all(db.pool())
+                .await
+                .expect("stored events");
+        db.close().await.expect("test database closed");
+        assert_eq!(stored, ["GUILD_DELETE", "GUILD_CREATE", "GUILD_DELETE"]);
     }
 
     #[test]
     fn thread_deltas_have_one_erasable_row_per_member() {
         let input = include_str!("../tests/fixtures/gateway_lifecycle_members.json");
         let event = Event::ThreadMembersUpdate(serde_json::from_str(input).expect("thread delta"));
-        let rows = dispatch(Id::new(10), &event);
+        let ids = Identities::read("THREAD_MEMBERS_UPDATE", &format!(r#"{{"d":{input}}}"#));
+        let rows = dispatch(Id::new(10), &event, ids);
+        assert!(rows.iter().all(|row| row.identity.is_some()));
         let members = rows.iter().map(|row| row.user_id.map(Id::get));
         assert!(members.eq([Some(12), Some(13), Some(14)]));
         assert_eq!(rows[0].event_type, "THREAD_MEMBER_ADD");
         assert_eq!(rows[2].event_type, "THREAD_MEMBER_REMOVE");
         assert!(rows.iter().all(|row| row.thread_id == Some(Id::new(11))));
-        assert!(dispatch(Id::new(20), &event).is_empty());
+        assert!(dispatch(Id::new(20), &event, Identities::default()).is_empty());
     }
 }

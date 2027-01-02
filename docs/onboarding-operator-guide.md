@@ -644,6 +644,11 @@ changes than the previous one`, somebody stored an opt-out on the restored datab
 URLs are swapped. Steps 6 and 7 stay. If the previous database was in use since the backup,
 expect that such a database does not pass step 7.
 
+Exit 0 or 3 from `rollback-delta import --apply` means the import committed. Exit 3
+means some rows were omitted. Review the [divergent rows](rollback-delta.md#what-an-import-changes)
+without editing them by hand. Start the bot on the restored database only if
+`rollback-delta compare` in step 7 exits with code 0.
+
 At startup, the bot can resume only if the saved session’s last refresh
 (`gateway_sessions.updated_at`) is at most 15 minutes old and Discord accepts the
 resume. Heartbeats can refresh that timestamp without advancing the saved sequence.

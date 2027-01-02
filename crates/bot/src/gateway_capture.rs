@@ -29,6 +29,7 @@ pub(crate) fn translate(
     event: &Event,
     cache: &InMemoryCache,
     snapshots: &GatewayFunnelBuffer,
+    ids: &mut crate::gateway_lifecycle_capture::Identities,
 ) -> Option<GatewayCapture> {
     if event.guild_id() != Some(guild) {
         return None;
@@ -88,6 +89,7 @@ pub(crate) fn translate(
         }
         _ => return None,
     }
+    row.identity = ids.single.take();
     Some(row)
 }
 

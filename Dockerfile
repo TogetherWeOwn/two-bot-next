@@ -43,11 +43,14 @@ ARG BOT_DEPLOY_ID=unknown
 # shipped executable. Both stages use Trixie glibc, whose dynamic loader
 # supports DT_RELR. Keep the crate, version and file in diagnostics without
 # embedding the builder's registry directory and index hash in dependency paths.
+# Tell LLD which addresses matter so it can fold identical functions
+# without merging functions that need distinct addresses.
 RUN set -- "$CARGO_HOME"/registry/src/index.crates.io-* \
     && test "$#" -eq 1 && test -d "$1" \
     && RUSTFLAGS="--remap-path-prefix=$1=dep --remap-path-prefix=/app=." \
        cargo rustc --release --locked --package two-bot --bin two-bot -- \
-         -C link-arg=-Wl,-z,pack-relative-relocs -C link-arg=-Wl,-O2
+         -C link-arg=-Wl,-z,pack-relative-relocs -C link-arg=-Wl,-O2 \
+         -C llvm-args=-addrsig -C link-arg=-Wl,--icf=safe
 
 RUN . /etc/os-release && test "$VERSION_CODENAME" = trixie \
     && mkdir -p /runtime-root/var/lib/dpkg/status.d \

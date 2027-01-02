@@ -49,6 +49,7 @@ mod message_groups;
 mod onboarding;
 mod persistent;
 mod recovery;
+mod redelivery;
 mod roster_watch;
 mod rsvp;
 pub(crate) mod schedule;
