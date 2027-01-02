@@ -451,7 +451,7 @@ async fn assert_refused_at_once(
 ) -> Option<String> {
     let began = Instant::now();
     let outcome = rest
-        .fetch_ticket_channel("4444", LanePolicy::FailFast)
+        .fetch_ticket_channel("4444", two_bot_discord::LanePolicy::FailFast)
         .await;
     let took = began.elapsed();
     if matches!(&outcome, Err(error) if error.is_admission_blocked()) && took < limit {
