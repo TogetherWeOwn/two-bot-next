@@ -492,7 +492,7 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
 
     /// Record a batch of events in one transaction guarded by `guard`.
     /// Propagates `record_changed_error` so the gateway stops; other failures
-    /// return `Ok(false)` after logging entry IDs so the caller keeps the
+    /// return `Ok(())` after logging entry IDs so the caller keeps the
     /// existing warn-and-continue precedent.
     pub(crate) async fn record_guarded(
         &self,

@@ -96,7 +96,9 @@ pub async fn record_fact_guarded(
     fact: &FactWrite,
     guard: Option<&crate::privacy::GatewayRecordGuard>,
 ) -> Result<bool, CommunityStoreError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     if let Some(guard) = guard {
         crate::privacy::hold_erasure_lock_in(&mut tx, &guard.guild_id).await?;
     }
