@@ -21,11 +21,11 @@ CHANGES = (
     ("Dockerfile", True, True),
     (".github/workflows/ci.yml", True, True),
     ("wrangler/src/worker.ts", True, False),
-    # Rust tests read this page, so a change to it alone can break them.
+    # Rust tests read these, so a change to one alone can break them.
     ("docs/metrics.md", True, False),
+    ("wrangler/wrangler.toml", True, False),
     ("docs/README.md", False, False),
     ("scripts/ci/flake_ledger.py", False, False),
-    ("wrangler/wrangler.toml", False, False),
     (".github/workflows/release.yml", False, False),
     # Cargo, rustup, rustfmt and clippy find these by their place. Nothing names them, so nothing
     # else fails when they are gone.
