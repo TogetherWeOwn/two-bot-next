@@ -442,10 +442,11 @@ impl ActionExecutor {
             return Err(guard_error(error));
         }
         self.stamp_paced_lane(&mut lane, false);
-        let sent =
-            tokio::time::timeout(self.inner.moderation_timeout, self.send_status(&request)).await;
-        let refused = matches!(&sent, Ok(Err(detail))
-            if *detail == AdmissionError::Blocked.to_string());
+        let sent = self.send_status(&request).await;
+        let refused = matches!(
+            &sent,
+            Err(detail) if *detail == AdmissionError::Blocked.to_string()
+        );
         if refused && self.may_wait_for_lane() {
             drop(lane);
             drop(turn);
@@ -454,12 +455,12 @@ impl ActionExecutor {
             }
         }
         let (result, response_status) = match sent {
-            Ok(Ok(204)) => (Ok(()), Some(204)),
-            Ok(Ok(code)) => (
+            Ok(204) => (Ok(()), Some(204)),
+            Ok(code) => (
                 status_code(code).and(Err(SelfRoleRestError::Ambiguous)),
                 Some(code),
             ),
-            _ => (Err(SelfRoleRestError::Ambiguous), None),
+            Err(_) => (Err(SelfRoleRestError::Ambiguous), None),
         };
         let owned_after = owns().await.unwrap_or(false);
         Ok(RoleExchange {

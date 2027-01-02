@@ -369,7 +369,10 @@ async fn a_message_that_comes_back_waits_for_another_call_in_the_send_lane() {
     let other_call = world.lane().admit().await.unwrap();
     let (replayed, released) = tokio::join!(world.receive(&discord, 0), async {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        other_call.complete(None).await
+        other_call
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .map(drop)
     });
     released.unwrap();
     replayed.unwrap();
@@ -394,7 +397,10 @@ async fn a_send_lane_that_stays_busy_keeps_the_message_for_the_next_start() {
     assert!(started.elapsed() < DISPATCH_MAX);
     assert!(discord.requests().is_empty());
 
-    other_call.complete(None).await.unwrap();
+    other_call
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     world.receive(&discord, 0).await.unwrap();
     assert_eq!(given(&discord), [ROLE]);
     assert_eq!(world.saved().await, (105, 1));

@@ -158,7 +158,7 @@ async fn transport_truncated_body_releases_lane() {
     .expect("governed transport builds against loopback");
     let request = Request::from_route(&Route::GetGuildRoles { guild_id: 2222 });
     let result = transport
-        .send_request(
+        .send_get(
             &request,
             Some(tokio::time::Instant::now() + Duration::from_secs(10)),
         )
@@ -186,7 +186,10 @@ async fn transport_truncated_body_releases_lane() {
         0,
         "no Blocked on the read's own permit"
     );
-    permit.complete(None).await.expect("test lane completion");
+    permit
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .expect("test lane completion");
     handle.abort();
 }
 
@@ -244,9 +247,10 @@ async fn transport_post_truncated_body_keeps_lane_held() {
         .build()
         .expect("message request builds");
     let result = transport
-        .send_request(
+        .send_mutation(
             &request,
             Some(tokio::time::Instant::now() + Duration::from_secs(10)),
+            |_| two_bot_discord::LaneVerdict::Unknown(()),
         )
         .await;
     assert_eq!(
@@ -332,6 +336,9 @@ async fn governed_self_role_read_with_stalled_headers_releases_lane() {
         .admit()
         .await
         .expect("the lane must admit once the timed-out GET releases it");
-    permit.complete(None).await.expect("test lane completion");
+    permit
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .expect("test lane completion");
     mock.shutdown().await;
 }
