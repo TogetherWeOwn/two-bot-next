@@ -261,6 +261,22 @@ pub async fn load_boot_session(
     .map_err(|_| sqlx::Error::InvalidArgument("gateway boot deadline exceeded".into()))?
 }
 
+/// Discord will not replay `session`, so events the bot had not read or saved
+/// may be gone, and nothing can say how many. The caller drops the session
+/// next, so each one is reported once. Without a session (an ordinary start, or
+/// another refusal before READY) there is nothing to lose. `code` is absent for
+/// opcode 9.
+fn report_refused_session(session: Option<&GatewaySession>, code: Option<u16>) {
+    if session.is_none() {
+        return;
+    }
+    two_bot_core::metrics::global().gateway_session_refused();
+    warn!(
+        msg = "gateway_session_refused",
+        code, "Discord refused to continue the gateway session; events may be lost"
+    );
+}
+
 fn record_resume_endpoint_policy_refusal(decision: BootDecision, configured: Option<&str>) {
     if decision.resume_endpoint_policy_refused && configured == Some("1") {
         info!(
@@ -2548,6 +2564,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         membership.clone(),
     );
     let writer_membership = membership.clone();
+    let reportable_session = saved.is_some();
     let events = futures_util::stream::unfold(
         (
             shard,
@@ -2565,6 +2582,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             Vec::new(),
             limited_replay,
             Visibility::default(),
+            reportable_session,
         ),
         move |(
             mut shard,
@@ -2582,6 +2600,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut activity,
             mut limited_replay,
             mut visibility,
+            mut reportable_session,
         )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
@@ -2673,6 +2692,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             // Twilight consumes the boot session from config on
                             // construction; the config clone starts a fresh IDENTIFY.
                             restart.interrupted();
+                            // The bot voluntarily abandoned the resumed session for a fresh
+                            // snapshot; a refusal on the new IDENTIFY did not lose the old one.
+                            reportable_session = false;
                             shard = Shard::with_config(shard.id(), shard.config().clone());
                             continue;
                         }
@@ -2718,11 +2740,21 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             transport_disconnected(&state, &generation, &loss).await;
                             voice_disconnected(voice.as_ref());
                             roster_watch.disconnected();
-                            let rejected = matches!(message, Message::Close(Some(ref frame)) if matches!(frame.code, 4007 | 4009));
-                            let clear = rejected || shard.session().is_none();
-                            if rejected { shard = Shard::with_config(shard.id(), shard.config().clone()); }
+                            let refused = match &message {
+                                Message::Close(Some(frame)) if matches!(frame.code, 4007 | 4009) => Some(frame.code),
+                                _ => None,
+                            };
+                            let clear = refused.is_some() || shard.session().is_none();
+                            if let Some(code) = refused {
+                                if reportable_session {
+                                    report_refused_session(received.as_ref(), Some(code));
+                                    reportable_session = false;
+                                }
+                                shard = Shard::with_config(shard.id(), shard.config().clone());
+                            }
                             if clear {
                                 // The session is gone, so an IDENTIFY follows anyway.
+                                reportable_session = false;
                                 bootstrap = None;
                                 return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity))));
                             }
@@ -2768,6 +2800,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             transport_disconnected(&state, &generation, &loss).await;
                             voice_disconnected(voice.as_ref());
                             if invalidates_session(resumable) {
+                                if reportable_session {
+                                    report_refused_session(received.as_ref(), None);
+                                    reportable_session = false;
+                                }
                                 bootstrap = None;
                                 return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity))));
                             }
@@ -2861,6 +2897,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             roster_watch.mark_dirty();
                             let unrecorded = replay.pass_over(text, &observed_at, automod_enabled)?;
                             received = Some(checkpoint.clone());
+                        reportable_session = true;
                             let unverified = liveness.covered();
                             return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, unrecorded.map(Box::new))));
                         }
@@ -2870,6 +2907,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         ) {
                             if was_empty { activity_tick.reset(); }
                             received = Some(checkpoint.clone());
+                        reportable_session = true;
                             if activity.len() == ACTIVITY_BATCH {
                                 let unverified = liveness.covered();
                                 return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, None)));
@@ -2957,6 +2995,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }).await;
                         }
                         received = Some(checkpoint.clone());
+                        reportable_session = true;
                         let parsed = parsed.map(Event::from);
                         if let Some(event) = &parsed {
                             roster_watch.observe(event, refresh_store.guild_id());
@@ -3252,6 +3291,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     activity,
                     limited_replay,
                     visibility,
+                    reportable_session,
                 );
                 match work {
                     Ok(Some(work)) => Some((work, next)),
