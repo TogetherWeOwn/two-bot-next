@@ -124,7 +124,10 @@ until the durable hold allows it.
   One exception to the immediate refusal: before a retention run the bot asks which
   servers it is in, and Discord may take up to five seconds per answer. If such a lookup
   keeps another `ActionExecutor` call of the same process from the lane, that call waits
-  for its turn and is tried once more. The refused attempt never reached Discord. The
+  for its turn and retries once the lookup ends. If a reply attempt from this process is
+  still active when the lookup ends, a waiting call waits for active reply attempts to
+  finish and retries pre-wire refusals while they clear within its wait. The refused
+  attempt never reached Discord. The
   wait ends after ten seconds, or for a read with a deadline at that deadline. The reads
   of a start have the [boot window](#boot-window) for it. Calls that waited go one after
   another, before the next lookup. Each starts once the one before it has given the lane
