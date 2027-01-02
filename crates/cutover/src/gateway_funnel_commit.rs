@@ -524,8 +524,7 @@ impl GatewaySessionStore {
         let mut voice_batches: Vec<&mut Vec<FunnelEvent>> =
             fresh.iter_mut().map(|batch| &mut batch.events).collect();
         voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut voice_batches).await?;
-        self.settle_message_milestones(&mut tx, fresh.into_iter())
-            .await?;
+        self.settle_message_milestones(&mut tx, fresh).await?;
         let save = CheckedSave::from_slot(&slot, None, &cursor.session_id, sequence);
         let mode = SaveMode::FunnelGroup {
             resume_url: self.resume_policy.normalize(&cursor.resume_url),

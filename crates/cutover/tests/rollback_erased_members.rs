@@ -2,6 +2,10 @@
 //! backup, not even with an export from before that. A member who came back keeps
 //! what was stored since, also what the bot stores after the rollback, and the opt-in.
 
+#[path = "support/hide_revision.rs"]
+mod hide_revision;
+use hide_revision::take_revision;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -1113,11 +1117,18 @@ async fn an_opt_out_that_was_taken_back_after_the_rollback_stays_so() {
             assert_eq!(there, live);
             assert!(opt_back_in(&target, GUILD, DAN).await.unwrap());
             store(&run.target, DAN, "member_join", 0).await;
-            let before = everything(&run.target).await;
+            let mut before = everything(&run.target).await;
+            let revision = take_revision(&mut before);
             let outcome = run.import(&file).await;
             let keys = outcome.divergent_keys;
             assert_eq!((outcome.left_out, outcome.divergent), (1, 0), "{keys:?}");
-            assert!(everything(&run.target).await == before, "{before_backup}");
+            let mut after = everything(&run.target).await;
+            assert_eq!(
+                take_revision(&mut after),
+                revision + 2,
+                "replay inserts and removes the withdrawn opt-out, before_backup={before_backup}"
+            );
+            assert_eq!(after, before, "{before_backup}");
             run.restore().await;
         }
         run.close().await;

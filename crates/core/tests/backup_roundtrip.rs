@@ -47,6 +47,7 @@ const SCHEMA: &[(&str, &str)] = &[
     ("automod_processed_messages", "guild_id TEXT NOT NULL, message_id TEXT NOT NULL, processed_at TIMESTAMPTZ NOT NULL, PRIMARY KEY (guild_id, message_id)"),
     ("self_role_audit", "event_id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL"),
     ("self_role_panel_claims", "guild_id TEXT NOT NULL, member_id TEXT NOT NULL, panel_id TEXT NOT NULL, claimed_at TIMESTAMPTZ NOT NULL, PRIMARY KEY (guild_id, member_id, panel_id)"),
+    ("retention_guild_purge_queue", "guild_id TEXT PRIMARY KEY, enqueued_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()"),
 ];
 
 async fn test_url() -> Option<String> {
