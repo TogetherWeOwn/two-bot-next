@@ -6,7 +6,6 @@ use super::sticky_lane_tests::{bot, due_again, lane};
 use super::sticky_lock_tests::lock;
 use super::sticky_rate_limit_tests::{rate_limited, World};
 use super::ActivityOutcome;
-use futures_util::future::join_all;
 use std::sync::Arc;
 use std::time::Duration;
 use two_bot_core::send_admission::SendAdmission;
@@ -111,16 +110,20 @@ async fn moves_after_a_stop(wait: Wait, stop: Stop, next: Next) {
 
 #[tokio::test]
 async fn a_stop_during_a_rate_limit_leaves_the_sticky_open() {
-    let next = [Next::Message, Next::Start];
-    let stories = next.map(|next| STOPS.map(|stop| moves_after_a_stop(Wait::Limit, stop, next)));
-    join_all(stories.into_iter().flatten()).await;
+    for next in [Next::Message, Next::Start] {
+        for stop in STOPS {
+            moves_after_a_stop(Wait::Limit, stop, next).await;
+        }
+    }
 }
 
 #[tokio::test]
 async fn a_stop_while_the_lane_is_busy_leaves_the_sticky_open() {
-    let next = [Next::Message, Next::Start];
-    let stories = next.map(|next| STOPS.map(|stop| moves_after_a_stop(Wait::BusyLane, stop, next)));
-    join_all(stories.into_iter().flatten()).await;
+    for next in [Next::Message, Next::Start] {
+        for stop in STOPS {
+            moves_after_a_stop(Wait::BusyLane, stop, next).await;
+        }
+    }
 }
 
 /// The bot stops during the first try, which a member's message started.
