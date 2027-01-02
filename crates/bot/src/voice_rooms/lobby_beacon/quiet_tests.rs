@@ -274,3 +274,117 @@ async fn a_friends_card_stops_inviting_once_only_a_quiet_member_is_left() {
         lobby.close().await;
     }
 }
+
+fn unknown_voice_event(member: u64, channel: Option<u64>) -> Event {
+    Event::VoiceStateUpdate(Box::new(
+        serde_json::from_value(json!({
+            "guild_id": "100",
+            "user_id": member.to_string(),
+            "channel_id": channel.map(|id| id.to_string()),
+            "session_id": "voice",
+            "deaf": false,
+            "mute": false,
+            "self_deaf": false,
+            "self_mute": false,
+            "self_video": false,
+            "suppress": false,
+        }))
+        .expect("voice state without member"),
+    ))
+}
+
+#[tokio::test]
+async fn a_friends_card_closes_when_multiple_remaining_guests_are_all_quiet() {
+    for (first, second, closes) in [
+        (None, None, false),
+        (Some("session"), None, false),
+        (Some("always"), None, false),
+        (Some("session"), Some("session"), true),
+        (Some("session"), Some("always"), true),
+        (Some("always"), Some("always"), true),
+    ] {
+        let mut lobby = Lobby::open().await;
+        for (member, choice) in [(21, first), (22, second)] {
+            if choice == Some("always") {
+                lobby.quiet(member, "always").await;
+            }
+        }
+        lobby.moves(20, Some(200));
+        lobby.passes(DWELL).await;
+        assert_eq!(rooms(&lobby.cards(&Method::POST)), ["<#200>"]);
+        for (member, choice) in [(21, first), (22, second)] {
+            lobby.moves(member, Some(200));
+            if choice == Some("session") {
+                lobby.quiet(member, "session").await;
+            }
+        }
+        lobby.passes(EDIT).await;
+        let together = lobby.cards(&Method::PATCH).pop().expect("three in voice");
+        assert!(
+            together.starts_with("**Open Lobby · 3 in voice**"),
+            "{first:?}/{second:?}: {together}"
+        );
+
+        lobby.moves(20, None);
+        lobby.passes(EDIT).await;
+        lobby.passes(EDIT).await;
+        let after = lobby.cards(&Method::PATCH).pop().expect("two in voice");
+        assert_eq!(
+            after.starts_with("**Closed"),
+            closes,
+            "{first:?}/{second:?}: {after}"
+        );
+        assert_eq!(
+            after.starts_with("**Open Lobby · 2 in voice**"),
+            !closes,
+            "{first:?}/{second:?}: {after}"
+        );
+        lobby.close().await;
+    }
+}
+
+#[tokio::test]
+async fn lone_guests_ignores_the_starter_and_incomplete_rooms() {
+    // Starter present: neither looked up nor closed by lone-guest handling even if quiet.
+    let mut lobby = Lobby::open().await;
+    lobby.moves(20, Some(200));
+    lobby.passes(DWELL).await;
+    assert_eq!(rooms(&lobby.cards(&Method::POST)), ["<#200>"]);
+    assert!(lobby.service.state().lone_guests().is_empty());
+    lobby.service.state().quiet.insert(20, 200);
+    lobby.passes(EDIT).await;
+    assert!(lobby.service.state().cards[&200].card.closed.is_none());
+    lobby.moves(21, Some(200));
+    lobby.quiet(21, "session").await;
+    assert!(lobby.service.state().lone_guests().is_empty());
+    lobby.passes(EDIT).await;
+    assert!(lobby.service.state().cards[&200].card.closed.is_none());
+    lobby.close().await;
+
+    // Incomplete room observation: keep open while an unidentified member is in the room.
+    let mut lobby = Lobby::open().await;
+    lobby.moves(20, Some(200));
+    lobby.passes(DWELL).await;
+    assert_eq!(rooms(&lobby.cards(&Method::POST)), ["<#200>"]);
+    lobby.moves(21, Some(200));
+    lobby.quiet(21, "session").await;
+    lobby.observe(&unknown_voice_event(29, Some(200)));
+    lobby.moves(20, None);
+    assert!(lobby.service.state().rooms[&200].unknown);
+    assert!(lobby.service.state().lone_guests().is_empty());
+    lobby.passes(EDIT).await;
+    lobby.passes(EDIT).await;
+    assert!(lobby.service.state().cards[&200].card.closed.is_none());
+    if let Some(patch) = lobby.cards(&Method::PATCH).pop() {
+        assert!(!patch.starts_with("**Closed"), "{patch}");
+    }
+
+    // Once the unidentified member leaves, the lone quiet guest closes the card.
+    lobby.observe(&unknown_voice_event(29, None));
+    assert!(!lobby.service.state().rooms[&200].unknown);
+    lobby.passes(EDIT).await;
+    lobby.passes(EDIT).await;
+    let closed = lobby.cards(&Method::PATCH).pop().expect("closed card");
+    assert!(closed.starts_with("**Closed"), "{closed}");
+    lobby.close().await;
+}
