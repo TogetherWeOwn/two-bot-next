@@ -79,10 +79,12 @@ impl OnboardingRuntime {
         &self,
         interaction: &Interaction,
         guidance: &str,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
-        self.reply(
+        self.reply_recording(
             interaction,
             &format!("{}\n{guidance}", self.preview_banner()),
+            reply_dispatched,
         )
         .await
     }
@@ -91,6 +93,7 @@ impl OnboardingRuntime {
         &self,
         interaction: &Interaction,
         now_ms: i64,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         if self.resolve_interaction(interaction).is_none() {
             return Ok(());
@@ -102,11 +105,21 @@ impl OnboardingRuntime {
             .map(|permissions| permissions.bits());
         if !command_permission("welcome-preview").is_some_and(|row| row.allows(permissions)) {
             return self
-                .reply(interaction, &RouterRefusal::ManageServerRequired.message())
+                .reply_recording(
+                    interaction,
+                    &RouterRefusal::ManageServerRequired.message(),
+                    reply_dispatched,
+                )
                 .await;
         }
         let Some(check_delivery) = check_delivery_requested(interaction) else {
-            return self.preview_guidance(interaction, "Invalid option. Run /welcome-preview with check-delivery set to True or False.").await;
+            return self
+                .preview_guidance(
+                    interaction,
+                    "Invalid option. Run /welcome-preview with check-delivery set to True or False.",
+                    reply_dispatched,
+                )
+                .await;
         };
         let config = match self.config().await {
             Ok(config) => config,
@@ -116,7 +129,13 @@ impl OnboardingRuntime {
                 } else {
                     ""
                 };
-                return self.preview_guidance(interaction, &format!("{status}[configuration unavailable] No delivery was attempted. Ask a server admin to check the welcome settings, then try again.")).await;
+                return self
+                    .preview_guidance(
+                        interaction,
+                        &format!("{status}[configuration unavailable] No delivery was attempted. Ask a server admin to check the welcome settings, then try again."),
+                        reply_dispatched,
+                    )
+                    .await;
             }
         };
         let candidate = welcome_channels(&config).first().map(ToString::to_string);
@@ -147,7 +166,11 @@ impl OnboardingRuntime {
                 ""
             };
             return self
-                .preview_guidance(interaction, &format!("{status}{guidance}"))
+                .preview_guidance(
+                    interaction,
+                    &format!("{status}{guidance}"),
+                    reply_dispatched,
+                )
                 .await;
         };
         if config.gates.mode == OnboardingMode::Anchor {
@@ -160,13 +183,21 @@ impl OnboardingRuntime {
         };
         let content = format!("{}\n{destination}\n{content}", self.preview_banner());
         if text_len(&content) > CONTENT_LIMIT {
-            return self.preview_guidance(interaction, "[welcome exceeds preview limit] Ask a server admin to check the welcome settings, then try again. No delivery was attempted.").await;
+            return self
+                .preview_guidance(
+                    interaction,
+                    "[welcome exceeds preview limit] Ask a server admin to check the welcome settings, then try again. No delivery was attempted.",
+                    reply_dispatched,
+                )
+                .await;
         }
         let components = picker_components(picker, &[], &config.session_picks);
         if components.is_empty() {
-            return self.reply(interaction, &content).await;
+            return self
+                .reply_recording(interaction, &content, reply_dispatched)
+                .await;
         }
-        self.reply_with_menu(interaction, &content, &components)
+        self.reply_with_menu_recording(interaction, &content, &components, reply_dispatched)
             .await
     }
 }

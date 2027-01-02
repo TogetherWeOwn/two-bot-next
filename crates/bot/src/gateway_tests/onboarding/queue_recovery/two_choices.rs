@@ -625,15 +625,22 @@ async fn onboarding_queue_session_change_answers_both_running_and_waiting_member
         {
             let table = picker.table();
             assert_eq!(table.answers.len(), 2, "{:?}", table.answers);
-            for id in ["7821", "7822"] {
-                let answer = &table.answers[id];
-                assert!(
-                    !answer.starts_with("Done.")
-                        && answer.contains("connection changed")
-                        && answer.contains("choose again"),
-                    "unexpected answer for {id}: {answer:?}"
-                );
-            }
+            let first = &table.answers["7821"];
+            assert!(
+                !first.starts_with("Done.")
+                    && first.contains("couldn't finish saving")
+                    && first.contains("Some roles may already have changed")
+                    && first.contains("choose again"),
+                "unexpected answer for 7821: {first:?}"
+            );
+            let second = &table.answers["7822"];
+            assert!(
+                !second.starts_with("Done.")
+                    && second.contains("couldn't save your choice")
+                    && !second.contains("Some roles may already have changed")
+                    && second.contains("choose again"),
+                "unexpected answer for 7822: {second:?}"
+            );
             assert_eq!(table.roles[&MEMBER], games(&["shooters"]));
             assert!(table.roles[&(MEMBER + 1)].is_empty(), "{:?}", table.roles);
         }

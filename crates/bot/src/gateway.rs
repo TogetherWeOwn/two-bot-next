@@ -3906,6 +3906,40 @@ async fn onboarding_queue(
                     let drain_began = Arc::clone(&signals.drain_began);
                     let drain_wake = Arc::clone(&signals.drain_wake);
                     feature_jobs.spawn(async move {
+                        const CUT_OFF_REPLY_MAX: std::time::Duration =
+                            std::time::Duration::from_secs(8);
+                        async fn answer_cut_off(
+                            runtime: &crate::onboarding::OnboardingRuntime,
+                            interaction: &twilight_model::application::interaction::Interaction,
+                            job_id: i64,
+                            may_have_changed: bool,
+                            drain_began: &DrainBegan,
+                            drain_wake: &tokio::sync::Notify,
+                        ) {
+                            let send =
+                                runtime.cut_off_interaction(interaction, may_have_changed);
+                            let result = tokio::select! {
+                                biased;
+                                () = drain_over(drain_began, drain_wake) => return,
+                                result = tokio::time::timeout(CUT_OFF_REPLY_MAX, send) => result,
+                            };
+                            match result {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(error)) => {
+                                    warn!(
+                                        job_id,
+                                        ?error,
+                                        "could not tell member their choice was cut off"
+                                    );
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        job_id,
+                                        "timed out telling member their choice was cut off"
+                                    );
+                                }
+                            }
+                        }
                         let (_running, earlier) = turn.unzip();
                         let mut live = live;
                         // Not part of the 90 s below: the earlier choice can take most of
@@ -3919,20 +3953,22 @@ async fn onboarding_queue(
                                     &drain_began,
                                     &drain_wake,
                                 ) => {
+                                    // If the ack ticket is still empty, try best-effort without
+                                    // awaiting an unacked callback during connection loss; Discord
+                                    // returns 404 (Ok(false)) if no defer landed.
                                     if drain_began.get().is_none()
                                         && loss.generation.load(Ordering::Acquire) > live.generation
                                         && !matches!(live.ticket.try_recv(), Ok(false))
                                     {
-                                        if let Err(error) = runtime
-                                            .cut_off_interaction(&live.interaction, false)
-                                            .await
-                                        {
-                                            warn!(
-                                                job_id = saved.id,
-                                                ?error,
-                                                "could not tell member their waiting choice was cut off"
-                                            );
-                                        }
+                                        answer_cut_off(
+                                            &runtime,
+                                            &live.interaction,
+                                            saved.id,
+                                            false,
+                                            &drain_began,
+                                            &drain_wake,
+                                        )
+                                        .await;
                                     }
                                     return Ok((saved.id, true));
                                 }
@@ -3941,6 +3977,7 @@ async fn onboarding_queue(
                         }
                         let mut committed = None;
                         let reply_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let roles_touched = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let result =
                             tokio::time::timeout(std::time::Duration::from_secs(90), async {
                                 if let Some(live) = live {
@@ -3972,6 +4009,7 @@ async fn onboarding_queue(
                                                         saved.occurred_at_ms,
                                                         &mut committed,
                                                         Arc::clone(&reply_dispatched),
+                                                        Arc::clone(&roles_touched),
                                                     )
                                                     .await
                                                     .map(|()| true)
@@ -3993,20 +4031,17 @@ async fn onboarding_queue(
                                                         > live.generation
                                                     && ack != Some(false)
                                                 {
-                                                    let may_have_changed = confirmed == Some(true);
-                                                    if let Err(error) = runtime
-                                                        .cut_off_interaction(
-                                                            &live.interaction,
-                                                            may_have_changed,
-                                                        )
-                                                        .await
-                                                    {
-                                                        warn!(
-                                                            job_id = saved.id,
-                                                            ?error,
-                                                            "could not tell member their choice was cut off"
-                                                        );
-                                                    }
+                                                    let may_have_changed =
+                                                        roles_touched.load(Ordering::Acquire);
+                                                    answer_cut_off(
+                                                        &runtime,
+                                                        &live.interaction,
+                                                        saved.id,
+                                                        may_have_changed,
+                                                        &drain_began,
+                                                        &drain_wake,
+                                                    )
+                                                    .await;
                                                 }
                                             }
                                             return Ok(true);
