@@ -520,7 +520,7 @@ async fn flush(
     dropped: &AtomicU64,
     health: &CaptureHealth,
 ) {
-    let mut lost = dropped.swap(0, Ordering::Relaxed);
+    let mut batch_lost = 0u64;
     if !batch.is_empty() {
         match tokio::time::timeout(WRITE_TIMEOUT, insert(pool, gateway, guild, batch, stretch))
             .await
@@ -533,7 +533,7 @@ async fn flush(
             }
             _ => {
                 health.invalidate(CaptureLoss::WriteFailed);
-                lost += batch.len() as u64;
+                batch_lost = batch.len() as u64;
                 *stretch = Stretch::default();
             }
         }
@@ -545,6 +545,7 @@ async fn flush(
             health.committed();
         }
     }
+    let lost = batch_lost + dropped.swap(0, Ordering::Relaxed);
     if lost != 0 {
         tracing::warn!(unconfirmed = lost, "voice/presence analytics capture gap");
     }
@@ -1062,6 +1063,7 @@ mod tests {
         let (capture, mut receiver) = local(2);
         capture.health().committed();
         capture.gateway(&presence(), &cursor(), None);
+        capture.dropped.store(3, Ordering::Relaxed);
         let mut settings = db.pool().begin().await.expect("settings transaction");
         privacy::lock_analytics_settings(&mut settings, &guild)
             .await
@@ -1094,7 +1096,7 @@ mod tests {
             "{logged}"
         );
         assert!(logged.contains(r#"task="event_capture""#), "{logged}");
-        assert!(logged.contains("unconfirmed=1"), "{logged}");
+        assert!(logged.contains("unconfirmed=4"), "{logged}");
         settings.rollback().await.expect("release settings");
         fixture.close().await.expect("drop disposable database");
     }
