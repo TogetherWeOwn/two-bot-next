@@ -4,7 +4,9 @@
 //! Discord sends everything that the bot missed, also what happened before that
 //! change. An erased member would get back on record with it. Nothing that the bot
 //! may use here says who was erased, so it passes over every event that names
-//! somebody who is not on record as a member. A leave, or anything else about the
+//! somebody who is not on record as a member. For a member who was erased and has
+//! since returned, it also passes over any message sent at or before their erasure
+//! cutoff in `steam_member_erasure_fences`. A leave, or anything else about the
 //! others, is processed as usual. This lasts until the bot begins a new session, which
 //! it does as soon as it is up to date.
 //!
@@ -51,6 +53,9 @@ pub(crate) enum Unrecorded {
     Message {
         delivery: Box<MessageDelivery>,
         observed_at: String,
+        /// True when the author returned after erasure and this message was sent
+        /// at or before their erasure cutoff, so automod must keep it in memory.
+        before_erasure: bool,
     },
     AuditEntry {
         entry: AuditLogObservation,
@@ -78,7 +83,18 @@ impl LimitedReplay {
             Some("GUILD_CREATE") => true,
             Some("GUILD_MEMBER_REMOVE") if self.owns_music(&event["user"]) => true,
             // Discord may leave out who wrote it.
-            Some("MESSAGE_UPDATE") if event["author"].is_null() => false,
+            Some("MESSAGE_UPDATE")
+                if event["author"].is_null()
+                    || self.names_a_stranger("d", event)
+                    || self.is_before_erasure(event, false) =>
+            {
+                false
+            }
+            Some("MESSAGE_CREATE")
+                if self.names_a_stranger("d", event) || self.is_before_erasure(event, true) =>
+            {
+                false
+            }
             _ => !self.names_a_stranger("d", event),
         }
     }
@@ -94,9 +110,15 @@ impl LimitedReplay {
         if fields["d"]["guild_id"] != self.guild_id {
             return Ok(None);
         }
+        let before_erasure = match fields["t"].as_str() {
+            Some("MESSAGE_CREATE") => self.is_before_erasure(&fields["d"], true),
+            Some("MESSAGE_UPDATE") => self.is_before_erasure(&fields["d"], false),
+            _ => false,
+        };
         let message = |delivery| Unrecorded::Message {
             delivery: Box::new(delivery),
             observed_at: observed_at.to_owned(),
+            before_erasure,
         };
         match fields["t"].as_str() {
             Some("GUILD_MEMBER_ADD" | "GUILD_AUDIT_LOG_ENTRY_CREATE") => {}
@@ -142,6 +164,22 @@ impl LimitedReplay {
         user["id"].as_str().is_some_and(|id| owners.contains(id))
     }
 
+    fn is_before_erasure(&self, event: &Value, fail_closed_on_missing: bool) -> bool {
+        let Some(cutoff_ms) = event["author"]["id"]
+            .as_str()
+            .and_then(|id| self.limit.erased_at.get(id))
+        else {
+            return false;
+        };
+        match event["timestamp"]
+            .as_str()
+            .and_then(two_bot_core::parse_iso_millis)
+        {
+            Some(sent_ms) => sent_ms <= *cutoff_ms,
+            None => fail_closed_on_missing,
+        }
+    }
+
     fn names_a_stranger(&self, key: &str, value: &Value) -> bool {
         match value {
             Value::String(id) => holds_a_person(key) && !self.limit.on_record.contains(id),
@@ -185,15 +223,27 @@ impl Unrecorded {
             Self::Message {
                 delivery,
                 observed_at,
+                before_erasure,
             } => {
                 if let Some((automod, ledger)) = automod {
-                    crate::automod_gateway::process_unrecorded(
-                        automod,
-                        ledger,
-                        *delivery,
-                        &observed_at,
-                    )
-                    .await;
+                    if before_erasure {
+                        let memory_only = MemoryOnlyLedger(ledger);
+                        crate::automod_gateway::process_unrecorded(
+                            automod,
+                            &memory_only,
+                            *delivery,
+                            &observed_at,
+                        )
+                        .await;
+                    } else {
+                        crate::automod_gateway::process_unrecorded(
+                            automod,
+                            ledger,
+                            *delivery,
+                            &observed_at,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -216,6 +266,62 @@ impl UnrecordedLedger {
             limit,
             violations: Mutex::default(),
         }
+    }
+
+    fn record_in_memory(&self, subject: &MessageSubject) -> ViolationRecord {
+        let mut violations = self
+            .violations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let messages = violations.entry(subject.author_id.clone()).or_default();
+        let inserted = messages.insert(subject.message_id.clone());
+        ViolationRecord {
+            count: messages.len() as u64,
+            inserted,
+        }
+    }
+}
+
+/// View over [`UnrecordedLedger`] for a returned member's pre-erasure message:
+/// keeps violations in memory and hides the message ID from logs.
+struct MemoryOnlyLedger<'a>(&'a UnrecordedLedger);
+
+impl AutomodClaimLedger for MemoryOnlyLedger<'_> {
+    type Claim = ();
+    type Error = sqlx::Error;
+
+    async fn ledger_claim(&self, _: &DeliveryKey) -> Result<LedgerClaim<()>, sqlx::Error> {
+        Ok(LedgerClaim::Acquired(()))
+    }
+
+    async fn ledger_preserve(&self, _: &(), _: &AutomodMatch) -> Result<bool, sqlx::Error> {
+        Ok(true)
+    }
+
+    async fn ledger_mark_started(&self, _: &()) -> Result<bool, sqlx::Error> {
+        Ok(true)
+    }
+
+    async fn ledger_complete(&self, _: &(), _: &StoredOutcome) -> Result<bool, sqlx::Error> {
+        Ok(true)
+    }
+
+    async fn ledger_release(&self, _: &()) -> Result<bool, sqlx::Error> {
+        Ok(true)
+    }
+
+    fn author_on_record(&self, _author_id: &str) -> bool {
+        false
+    }
+
+    async fn ledger_record(
+        &self,
+        _: &(),
+        subject: &MessageSubject,
+        _: AutomodFilter,
+        _: &str,
+    ) -> Result<ViolationRecord, sqlx::Error> {
+        Ok(self.0.record_in_memory(subject))
     }
 }
 
@@ -260,16 +366,7 @@ impl AutomodClaimLedger for UnrecordedLedger {
                 .record_unclaimed_violation(subject, filter, at_iso)
                 .await;
         }
-        let mut violations = self
-            .violations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let messages = violations.entry(subject.author_id.clone()).or_default();
-        let inserted = messages.insert(subject.message_id.clone());
-        Ok(ViolationRecord {
-            count: messages.len() as u64,
-            inserted,
-        })
+        Ok(self.record_in_memory(subject))
     }
 }
 
@@ -298,6 +395,7 @@ mod tests {
         let limit = ReplayLimit {
             on_record: ids(&["1", "2"]),
             music_owners: ids(&["1", "4"]),
+            erased_at: HashMap::new(),
         };
         LimitedReplay::new(Arc::new(limit), "9")
     }
@@ -506,5 +604,131 @@ mod tests {
         }
         let voice = json!({"guild_id": "9", "user_id": "3"});
         assert!(passed_over(&mut replay(), "VOICE_STATE_UPDATE", voice).is_none());
+    }
+
+    #[test]
+    fn a_returned_members_message_from_before_erasure_is_passed_over() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        let limit = ReplayLimit {
+            on_record: ids(&["1", "2"]),
+            music_owners: HashSet::new(),
+            erased_at: HashMap::from([("1".to_owned(), AT_MS)]),
+        };
+        let mut replay = LimitedReplay::new(Arc::new(limit), "9");
+        let message = |author: &str, timestamp: Value| {
+            json!({"id": "8", "channel_id": "7", "guild_id": "9", "type": 0,
+                "author": {"id": author, "username": "a", "discriminator": "0"},
+                "timestamp": timestamp, "edited_timestamp": null, "content": "a", "tts": false,
+                "mention_everyone": false, "mentions": [], "mention_roles": [],
+                "attachments": [], "embeds": [], "pinned": false})
+        };
+        let packet =
+            |event: &Value| json!({"op": 0, "s": 7, "t": "MESSAGE_CREATE", "d": event}).to_string();
+
+        let before = message("1", json!("2026-10-20T11:59:59.999000+00:00"));
+        let exact = message("1", json!("2026-10-20T12:00:00.000000+00:00"));
+        let missing = message("1", Value::Null);
+        let invalid = message("1", json!("not-a-timestamp"));
+        let after = message("1", json!("2026-10-20T12:00:00.001000+00:00"));
+        let other_before = message("2", json!("2026-10-20T11:00:00.000000+00:00"));
+
+        for blocked in [&before, &exact, &missing, &invalid] {
+            assert!(!replay.takes(&packet(blocked)), "{blocked}");
+        }
+        assert!(replay.takes(&packet(&after)), "{after}");
+        assert!(replay.takes(&packet(&other_before)), "{other_before}");
+
+        // Automod still checks the passed-over message in memory without recording it.
+        assert!(matches!(
+            replay.pass_over(packet(&before), AT, true).unwrap(),
+            Some(Unrecorded::Message {
+                before_erasure: true,
+                ..
+            })
+        ));
+        assert!(replay
+            .pass_over(packet(&before), AT, false)
+            .unwrap()
+            .is_none());
+
+        // Dated pre-erasure MESSAGE_UPDATE is passed over in memory; partial update
+        // without a timestamp is not dropped solely because timestamp is absent.
+        let update_packet =
+            |event: &Value| json!({"op": 0, "s": 7, "t": "MESSAGE_UPDATE", "d": event}).to_string();
+        let old_edit = message("1", json!("2026-10-20T11:59:59.999000+00:00"));
+        assert!(!replay.takes(&update_packet(&old_edit)));
+        assert!(matches!(
+            replay
+                .pass_over(update_packet(&old_edit), AT, true)
+                .unwrap(),
+            Some(Unrecorded::Message {
+                before_erasure: true,
+                ..
+            })
+        ));
+        let partial_new_edit = json!({
+            "id": "9", "channel_id": "7", "guild_id": "9",
+            "author": {"id": "1", "username": "a", "discriminator": "0"},
+            "edited_timestamp": "2026-10-20T12:00:01.000000+00:00",
+            "content": "ok"
+        });
+        assert!(replay.takes(&update_packet(&partial_new_edit)));
+
+        // A post-erasure message mentioning a stranger is NOT marked before_erasure.
+        let mut after_with_stranger = after;
+        after_with_stranger["mentions"] = json!([{"id": "3", "username": "c", "discriminator": "0", "avatar": null, "public_flags": 0}]);
+        assert!(!replay.takes(&packet(&after_with_stranger)));
+        assert!(matches!(
+            replay
+                .pass_over(packet(&after_with_stranger), AT, true)
+                .unwrap(),
+            Some(Unrecorded::Message {
+                before_erasure: false,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn memory_only_ledger_never_persists_or_logs_returned_pre_erasure_author() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let limit = Arc::new(ReplayLimit {
+            on_record: HashSet::from(["1".to_owned()]),
+            music_owners: HashSet::new(),
+            erased_at: HashMap::from([("1".to_owned(), AT_MS)]),
+        });
+        let ledger = UnrecordedLedger::new(AutomodStore::new(pool), limit);
+        assert!(ledger.author_on_record("1"));
+
+        let memory_only = MemoryOnlyLedger(&ledger);
+        assert!(!memory_only.author_on_record("1"));
+
+        let subject = MessageSubject {
+            guild_id: "9".to_owned(),
+            channel_id: "7".to_owned(),
+            message_id: "8".to_owned(),
+            author_id: "1".to_owned(),
+        };
+        let first = memory_only
+            .ledger_record(&(), &subject, AutomodFilter::BadWords, AT)
+            .await
+            .expect("in-memory record");
+        assert_eq!((first.count, first.inserted), (1, true));
+        let dup = memory_only
+            .ledger_record(&(), &subject, AutomodFilter::BadWords, AT)
+            .await
+            .expect("duplicate in-memory record");
+        assert_eq!((dup.count, dup.inserted), (1, false));
+        let second_subject = MessageSubject {
+            message_id: "9".to_owned(),
+            ..subject
+        };
+        let second = memory_only
+            .ledger_record(&(), &second_subject, AutomodFilter::BadWords, AT)
+            .await
+            .expect("second in-memory record");
+        assert_eq!((second.count, second.inserted), (2, true));
     }
 }

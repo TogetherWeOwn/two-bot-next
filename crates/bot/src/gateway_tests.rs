@@ -39,6 +39,7 @@ mod custom_composition;
 mod dispatch_backlog;
 mod dispatch_cause;
 mod duplicate_refusal;
+mod erasure_restore_replay;
 mod force_identify;
 mod guild_dispatch_capture;
 mod interruptions;
