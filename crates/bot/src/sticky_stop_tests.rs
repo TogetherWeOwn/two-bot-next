@@ -182,7 +182,7 @@ async fn a_stop_after_the_request_left_still_locks_the_sticky() {
         .unwrap();
     world.restart().await;
     assert_eq!(world.say().await, ActivityOutcome::Held);
-    world.end(&["rules", "chat", "rules", "chat"], 2).await;
+    world.end(&["rules", "chat", "chat"], 2).await;
 }
 
 /// Two processes wait for the lane with the same repost. The second one took the claim, because
