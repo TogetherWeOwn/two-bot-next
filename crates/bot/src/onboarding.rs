@@ -1208,7 +1208,9 @@ impl OnboardingRuntime {
         reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         if component_id(interaction) == Some(START_BUTTON_ID) {
-            return self.reopen_menu(config, interaction).await;
+            return self
+                .reopen_menu(config, interaction, reply_dispatched)
+                .await;
         }
         let router = InteractionRouter::new(RouterGates {
             configured_guild: Some(config.guild_id),
@@ -1233,7 +1235,9 @@ impl OnboardingRuntime {
                 ..
             }
         ) {
-            return self.reopen_menu(config, interaction).await;
+            return self
+                .reopen_menu(config, interaction, reply_dispatched)
+                .await;
         }
         let RoutedInteraction::Component {
             custom_id,
@@ -1380,6 +1384,7 @@ impl OnboardingRuntime {
         &self,
         config: &OnboardingConfig,
         interaction: &Interaction,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         let Some(user) = interaction
             .member
@@ -1466,7 +1471,7 @@ impl OnboardingRuntime {
                 "Here's your session picker — only you can see this menu. Choose what to do, then submit."
             }
         };
-        self.reply_with_menu(interaction, caption, &components)
+        self.reply_with_menu_recording(interaction, caption, &components, reply_dispatched)
             .await?;
         if from_start {
             two_bot_core::metrics::global().onboarding_start(false);
@@ -1994,6 +1999,26 @@ impl OnboardingRuntime {
         components: &[twilight_model::channel::message::Component],
     ) -> Result<(), RuntimeError> {
         self.executor
+            .edit_interaction_response_with_components(
+                interaction.application_id.get(),
+                &interaction.token,
+                content,
+                components,
+                two_bot_discord::LanePolicy::ReceiptUntil(Instant::now() + LANE_WAIT_MAX),
+            )
+            .await
+            .map_err(answer_error)
+    }
+
+    async fn reply_with_menu_recording(
+        &self,
+        interaction: &Interaction,
+        content: &str,
+        components: &[twilight_model::channel::message::Component],
+        dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), RuntimeError> {
+        self.executor
+            .recording_dispatch(dispatched)
             .edit_interaction_response_with_components(
                 interaction.application_id.get(),
                 &interaction.token,

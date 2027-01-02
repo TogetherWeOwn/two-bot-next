@@ -463,3 +463,33 @@ async fn onboarding_queue_generation_change_during_in_flight_reply_keeps_its_rou
     .await;
     slot.bench.finish(result).await;
 }
+
+/// A gateway generation change while a `/reopen` menu PATCH is already on the wire lets
+/// that bounded reply finish and frees the send slot.
+#[tokio::test]
+async fn onboarding_queue_generation_change_during_in_flight_reopen_menu_frees_the_slot() {
+    let slot = Slot::new(receipt(), receipt().delayed(Duration::from_secs(2))).await;
+    let bench = &slot.bench;
+    let result = bounded(async {
+        let (ws, mut runner) = slot.start().await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+        ws.send(reopen(3, CONFIRMED, MEMBER, "session")).await;
+        while slot.sent(CONFIRMED).1 == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ws.send(json!({"op": 9, "d": true})).await;
+        assert_eq!(slot.settled(&mut runner, 3).await, ("completed".into(), 1));
+        assert_eq!(slot.sent(CONFIRMED), (1, 1));
+        let requests = bench.mock.requests();
+        let menu = requests
+            .iter()
+            .find(|it| choice_in(&it.path, "/messages/@original") == Some(CONFIRMED));
+        let menu: Value = serde_json::from_slice(&menu.unwrap().body).unwrap();
+        assert!(!menu["components"].as_array().unwrap().is_empty());
+        assert!(!slot.held().await);
+        runner.stop().await;
+    })
+    .await;
+    slot.bench.finish(result).await;
+}
