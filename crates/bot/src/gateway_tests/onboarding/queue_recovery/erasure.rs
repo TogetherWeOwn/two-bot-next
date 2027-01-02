@@ -473,6 +473,16 @@ struct PauseLane {
     resume: tokio::sync::Notify,
 }
 
+impl std::fmt::Debug for PauseLane {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PauseLane")
+            .field("attempts", &self.attempts)
+            .field("pause_at", &self.pause_at)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PauseLane {
     fn new() -> Arc<Self> {
         Arc::new(Self {
