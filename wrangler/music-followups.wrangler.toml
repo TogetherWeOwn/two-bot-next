@@ -1,4 +1,4 @@
-# Discord puts the interaction credential in the outbound path. Keep telemetry off.
+# Discord puts the interaction credential in the outbound path. Keep logs and traces off.
 name = "two-music-followups"
 main = "src/music/discord-followups.ts"
 compatibility_date = "2026-09-29"
@@ -16,3 +16,9 @@ name = "two-music-followups-staging"
 
 [env.production]
 name = "two-music-followups-production"
+
+[env.production.observability]
+enabled = false
+logs = { enabled = false, invocation_logs = false }
+traces = { enabled = false }
+issues = { enabled = true }
