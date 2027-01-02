@@ -83,9 +83,11 @@
 //!   user data, no secrets in code or comments.
 
 use sqlx::PgPool;
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 use two_bot_cutover::retention::{
-    cancel_guild_purge, fulfill_user_deletion, handle_guild_delete, request_user_deletion,
-    run_moderation_retention, run_retention, DeletionReceipt, ModerationSweep, RetentionMode,
+    cancel_guild_purge, fulfill_user_deletion, handle_guild_delete,
+    moderation_retention_schema_violations, request_user_deletion, run_moderation_retention,
+    run_moderation_retention_at, run_retention, DeletionReceipt, ModerationSweep, RetentionMode,
     RetentionReport, V12Cutover,
 };
 use two_bot_testsupport::TestDatabase;
@@ -1077,5 +1079,252 @@ async fn moderation_expiry_ages_from_completion_and_skips_unparsable_timestamps(
             unparsable: 3,
         }
     );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn moderation_retention_anchors_match_live_postgres_catalog() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+
+    let violations = moderation_retention_schema_violations(pool).await.unwrap();
+    assert!(
+        violations.is_empty(),
+        "live schema violations:\n{}",
+        violations.join("\n")
+    );
+
+    sqlx::query("ALTER TABLE moderation_warnings ADD COLUMN completed_at timestamptz")
+        .execute(pool)
+        .await
+        .unwrap();
+    let violations = moderation_retention_schema_violations(pool).await.unwrap();
+    assert!(
+        violations.iter().any(|msg| {
+            msg.contains("moderation_warnings.completed_at")
+                && msg.contains("AgeAnchor::CreatedOrCompleted")
+        }),
+        "{violations:?}"
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn moderation_expiry_enforces_exact_boundary_equality_and_old_record_deletion() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+
+    let at = OffsetDateTime::parse("2029-12-25T12:00:00Z", &Rfc3339).unwrap();
+    let active = V12Cutover::from_setting(Some("2020-01-01T00:00:00Z"));
+    let future_cutover = V12Cutover::from_setting(Some("2029-12-25T12:00:01Z"));
+
+    sqlx::raw_sql(
+        "INSERT INTO containment_events (audit_entry_id, guild_id, action, weight, occurred_at, state, reason, created_at)
+         SELECT id, '111111111111111111', 'fixture', 1, '2029-12-25T12:00:00Z', 'observe', 'test', '2029-12-25T12:00:00Z'
+         FROM unnest(ARRAY['inc-boundary', 'inc-just-old', 'inc-cooldown-future', 'inc-null-old']) AS id;
+
+         INSERT INTO containment_incidents
+           (id, guild_id, executor_id, trigger_audit_entry_id, heat, state, started_at, completed_at, cooldown_until)
+         VALUES
+           ('inc-boundary', '111111111111111111', '1', 'inc-boundary', 1, 'contained',
+            '2026-08-25T12:00:00Z', '2026-12-25T12:00:00Z', '2026-12-25T12:00:00Z'),
+           ('inc-just-old', '111111111111111111', '1', 'inc-just-old', 1, 'contained',
+            '2026-08-25T12:00:00Z', '2026-12-25T11:59:59.999999Z', '2029-12-25T12:00:00Z'),
+           ('inc-cooldown-future', '111111111111111111', '1', 'inc-cooldown-future', 1, 'contained',
+            '2026-08-25T12:00:00Z', '2026-10-25T12:00:00Z', '2029-12-25T12:00:00.000001Z'),
+           ('inc-null-old', '111111111111111111', '1', 'inc-null-old', 1, 'contained',
+            '2026-08-25T12:00:00Z', NULL, NULL);
+
+         INSERT INTO moderation_scheduled_unbans
+           (request_id, guild_id, user_id, execute_at, reason, state, created_at, completed_at)
+         VALUES
+           ('unban-boundary', '111111111111111111', '101', '2030-01-01T00:00:00Z', 'test', 'done',
+            '2026-08-25T12:00:00Z', '2026-12-25T12:00:00Z'),
+           ('unban-just-old', '111111111111111111', '102', '2030-01-01T00:00:00Z', 'test', 'done',
+            '2026-08-25T12:00:00Z', '2026-12-25T11:59:59.999999Z'),
+           ('unban-null-old', '111111111111111111', '103', '2030-01-01T00:00:00Z', 'test', 'cancelled',
+            '2026-08-25T12:00:00Z', NULL),
+           ('unban-pending-old', '111111111111111111', '104', '2030-01-01T00:00:00Z', 'test', 'pending',
+            '2026-08-25T12:00:00Z', '2026-10-25T12:00:00Z');
+
+         INSERT INTO moderation_member_bans
+           (request_id, guild_id, user_id, state, created_at, completed_at)
+         VALUES
+           ('ban-recent', '111111111111111111', '1', 'accepted',
+            '2026-08-25T12:00:00Z', '2029-11-25T12:00:00Z'),
+           ('ban-boundary', '111111111111111111', '2', 'accepted',
+            '2026-08-25T12:00:00Z', '2026-12-25T12:00:00Z'),
+           ('ban-just-old', '111111111111111111', '3', 'accepted',
+            '2026-08-25T12:00:00Z', '2026-12-25T11:59:59.999999Z'),
+           ('ban-old', '111111111111111111', '4', 'rejected',
+            '2026-08-25T12:00:00Z', '2026-10-25T12:00:00Z'),
+           ('ban-null-old', '111111111111111111', '5', 'accepted',
+            '2026-08-25T12:00:00Z', NULL),
+           ('ban-null-boundary', '111111111111111111', '6', 'accepted',
+            '2026-12-25T12:00:00Z', NULL),
+           ('ban-skew-created', '111111111111111111', '7', 'accepted',
+            '2029-11-25T12:00:00Z', '2026-08-25T12:00:00Z'),
+           ('ban-unsettled', '111111111111111111', '8', 'prepared',
+            '2026-08-25T12:00:00Z', '2026-10-25T12:00:00Z');
+
+         INSERT INTO automod_delivery_claims
+           (guild_id, message_id, delivery_kind, dry_run, request_hash, claimed_at, completed_at, result_json)
+         VALUES
+           ('111111111111111111', 'claim-recent', 'create', FALSE, 'h1',
+            '2026-08-25T12:00:00Z', '2029-11-25T12:00:00Z', '{}'),
+           ('111111111111111111', 'claim-boundary', 'create', FALSE, 'h2',
+            '2026-08-25T12:00:00Z', '2026-12-25T12:00:00Z', '{}'),
+           ('111111111111111111', 'claim-just-old', 'create', FALSE, 'h3',
+            '2026-08-25T12:00:00Z', '2026-12-25T11:59:59.999999Z', '{}'),
+           ('111111111111111111', 'claim-old', 'create', FALSE, 'h4',
+            '2026-08-25T12:00:00Z', '2026-10-25T12:00:00Z', '{}'),
+           ('111111111111111111', 'claim-null-old', 'create', FALSE, 'h5',
+            '2026-08-25T12:00:00Z', NULL, '{}'),
+           ('111111111111111111', 'claim-null-boundary', 'create', FALSE, 'h6',
+            '2026-12-25T12:00:00Z', NULL, '{}'),
+           ('111111111111111111', 'claim-skew-claimed', 'create', FALSE, 'h7',
+            '2029-11-25T12:00:00Z', '2026-08-25T12:00:00Z', '{}'),
+           ('111111111111111111', 'claim-unsettled', 'create', FALSE, 'h8',
+            '2026-08-25T12:00:00Z', '2026-10-25T12:00:00Z', NULL);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        run_moderation_retention_at(pool, RetentionMode::Execute, future_cutover, at)
+            .await
+            .unwrap(),
+        ModerationSweep::default()
+    );
+
+    let expected = ModerationSweep {
+        expired: 10,
+        unparsable: 0,
+    };
+    assert_eq!(
+        run_moderation_retention_at(pool, RetentionMode::DryRun, active, at)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM moderation_member_bans").await,
+        8
+    );
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM automod_delivery_claims").await,
+        8
+    );
+
+    assert_eq!(
+        run_moderation_retention_at(pool, RetentionMode::Execute, active, at)
+            .await
+            .unwrap(),
+        expected
+    );
+    for (sql, survivors) in [
+        (
+            "SELECT id FROM containment_incidents ORDER BY id",
+            vec!["inc-boundary", "inc-cooldown-future"],
+        ),
+        (
+            "SELECT request_id FROM moderation_scheduled_unbans ORDER BY request_id",
+            vec!["unban-boundary", "unban-pending-old"],
+        ),
+        (
+            "SELECT request_id FROM moderation_member_bans ORDER BY request_id",
+            vec![
+                "ban-boundary",
+                "ban-null-boundary",
+                "ban-recent",
+                "ban-skew-created",
+                "ban-unsettled",
+            ],
+        ),
+        (
+            "SELECT message_id FROM automod_delivery_claims ORDER BY message_id",
+            vec![
+                "claim-boundary",
+                "claim-null-boundary",
+                "claim-recent",
+                "claim-skew-claimed",
+                "claim-unsettled",
+            ],
+        ),
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+        assert_eq!(rows, survivors, "{sql}");
+    }
+
+    assert_eq!(
+        run_moderation_retention_at(pool, RetentionMode::Execute, active, at)
+            .await
+            .unwrap(),
+        ModerationSweep::default()
+    );
+
+    let one_us_later = at + Duration::microseconds(1);
+    assert_eq!(
+        run_moderation_retention_at(pool, RetentionMode::Execute, active, one_us_later)
+            .await
+            .unwrap(),
+        ModerationSweep {
+            expired: 7,
+            unparsable: 0,
+        }
+    );
+    for (sql, survivors) in [
+        (
+            "SELECT id FROM containment_incidents ORDER BY id",
+            Vec::<&str>::new(),
+        ),
+        (
+            "SELECT request_id FROM moderation_scheduled_unbans ORDER BY request_id",
+            vec!["unban-pending-old"],
+        ),
+        (
+            "SELECT request_id FROM moderation_member_bans ORDER BY request_id",
+            vec!["ban-recent", "ban-skew-created", "ban-unsettled"],
+        ),
+        (
+            "SELECT message_id FROM automod_delivery_claims ORDER BY message_id",
+            vec!["claim-recent", "claim-skew-claimed", "claim-unsettled"],
+        ),
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+        assert_eq!(rows, survivors, "{sql}");
+    }
+
+    let leap_at = OffsetDateTime::parse("2027-02-28T00:00:00Z", &Rfc3339).unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO moderation_member_bans
+           (request_id, guild_id, user_id, state, created_at, completed_at)
+         VALUES
+           ('ban-leap-boundary', '222222222222222222', '1', 'accepted',
+            '2023-01-01T00:00:00Z', '2024-02-28T00:00:00Z'),
+           ('ban-leap-just-old', '222222222222222222', '2', 'accepted',
+            '2023-01-01T00:00:00Z', '2024-02-27T23:59:59.999999Z');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run_moderation_retention_at(pool, RetentionMode::Execute, active, leap_at)
+            .await
+            .unwrap(),
+        ModerationSweep {
+            expired: 1,
+            unparsable: 0,
+        }
+    );
+    let leap_survivors: Vec<String> = sqlx::query_scalar(
+        "SELECT request_id FROM moderation_member_bans WHERE guild_id = '222222222222222222' ORDER BY request_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(leap_survivors, vec!["ban-leap-boundary"]);
+
     db.close().await.unwrap();
 }

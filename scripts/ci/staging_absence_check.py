@@ -81,7 +81,8 @@ def run(args, word, env=None, timeout=60, words=None):
     """The output of one child that sees only `env`. Its errors are dropped unread. `words` names some of its exits."""
     try:
         done = subprocess.run(args, cwd=ROOT, env={"PATH": os.environ["PATH"], **(env or {})}, timeout=timeout,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              check=False)
     except (OSError, subprocess.SubprocessError):
         raise Refused(word) from None
     require(done.returncode == 0, (words or {}).get(done.returncode, word))

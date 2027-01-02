@@ -165,10 +165,18 @@ impl VoiceReceipts {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        #[expect(
+            clippy::expect_used,
+            reason = "voice receipt state critical sections perform only infallible collection updates"
+        )]
+        self.state.lock().expect("voice receipts")
+    }
+
     /// These rows were saved before the first event that this process gets, so none is
     /// the row of a boundary that it receives. Later calls change nothing about that.
     pub fn follow(&self, rows: LastRows) {
-        let mut state = self.state.lock().expect("voice receipts");
+        let mut state = self.lock_state();
         if state.since_ms.is_none() {
             state.last_row_before = state.last_row_before.max(Some(rows.events));
         }
@@ -179,7 +187,7 @@ impl VoiceReceipts {
     /// them in another room, and stored nothing. See [`Doubt`].
     pub fn resume(&self, saved: &SavedRooms) {
         self.follow(saved.rows);
-        let mut state = self.state.lock().expect("voice receipts");
+        let mut state = self.lock_state();
         state.saved_rooms = saved.rooms.iter().copied().collect();
     }
 
@@ -188,7 +196,7 @@ impl VoiceReceipts {
         let Some(at) = two_bot_core::parse_iso_millis(observed_at) else {
             return;
         };
-        let mut state = self.state.lock().expect("voice receipts");
+        let mut state = self.lock_state();
         state.since_ms.get_or_insert(at);
         match event {
             Event::Ready(_) => state.lose_sight(),
@@ -241,7 +249,7 @@ impl VoiceReceipts {
 
     /// Forget what is older than a day, also when no voice event arrives.
     pub fn expire(&self, now_ms: i64) {
-        self.state.lock().expect("voice receipts").prune(now_ms);
+        self.lock_state().prune(now_ms);
     }
 
     #[cfg(test)]
@@ -260,7 +268,7 @@ impl VoiceReceipts {
     ) -> CaptureReport {
         let window = read_at_ms - WINDOW_MS..read_at_ms - SETTLE_MS;
         let (mut received, since_ms, last_row_before) = {
-            let mut state = self.state.lock().expect("voice receipts");
+            let mut state = self.lock_state();
             state.prune(read_at_ms);
             let received: Vec<_> = state.received.iter().copied().collect();
             let since_ms = state.since_ms.map(|at| at.max(window.start));

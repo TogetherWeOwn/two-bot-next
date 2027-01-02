@@ -25,8 +25,7 @@
 //! Builder instructions:
 //!
 //! - Gate the per-interaction prepare spawn with a permit cap of at most
-//!   [`MAX_RSVP_IN_FLIGHT`] (the `AckPermit` fail-closed shape already used
-//!   for detached onboarding ACKs), and/or bound the RSVP drain channel
+//!   [`MAX_RSVP_IN_FLIGHT`], and/or bound the RSVP drain channel
 //!   with `try_send` refusal. Either gate satisfies these tests, but every
 //!   refusal from either gate must bump the counter exactly once; the
 //!   burst test pins the COUNT, not the mechanism. Spawn-gating is

@@ -76,10 +76,9 @@ async fn rename_room_dispatch_refuses_hostile_names_with_zero_discord_calls() {
         );
         let blocked_before = voice_names_outcome("blocked");
         let named_before = voice_names_outcome("name_blocked");
-        let global = super::tracing_capture::global();
-        let log_before = global.text().len();
+        let mark = super::tracing_capture::global().mark();
         dispatch(&mut worker, 0).await;
-        let log_text = global.text()[log_before..].to_owned();
+        let log_text = mark.text();
         assert!(
             renames_sent(&trace).is_empty(),
             "{hostile:?}: a blocked rename must send no Discord rename, trace: {:?}",
@@ -126,10 +125,9 @@ async fn set_custom_name_dispatch_refuses_hostile_names_with_zero_discord_calls(
         );
         let blocked_before = voice_names_outcome("blocked");
         let named_before = voice_names_outcome("name_blocked");
-        let global = super::tracing_capture::global();
-        let log_before = global.text().len();
+        let mark = super::tracing_capture::global().mark();
         drain_custom(&mut worker).await;
-        let log_text = global.text()[log_before..].to_owned();
+        let log_text = mark.text();
         assert!(
             renames_sent(&trace).is_empty(),
             "{hostile:?}: a blocked custom name must send no Discord rename, trace: {:?}",

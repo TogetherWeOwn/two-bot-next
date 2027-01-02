@@ -139,15 +139,61 @@ class MigrationTests(unittest.TestCase):
         (self.root / FIRST).unlink()
         self.entries.clear()
         self.lock()
-        self.assertIn("cannot be removed or renamed", self.cli("--base-ref", ref, success=False))
+        self.assertIn(f"{FIRST}: existing migrations cannot be removed or renamed", self.cli("--base-ref", ref, success=False))
 
-    def test_renaming_file_and_lock_entry_fails_against_baseline(self):
-        ref = self.commit_baseline()
-        (self.root / FIRST).rename((self.root / FIRST).with_name("0001_renamed.sql"))
-        entry = self.entries.pop(FIRST)
-        self.entries["crates/cutover/migrations/0001_renamed.sql"] = entry
+    def test_a_migration_cannot_move_to_another_path_whatever_its_justification(self):
+        self.write(SECOND, SQL.replace(b"first", b"second"))
+        self.entries[SECOND] = {"sha256": checker.digest((self.root / SECOND).read_bytes()), "justification": "Add second table."}
         self.lock()
-        self.cli("--base-ref", ref, success=False)
+        ref = self.commit_baseline()
+        reason = self.entries.pop(FIRST)["justification"]
+        (self.root / FIRST).unlink()
+        for path in ("crates/cutover/migrations/0001_revised.sql", "crates/store/migrations/0001_first.sql", SECOND):
+            for contents in (SQL, SQL.replace(b"id bigint", b"id int")):
+                for given in (reason, "Move the first table before any database applied it."):
+                    with self.subTest(path=path, changed=contents != SQL, reason=given):
+                        second = (self.root / SECOND).read_bytes()
+                        entries = dict(self.entries)
+                        self.write(path, contents)
+                        self.entries[path] = {"sha256": checker.digest(contents), "justification": given}
+                        self.lock()
+                        self.assertIn(f"{FIRST}: existing migrations cannot be removed", self.cli("--base-ref", ref, success=False))
+                        (self.root / path).unlink()
+                        self.write(SECOND, second)
+                        self.entries = entries
+
+    def test_two_migrations_cannot_swap_justifications(self):
+        self.write(SECOND, SQL.replace(b"first", b"second"))
+        self.entries[SECOND] = {"sha256": checker.digest((self.root / SECOND).read_bytes()), "justification": "Add second table."}
+        self.lock()
+        ref = self.commit_baseline()
+        for path, reason in ((FIRST, "Add second table."), (SECOND, "Initial fixture baseline.")):
+            contents = (self.root / path).read_bytes() + b"-- edited\n"
+            self.write(path, contents)
+            self.entries[path] = {"sha256": checker.digest(contents), "justification": reason}
+        self.lock()
+        self.assertIn("fresh justification", self.cli("--base-ref", ref, success=False))
+
+    def test_a_new_migration_cannot_copy_a_justification_from_the_baseline(self):
+        ref = self.commit_baseline()
+        self.write(SECOND, SQL.replace(b"first", b"second"))
+        self.entries[SECOND] = {"sha256": checker.digest((self.root / SECOND).read_bytes()), "justification": self.entries[FIRST]["justification"]}
+        self.lock()
+        self.assertIn(f"{SECOND}: added or changed migration needs a fresh justification", self.cli("--base-ref", ref, success=False))
+
+    def test_two_new_migrations_may_share_a_fresh_justification(self):
+        ref = self.commit_baseline()
+        for path in (SECOND, "crates/cutover/migrations/0003_third.sql"):
+            self.write(path, SQL.replace(b"first", path[-10:-4].strip("_").encode()))
+            self.entries[path] = {"sha256": checker.digest((self.root / path).read_bytes()), "justification": "Add two tables."}
+        self.lock()
+        self.cli("--base-ref", ref)
+
+    def test_unchanged_migrations_may_share_a_justification_in_the_baseline(self):
+        self.write(SECOND, SQL.replace(b"first", b"second"))
+        self.entries[SECOND] = {"sha256": checker.digest((self.root / SECOND).read_bytes()), "justification": self.entries[FIRST]["justification"]}
+        self.lock()
+        self.cli("--base-ref", self.commit_baseline())
 
     def test_stale_lock_entry(self):
         (self.root / FIRST).unlink()

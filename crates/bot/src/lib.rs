@@ -3,6 +3,11 @@
 pub mod channel_activity;
 pub mod voice_heat;
 mod voice_room_plan;
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "deferred while open PRs #3650, #3704, and #3816 edit this module; audited 0 outside-data panics"
+)]
 pub mod voice_rooms;
 
 pub mod gateway_backoff;
@@ -33,3 +38,9 @@ mod tuning_test_support;
 
 #[cfg(test)]
 mod drop_poison_test_serial;
+
+#[cfg(test)]
+mod bug_66d8bbb6;
+
+#[cfg(test)]
+mod bug_4182f8fd;

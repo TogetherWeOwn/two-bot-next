@@ -26,9 +26,15 @@ def results(run):
     return Counter((name if "(line " in name else name.split("::")[-1], result) for name, result in tests)
 
 
-old, new = (results(run) for run in sys.argv[1:])
-for label, extra in (("only in the old run", old - new), ("only in the new run", new - old)):
-    print(f"{label}: {sum(extra.values())}")
-    for (name, result), count in sorted(extra.items())[:40]:
-        print(f"  {count} x {name} {result}")
-sys.exit(old != new)
+def main(argv: list[str] | None = None) -> int:
+    runs = sys.argv[1:] if argv is None else argv
+    old, new = (results(run) for run in runs)
+    for label, extra in (("only in the old run", old - new), ("only in the new run", new - old)):
+        print(f"{label}: {sum(extra.values())}")
+        for (name, result), count in sorted(extra.items())[:40]:
+            print(f"  {count} x {name} {result}")
+    return int(old != new)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

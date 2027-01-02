@@ -1,5 +1,6 @@
 //! Dev-only disposable Postgres fixtures. Never depend on this crate at runtime.
 
+pub mod exhaustive;
 pub mod pipeline_integrity;
 
 use anyhow::{bail, Context, Result};
@@ -843,6 +844,41 @@ impl TestDatabase {
 
     pub fn name(&self) -> &str {
         &self.cleanup.as_ref().expect("fixture not closed").name
+    }
+
+    /// Another database with all that this one has now. So several cases can start from one
+    /// state, without the setup for each of them. PostgreSQL copies a database only while
+    /// nobody is connected to it. So this closes the pool, and [`Self::pool`] is a new one.
+    pub async fn copy(&mut self) -> Result<Self> {
+        let source = self.cleanup.as_mut().expect("fixture not closed");
+        anyhow::ensure!(
+            source.independent_pools.get_mut().unwrap().is_empty(),
+            "a database with an independent pool cannot be copied"
+        );
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(source.admin.connect_options().as_ref().clone())
+            .await
+            .context("connect to test bootstrap database")?;
+        let name = fixture_name();
+        let pool = |name: &str| {
+            let options = source.pool.connect_options().as_ref().clone();
+            let options = options.database(name).application_name(name);
+            source.pool.options().clone().connect_lazy_with(options)
+        };
+        let (again, pool) = (pool(&source.name), pool(&name));
+        std::mem::replace(&mut source.pool, again).close().await;
+        let delays = &SETUP_DDL_RETRY_DELAYS;
+        clone_database_with_retry(&source.admin, &name, &source.name, delays).await?;
+        Ok(Self {
+            cleanup: Some(Cleanup {
+                admin,
+                pool,
+                independent_pools: std::sync::Mutex::new(Vec::new()),
+                name,
+            }),
+        })
     }
 
     /// Await verified teardown without cancelling it if the caller is dropped.
