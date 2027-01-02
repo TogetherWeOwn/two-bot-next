@@ -654,7 +654,18 @@ fn role_menu_reaction(sequence: u64, emoji: &str) -> Message {
     )
 }
 
+async fn role_menu_mock() -> crate::discord_test_common::MockRest {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    let held: Arc<Mutex<HashMap<String, HashSet<String>>>> = Arc::default();
+    crate::discord_test_common::MockRest::with_responder(move |request| {
+        role_menu_discord(&held, request)
+    })
+    .await
+}
+
 fn role_menu_discord(
+    held: &std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
     request: &crate::discord_test_common::RestRequest,
 ) -> crate::discord_test_common::ScriptedResponse {
     use crate::discord_test_common::ScriptedResponse;
@@ -663,13 +674,26 @@ fn role_menu_discord(
     };
     let members = format!("/guilds/{GUILD}/members/");
     if let Some(rest) = path.strip_prefix(&members) {
+        let mut held = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match (request.method.as_str(), rest.split_once("/roles/")) {
             ("GET", None) if rest == ROLE_BOT => ScriptedResponse::json(
                 200,
                 json!({"user":{"id":ROLE_BOT,"bot":true},"roles":[ROLE_BOT_ROLE]}),
             ),
-            ("GET", None) => ScriptedResponse::json(200, json!({"user":{"id":rest},"roles":[]})),
-            ("PUT", Some((_, ROLE_ID))) | ("DELETE", Some((_, ROLE_ID))) => {
+            ("GET", None) => {
+                let roles = held.entry(rest.to_owned()).or_default();
+                ScriptedResponse::json(200, json!({"user":{"id":rest},"roles":roles}))
+            }
+            ("PUT", Some((member, ROLE_ID))) => {
+                held.entry(member.to_owned())
+                    .or_default()
+                    .insert(ROLE_ID.to_owned());
+                ScriptedResponse::status(204)
+            }
+            ("DELETE", Some((member, ROLE_ID))) => {
+                held.entry(member.to_owned()).or_default().remove(ROLE_ID);
                 ScriptedResponse::status(204)
             }
             _ => ScriptedResponse::status(404),
@@ -809,7 +833,7 @@ async fn a_refused_role_menu_save_counts_once_and_replays() {
     if crate::tuning_test_support::isolated_log_test() {
         return;
     }
-    let mock = crate::discord_test_common::MockRest::with_responder(role_menu_discord).await;
+    let mock = role_menu_mock().await;
     let origin = mock.origin();
     let setup_origin = origin.clone();
     let mut fixture =
@@ -858,7 +882,7 @@ async fn a_timed_out_role_menu_save_counts_once_and_replays() {
     if crate::tuning_test_support::isolated_log_test() {
         return;
     }
-    let mock = crate::discord_test_common::MockRest::with_responder(role_menu_discord).await;
+    let mock = role_menu_mock().await;
     let origin = mock.origin();
     let setup_origin = origin.clone();
     let mut fixture =
@@ -900,7 +924,7 @@ async fn a_saved_or_ignored_role_menu_reaction_leaves_counter_unchanged() {
     if crate::tuning_test_support::isolated_log_test() {
         return;
     }
-    let mock = crate::discord_test_common::MockRest::with_responder(role_menu_discord).await;
+    let mock = role_menu_mock().await;
     let origin = mock.origin();
     let mut fixture = Fixture::start_with_runtime(
         vec![
