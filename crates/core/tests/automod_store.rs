@@ -1,7 +1,6 @@
 #![cfg(feature = "db")]
 
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
-use std::str::FromStr;
 use two_bot_core::automod_runtime::{
     AutomodMatch, DeliveryKey, FunnelDisposition, MessageDeliveryKind, MessageSubject,
     STAGING_GUILD_ID,

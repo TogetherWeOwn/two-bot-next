@@ -6,7 +6,6 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
     ConnectOptions,
 };
-use std::str::FromStr;
 use two_bot_core::analytics_family::AnalyticsCategory;
 use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_core::funnel::{format_iso_millis, parse_iso_millis};
