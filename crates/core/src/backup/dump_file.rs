@@ -1,4 +1,4 @@
-//! The v16 backup envelope (also reads v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13/v14/v15): manifest / rows / end marker, gzipped NDJSON.
+//! The v25 backup envelope (also reads v3 through v24): manifest / rows / end marker, gzipped NDJSON.
 //!
 //! Port of the file half of legacy `src/store/dump.ts`. The writer side lives
 //! in [`super::dump`]; everything here touches no database, so every refusal
@@ -136,8 +136,6 @@ pub const DUMP_TABLES: &[&str] = &[
     "voice_logging_mention_members",
     "voice_logging_mention_roles",
     "voice_guild_settings",
-    "voice_command_roles",
-    "voice_command_role_members",
     "voice_vote_kick_audit",
     "voice_create_reservations",
     "retention_guild_purge_queue",
@@ -293,8 +291,17 @@ pub const V21_ADDED_TABLES: &[&str] = &["guild_event_tools"];
 /// migrated here, including automation_commands (0130).
 pub const OPTIONAL_LEGACY_TABLES: &[&str] = &[];
 
+/// Legacy tables removed from [`DUMP_TABLES`] ahead of their contract drop
+/// migration (#1934). New archives (v24+) omit them; older archives (v3..=23)
+/// may still declare and carry rows for them so restore can replay pre-0469
+/// voice command restrictions directly from archive buffers.
+pub const RETIRED_DUMP_TABLES: &[&str] = &["voice_command_roles", "voice_command_role_members"];
+
 /// Explicit migrated-schema exclusions, checked by the schema coverage test.
 pub const EXCLUDED_TABLES: &[&str] = &[
+    // Retired ahead of the #1934 contract drop migration; still readable from v3..=23 archives.
+    "voice_command_roles",
+    "voice_command_role_members",
     "music_favorites",
     "music_member_settings",
     "music_play_history",
@@ -370,8 +377,8 @@ pub fn is_destination_owned(table: &str, column: &str) -> bool {
         .any(|(owned_table, owned_column)| *owned_table == table && *owned_column == column)
 }
 
-/// Latest format. The reader also accepts v3 through v22.
-pub const DUMP_VERSION: u32 = 23;
+/// Latest format. The reader also accepts v3 through v24.
+pub const DUMP_VERSION: u32 = 25;
 
 /// A table name in the dump, validated against [`DUMP_TABLES`].
 pub type DumpTable = String;
@@ -484,7 +491,7 @@ impl DumpManifest {
             .iter()
             .filter(|&&key| match version {
                 ..=21 => false,
-                22 => matches!(key, ("music_favorites" | "music_playlists", "id")),
+                22 | 24 => matches!(key, ("music_favorites" | "music_playlists", "id")),
                 _ => true,
             })
             .filter(|(table, column)| self.sequence_mark(table, column).is_none())
@@ -631,6 +638,10 @@ pub enum DumpError {
 #[must_use]
 pub fn is_dump_table(name: &str) -> bool {
     DUMP_TABLES.contains(&name)
+}
+
+fn is_readable_table(name: &str, version: u64) -> bool {
+    is_dump_table(name) || ((3..=23).contains(&version) && RETIRED_DUMP_TABLES.contains(&name))
 }
 
 /// Tombstone high-water marks compare as TEXT, so restore must preserve the
@@ -955,7 +966,7 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                     )));
                 }
                 retain_within_cap(&mut retained, &obj, limits.retained)?;
-                let validated = validate_manifest(&obj)?;
+                let validated = validate_manifest(&obj, version)?;
                 let mut sets = BTreeMap::new();
                 for table in &validated.tables {
                     sets.insert(
@@ -975,7 +986,7 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                if !is_dump_table(&table) {
+                if !is_readable_table(&table, u64::from(m.version)) {
                     return Err(refuse(format!(
                         "row: {table:?} is not a table this backup format owns \
                          (expected one of {})",
@@ -1128,7 +1139,7 @@ fn rename_retired_tables(line: &mut Value) {
     }
 }
 
-fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
+fn validate_manifest(obj: &Value, version: u64) -> Result<DumpManifest, DumpError> {
     if obj.get("createdAt").and_then(Value::as_str).is_none() {
         return Err(refuse("manifest has no createdAt timestamp"));
     }
@@ -1151,7 +1162,7 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
             .as_object()
             .ok_or_else(|| refuse("manifest has invalid sequences"))?;
         for (name, mark) in sequences {
-            if !is_dump_table(name) {
+            if !is_readable_table(name, version) {
                 return Err(refuse(format!(
                     "manifest sequence {name:?} is not a table this backup format owns"
                 )));
@@ -1189,7 +1200,7 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| refuse("manifest table has no name"))?;
-        if !is_dump_table(name) {
+        if !is_readable_table(name, version) {
             return Err(refuse(format!(
                 "manifest table: {name:?} is not a table this backup format owns \
                  (expected one of {})",
@@ -1970,6 +1981,54 @@ mod tests {
                 "{table} must not be archived"
             );
         }
+    }
+
+    #[test]
+    fn retired_voice_command_role_tables_only_accepted_before_v24() {
+        let mut legacy = complete_tables(&BTreeMap::new());
+        for name in RETIRED_DUMP_TABLES {
+            legacy.push(serde_json::json!({
+                "name": name,
+                "columns": ["guild_id", "command"],
+                "column_types": ["text", "text"],
+                "count": 0,
+            }));
+        }
+        let mut v23 = manifest(legacy.clone());
+        v23["version"] = serde_json::json!(23);
+        let parsed = inspect_bytes(&gzip_lines(&[
+            v23,
+            serde_json::json!({"kind": "end", "rows": 0}),
+        ]))
+        .expect("v23 archive with retired voice command role tables remains readable");
+        assert_eq!(parsed.manifest.version, 23);
+        let mut v23_with_row = manifest(legacy.clone());
+        v23_with_row["version"] = serde_json::json!(23);
+        v23_with_row["tables"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t["name"] == "voice_command_roles")
+            .unwrap()["count"] = serde_json::json!(1);
+        let parsed_row = inspect_bytes(&gzip_lines(&[
+            v23_with_row,
+            serde_json::json!({
+                "kind": "row",
+                "table": "voice_command_roles",
+                "data": {"guild_id": "1", "command": "kick"},
+            }),
+            serde_json::json!({"kind": "end", "rows": 1}),
+        ]))
+        .expect("v23 archive with retired voice command role rows remains readable");
+        assert_eq!(parsed_row.buffers["voice_command_roles"].len(), 1);
+        let mut v24 = manifest(legacy);
+        v24["version"] = serde_json::json!(DUMP_VERSION);
+        let err = inspect_bytes(&gzip_lines(&[
+            v24,
+            serde_json::json!({"kind": "end", "rows": 0}),
+        ]))
+        .expect_err("v24 archive must reject retired voice command role tables");
+        assert!(err.to_string().contains("voice_command_roles"), "{err}");
     }
 
     #[test]

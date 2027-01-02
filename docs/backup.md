@@ -191,22 +191,22 @@ upload command; argv and child output never echoed):
 ## The format
 
 Gzipped NDJSON, one object per line: `manifest` / `row` / `end`. New dumps
-write **v23** (including guild event templates and reminder rules, Steam and music erasure cutoffs, durable voice-create reservations, the retention
+write **v25** (including guild event templates and reminder rules, Steam and music erasure cutoffs, durable voice-create reservations, the retention
 queues, the seasonal XP projection, the event store: voice capture plus
 presence capture plus member-capture deltas plus message/reaction capture
 plus thread lifecycle plus stage/interaction-observe/audit-log capture plus
 invite/scheduled-event capture, the stream go-live ledger, guild game-activity
 aggregates, the assistant monthly-cap ledger, the scheduled-event
 epoch-claim guard, the scheduled-event delete tombstones and the admin API
-token registry, event voice pair, three starboard tables, three giveaway tables, the event instance windows and the attendance tables); the reader also accepts
+token registry, event voice pair, three starboard tables, three giveaway tables, the event instance windows and the attendance tables, and omitting the retired `voice_command_roles` / `voice_command_role_members` tables); the reader also accepts
 frozen **v3**, pre-reservation **v4**, pre-v6-tables **v5**, pre-seasonal **v6**,
 pre-stream-ledger **v7**, pre-guild-counters **v8**, pre-epoch-claim **v9**,
 pre-tombstone **v10**, pre-registry **v11**, pre-event-voice **v12** and
 pre-starboard **v13**, pre-giveaways **v14**, pre-instance-windows **v15** and
 pre-attendance **v16**, pre-Voice Seeding **v17**, pre-Steam-cutoff **v18** and
-pre-music-cutoff **v19**, pre-event-tools **v20**, pre-music-positions **v21**
-and **v22** without the journal position. Databases with only the cutover
-migrations lack `rollback_journal` and still produce v22 archives.
+pre-music-cutoff **v19**, pre-event-tools **v20**, pre-music-positions **v21**,
+**v22** without the journal position, **v23** with the journal position and retired voice command-role tables, and **v24** without the journal position or retired voice command-role tables. Databases with only the cutover
+migrations lack `rollback_journal` and produce v24 archives (so pre-v24 rollback binaries reject them cleanly by version rather than reporting missing retired tables).
 
 **0480 rollback:** A pre-0480 binary refuses v17 archives and cannot run member
 erasure or drain guild purges on the migrated schema, even with empty attendance
@@ -344,6 +344,8 @@ versioned additions introduced later:
 | v21 | Adds guild event templates and reminder rules. Restoring a v20 or earlier archive clears these guild settings and returns reminders to their default timing. |
 | v22 | Full inventory. Adds the id positions of music favorites and playlists, without their rows. |
 | v23 | Adds the position of `rollback_journal.id`. Journal and watermark rows stay excluded. |
+| v24 | Drops the retired `voice_command_roles` and `voice_command_role_members` tables (still readable in v3–v23 archives) for cutover-only databases without `rollback_journal`. |
+| v25 | Same inventory as v24, plus the required `rollback_journal.id` position. Journal and watermark rows stay excluded. |
 
 These are narrow waivers, not permission to omit arbitrary tables. An
 incomplete new archive refuses at inspection. The frozen 85-table v4 fixture
@@ -652,25 +654,27 @@ destructive in-place override is provided by this slice.
 
 ### Pre-0469 voice command restrictions
 
-Backups taken before migration 0469 can hold per-command voice restrictions
+Backups taken before migration 0469 (v3–v23) can hold per-command voice restrictions
 only in the legacy `voice_command_roles` / `voice_command_role_members`
-tables. The command gate reads only `voice_access_controls.command_roles`,
-so after loading the rows restore replays the 0469 translation over them —
-same recognised-command filter (unknown legacy command names are dropped)
-and same merge rule (a command already restricted in
-`voice_access_controls` keeps its enforced role list) — then empties the
-legacy tables so the move happens once. The row-count check expects the
-legacy tables empty and any inserted `voice_access_controls` guild rows on
-top of the manifest count; the CLI names the translation in both dry-run
-and apply output.
+tables. New v24+ archives omit both retired tables. The command gate reads only
+`voice_access_controls.command_roles`, so restore replays the 0469 translation
+directly from the archive buffers — same recognised-command filter (unknown
+legacy command names are dropped) and same merge rule (a command already
+restricted in `voice_access_controls` keeps its enforced role list) — even when
+the legacy tables have already been dropped. If those tables still exist on the
+target, restore clears them (via `CLEARED_EXCLUDED_TABLES`) and never loads
+legacy rows into them. The row-count check expects zero rows in both legacy
+tables and any inserted `voice_access_controls` guild rows on top of the
+manifest count; the CLI names the translation in both dry-run and apply output.
 
 The replay runs only for archives whose recorded cutover migrations
 (`cutoverMigrations` in the manifest, written from the source's
 `_sqlx_migrations` ledger) prove the source had **not** applied 0469.
 After 0469, `/import` mirrors restrictions into both stores but `/access`
-updates only the gate's, so a post-0469 archive can hold a legacy row for
-a restriction an admin has since lifted; those archives restore both
-voice stores verbatim and the lifted restriction stays lifted. Archives
+updates only the gate's, so a post-0469 v3–v23 archive can hold a legacy row for
+a restriction an admin has since lifted; those archives skip the replay so the
+lifted restriction stays lifted, while still clearing the retired legacy tables
+if they exist on the target (rather than restoring them verbatim). Archives
 written before the evidence field existed carry no proof either way and
 replay fail-closed; the restore report and CLI name the translated counts,
 so check them after restoring such an archive taken shortly after 0469

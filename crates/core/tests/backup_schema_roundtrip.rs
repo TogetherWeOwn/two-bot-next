@@ -1635,8 +1635,8 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         report.quarantined_unbans, 0,
         "terminal expiries stay terminal"
     );
-    assert_eq!(report.translated_voice_command_roles, 4);
-    assert_eq!(report.translated_voice_command_role_members, 3);
+    assert_eq!(report.translated_voice_command_roles, 0);
+    assert_eq!(report.translated_voice_command_role_members, 0);
     assert_eq!(report.translated_voice_creation_gates, 3);
     assert_eq!(report.voice_access_controls_added, 2);
     let command_roles: Vec<(String, String)> = sqlx::query_as(
@@ -1656,16 +1656,13 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
             (
                 "100000000000000001".to_owned(),
                 json!({"kick": ["100000000000000041", "100000000000000042"],
-                       "limit": [], "template": []}),
+                       "template": []}),
             ),
             ("100000000000000002".to_owned(), json!({})),
-            (
-                "100000000000000003".to_owned(),
-                json!({"private": ["100000000000000044"]}),
-            ),
+            ("100000000000000003".to_owned(), json!({})),
             ("100000000000000004".to_owned(), json!({})),
         ],
-        "0469 replay merges legacy restrictions into the enforced store"
+        "v24 omits retired legacy voice command role tables"
     );
     let control_fields_after = voice_control_fields(pool).await;
     assert_eq!(
@@ -1760,8 +1757,8 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
     );
     assert_eq!(
         may_use_command(&enforced, &member(&[100_000_000_000_000_040]), "limit"),
-        AccessDecision::Deny(AccessDenyReason::CommandRestricted),
-        "a legacy restriction with no member roles denies every non-admin"
+        AccessDecision::Allow,
+        "v24 archive carries no legacy limit restriction"
     );
     let merged = gate_controls("100000000000000002");
     assert!(
@@ -1795,8 +1792,8 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
     );
     assert_eq!(
         may_use_command(&inserted, &member(&[100_000_000_000_000_046]), "private"),
-        AccessDecision::Deny(AccessDenyReason::CommandRestricted),
-        "the imported role alone does not clear the per-command restriction"
+        AccessDecision::Allow,
+        "v24 archive carries no legacy private restriction"
     );
     assert_eq!(
         may_use_command(
@@ -1886,8 +1883,8 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
             .await
             .expect("restore must ignore manifest and row block order");
         assert!(report.ok);
-        assert_eq!(report.translated_voice_command_roles, 4);
-        assert_eq!(report.translated_voice_command_role_members, 3);
+        assert_eq!(report.translated_voice_command_roles, 0);
+        assert_eq!(report.translated_voice_command_role_members, 0);
         assert_eq!(report.translated_voice_creation_gates, 3);
         assert_eq!(report.voice_access_controls_added, 2);
         assert!(report.dropped_columns.is_empty());
@@ -3020,13 +3017,13 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
         );
         assert_eq!(
             receipt["translated_voice_command_roles"],
-            json!(4),
-            "month {month}: legacy restrictions translated"
+            json!(0),
+            "month {month}: v24 omits retired legacy restrictions"
         );
         assert_eq!(
             receipt["translated_voice_command_role_members"],
-            json!(3),
-            "month {month}: legacy restriction members translated"
+            json!(0),
+            "month {month}: v24 omits retired legacy restriction members"
         );
         assert_eq!(
             receipt["translated_voice_creation_gates"],
@@ -3065,12 +3062,19 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
                 }
             }
         }
-        assert_eq!(
-            after["voice_command_roles"].rows.len(),
-            0,
-            "month {month}: the 0469 replay empties the legacy tables"
-        );
-        assert_eq!(after["voice_command_role_members"].rows.len(), 0);
+        for legacy in ["voice_command_roles", "voice_command_role_members"] {
+            let count: i64 = sqlx::query_scalar(audited(format!(
+                "SELECT COUNT(*) FROM {}",
+                identifier(legacy)
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                count, 0,
+                "month {month}: restore clears retired legacy {legacy}"
+            );
+        }
         let controls_before = before["voice_access_controls"].rows.len();
         assert_eq!(
             after["voice_access_controls"].rows.len(),
@@ -3094,16 +3098,13 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
                 (
                     "100000000000000001".to_owned(),
                     json!({"kick": ["100000000000000041", "100000000000000042"],
-                           "limit": [], "template": []}),
+                           "template": []}),
                 ),
                 ("100000000000000002".to_owned(), json!({})),
-                (
-                    "100000000000000003".to_owned(),
-                    json!({"private": ["100000000000000044"]}),
-                ),
+                ("100000000000000003".to_owned(), json!({})),
                 ("100000000000000004".to_owned(), json!({})),
             ],
-            "month {month}: the 0469 replay merges legacy restrictions"
+            "month {month}: v24 omits retired legacy restrictions"
         );
         let control_fields_after = voice_control_fields(&pool).await;
         assert_eq!(
@@ -3293,4 +3294,120 @@ async fn restore_refences_pre_0142_pending_scheduled_rows() {
     assert_eq!(nonce.as_deref(), Some("synthetic-nonce"));
     assert!(fenced, "an old archive never proves the occurrence unsent");
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pre_0469_archive_replays_when_legacy_voice_tables_are_absent() {
+    let Some(source_db) = database().await else {
+        return;
+    };
+    let source = source_db.pool();
+    seed(source).await;
+    forget_voice_authority_migration(source).await;
+    let directory = ArchiveDirectory::new();
+    let baseline = directory.path("v24.ndjson.gz");
+    dump(source, &baseline).await.unwrap();
+
+    let mut legacy = copy_contents(&inspect(&baseline).unwrap());
+    legacy.manifest.version = 23;
+    let legacy_row = |cells: &[(&str, &str)]| {
+        cells
+            .iter()
+            .map(|(column, value)| ((*column).to_owned(), json!(value)))
+            .collect::<serde_json::Map<String, Value>>()
+    };
+    let legacy_roles = vec![
+        legacy_row(&[("guild_id", "100000000000000001"), ("command", "kick")]),
+        legacy_row(&[("guild_id", "100000000000000001"), ("command", "limit")]),
+        legacy_row(&[
+            ("guild_id", "100000000000000001"),
+            ("command", "notavoicecommand"),
+        ]),
+        legacy_row(&[("guild_id", "100000000000000003"), ("command", "private")]),
+    ];
+    let legacy_members = vec![
+        legacy_row(&[
+            ("guild_id", "100000000000000001"),
+            ("command", "kick"),
+            ("role_id", "100000000000000043"),
+        ]),
+        legacy_row(&[
+            ("guild_id", "100000000000000001"),
+            ("command", "notavoicecommand"),
+            ("role_id", "100000000000000043"),
+        ]),
+        legacy_row(&[
+            ("guild_id", "100000000000000003"),
+            ("command", "private"),
+            ("role_id", "100000000000000044"),
+        ]),
+    ];
+    legacy.manifest.tables.push(DumpTableInfo {
+        name: "voice_command_roles".to_owned(),
+        columns: vec!["guild_id".to_owned(), "command".to_owned()],
+        column_types: vec!["text".to_owned(), "text".to_owned()],
+        count: legacy_roles.len() as u64,
+    });
+    legacy.manifest.tables.push(DumpTableInfo {
+        name: "voice_command_role_members".to_owned(),
+        columns: vec![
+            "guild_id".to_owned(),
+            "command".to_owned(),
+            "role_id".to_owned(),
+        ],
+        column_types: vec!["text".to_owned(), "text".to_owned(), "text".to_owned()],
+        count: legacy_members.len() as u64,
+    });
+    legacy
+        .buffers
+        .insert("voice_command_roles".to_owned(), legacy_roles);
+    legacy
+        .buffers
+        .insert("voice_command_role_members".to_owned(), legacy_members);
+    legacy.rows += 7;
+    let legacy_path = directory.path("v23-pre0469.ndjson.gz");
+    write_archive(&legacy_path, &legacy);
+
+    let target_db = database().await.expect("test bootstrap already configured");
+    let target = target_db.pool();
+    sqlx::raw_sql("DROP TABLE voice_command_role_members; DROP TABLE voice_command_roles;")
+        .execute(target)
+        .await
+        .unwrap();
+
+    let report = restore(target, &legacy_path).await.unwrap();
+    assert!(report.ok);
+    assert_eq!(report.translated_voice_command_roles, 4);
+    assert_eq!(report.translated_voice_command_role_members, 3);
+    assert_eq!(report.voice_access_controls_added, 2);
+    let command_roles: Vec<(String, String)> = sqlx::query_as(
+        "SELECT guild_id, command_roles::text FROM voice_access_controls \
+         ORDER BY guild_id COLLATE \"C\"",
+    )
+    .fetch_all(target)
+    .await
+    .unwrap();
+    let command_roles: Vec<(String, Value)> = command_roles
+        .into_iter()
+        .map(|(guild, roles)| (guild, serde_json::from_str(&roles).unwrap()))
+        .collect();
+    assert_eq!(
+        command_roles,
+        vec![
+            (
+                "100000000000000001".to_owned(),
+                json!({"kick": ["100000000000000041", "100000000000000042"],
+                       "limit": [], "template": []}),
+            ),
+            ("100000000000000002".to_owned(), json!({})),
+            (
+                "100000000000000003".to_owned(),
+                json!({"private": ["100000000000000044"]}),
+            ),
+            ("100000000000000004".to_owned(), json!({})),
+        ],
+        "pre-0469 replay merges legacy restrictions even after the legacy tables are dropped"
+    );
+    source_db.close().await.unwrap();
+    target_db.close().await.unwrap();
 }

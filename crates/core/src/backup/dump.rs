@@ -57,6 +57,8 @@ const CLEARED_EXCLUDED_TABLES: &[&str] = &[
     "music_play_history",
     "music_playlist_items",
     "music_playlists",
+    "voice_command_roles",
+    "voice_command_role_members",
 ];
 
 /// What an erasure leaves behind, and the time in it: the newer one always wins.
@@ -404,7 +406,7 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
     .await?;
     let manifest = DumpManifest {
         kind: "manifest".to_owned(),
-        version: if has_journal { DUMP_VERSION } else { 22 },
+        version: if has_journal { DUMP_VERSION } else { 24 },
         created_at: unix_now_iso(),
         tables,
         events_sequence: seq.0,
@@ -499,9 +501,11 @@ pub struct RestoreReport {
 impl RestoreReport {
     /// Rows the count check expects in `table` after this restore: the
     /// manifest count, adjusted for rows restore itself initialized or
-    /// moved. The 0469 replay empties the legacy voice tables and the
-    /// 0469/0470 replays can add `voice_access_controls` guild rows, so
-    /// those three tables legitimately differ from the manifest.
+    /// moved. Retired legacy voice command-role tables are never loaded (and
+    /// are cleared if still present on the target), so their expected count is
+    /// always zero even for post-0469 v3–v23 archives that carry legacy rows.
+    /// The 0469/0470 replays can add `voice_access_controls` guild rows, so
+    /// that table legitimately differs from the manifest.
     pub fn expected_count(&self, table: &str) -> u64 {
         let archived = self
             .manifest
@@ -510,10 +514,7 @@ impl RestoreReport {
             .find(|t| t.name == table)
             .map_or(0, |t| t.count);
         match table {
-            "voice_command_roles" => archived.saturating_sub(self.translated_voice_command_roles),
-            "voice_command_role_members" => {
-                archived.saturating_sub(self.translated_voice_command_role_members)
-            }
+            "voice_command_roles" | "voice_command_role_members" => 0,
             "voice_access_controls" => archived + self.voice_access_controls_added,
             "retention_guild_purge_queue" => archived + self.queue_rows_added,
             _ => self
@@ -928,20 +929,20 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     // merge rule (a command already restricted in voice_access_controls
     // keeps its enforced role list; a legacy-only command is added, an empty
     // member list landing as deny-every-non-admin). Unknown legacy command
-    // names are dropped, as in 0469. The legacy tables are then emptied so
-    // the move happens once: a dump of the restored database carries the
-    // restrictions only where the gate reads them. The translation reads the
-    // archive, not the restored target tables (#1934). Targets predating
-    // either store fail the column guards and take no translation.
+    // names are dropped, as in 0469. The translation reads the archive
+    // buffers directly, so it runs even after the legacy tables are dropped
+    // (#1934); targets where those tables still exist are cleared via
+    // CLEARED_EXCLUDED_TABLES above. Targets predating voice_access_controls
+    // fail the column guard and take no translation.
     //
     // Only a source that had not applied 0469 holds authoritative
     // restrictions in the legacy tables. After 0469, /import mirrors its
     // restrictions into both stores but /access updates only the gate's, so
     // a post-0469 archive can carry a legacy row for a restriction an admin
     // has since lifted; replaying it would resurrect that restriction.
-    // Archives proving 0469 was applied therefore restore both voice stores
-    // verbatim. Archives without recorded evidence predate the evidence
-    // field and replay fail-closed; the report names the translated counts.
+    // Archives proving 0469 was applied therefore skip this replay. Archives
+    // without recorded evidence predate the evidence field and replay
+    // fail-closed; the report names the translated counts.
     let archive_pre_voice_authority = !manifest.applied_cutover(469);
     let mut translated_voice_command_roles = 0;
     let mut translated_voice_command_role_members = 0;
@@ -952,14 +953,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             .all(|name| columns.iter().any(|(column, _)| column == name))
     };
     if archive_pre_voice_authority
-        && has_columns(
-            &columns_of(&mut tx, "voice_command_roles").await?,
-            &["guild_id", "command"],
-        )
-        && has_columns(
-            &columns_of(&mut tx, "voice_command_role_members").await?,
-            &["guild_id", "command", "role_id"],
-        )
         && has_columns(
             &columns_of(&mut tx, "voice_access_controls").await?,
             &["guild_id", "command_roles"],
@@ -991,15 +984,8 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             }
             voice_access_controls_added =
                 (count_of(&mut tx, "voice_access_controls").await? - controls_before) as u64;
-            translated_voice_command_role_members =
-                sqlx::query("DELETE FROM voice_command_role_members")
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-            translated_voice_command_roles = sqlx::query("DELETE FROM voice_command_roles")
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+            translated_voice_command_roles = legacy_roles.len() as u64;
+            translated_voice_command_role_members = legacy_members.len() as u64;
         }
     }
 
@@ -1423,5 +1409,53 @@ mod tests {
         bad_member.insert("role_id".to_owned(), Value::Null);
         assert!(legacy_voice_command_roles(&roles, &[bad_member]).is_err());
         assert!(legacy_voice_command_roles(&[], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn expected_count_is_zero_for_retired_voice_command_role_tables() {
+        let report = RestoreReport {
+            manifest: DumpManifest {
+                kind: "manifest".to_owned(),
+                version: 23,
+                created_at: "2026-12-29T00:00:00Z".to_owned(),
+                tables: vec![
+                    DumpTableInfo {
+                        name: "voice_command_roles".to_owned(),
+                        columns: vec!["guild_id".to_owned(), "command".to_owned()],
+                        column_types: vec!["text".to_owned(), "text".to_owned()],
+                        count: 4,
+                    },
+                    DumpTableInfo {
+                        name: "voice_command_role_members".to_owned(),
+                        columns: vec![
+                            "guild_id".to_owned(),
+                            "command".to_owned(),
+                            "role_id".to_owned(),
+                        ],
+                        column_types: vec!["text".to_owned(), "text".to_owned(), "text".to_owned()],
+                        count: 3,
+                    },
+                ],
+                events_sequence: 0,
+                schema_migrations: Vec::new(),
+                cutover_migrations: vec![469],
+                sequence_marks: Vec::new(),
+            },
+            restored: BTreeMap::new(),
+            dropped_columns: BTreeMap::new(),
+            initialized_tables: BTreeMap::new(),
+            missing_member_ban_ownership: false,
+            quarantined_unbans: 0,
+            translated_voice_command_roles: 0,
+            translated_voice_command_role_members: 0,
+            translated_voice_creation_gates: 0,
+            voice_access_controls_added: 0,
+            queued_guild_purges: 0,
+            queue_rows_added: 0,
+            erasure_fence_counts: BTreeMap::new(),
+            ok: true,
+        };
+        assert_eq!(report.expected_count("voice_command_roles"), 0);
+        assert_eq!(report.expected_count("voice_command_role_members"), 0);
     }
 }
