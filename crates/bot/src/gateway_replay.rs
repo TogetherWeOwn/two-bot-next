@@ -676,8 +676,7 @@ mod tests {
 
         // A post-erasure message mentioning a stranger is NOT marked before_erasure.
         let mut after_with_stranger = after;
-        after_with_stranger["mentions"] =
-            json!([{"id": "3", "username": "c", "discriminator": "0"}]);
+        after_with_stranger["mentions"] = json!([{"id": "3", "username": "c", "discriminator": "0", "avatar": null, "public_flags": 0}]);
         assert!(!replay.takes(&packet(&after_with_stranger)));
         assert!(matches!(
             replay
