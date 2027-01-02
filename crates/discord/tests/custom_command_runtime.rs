@@ -709,7 +709,6 @@ async fn a_refused_lookup_answers_for_the_messages_that_waited_for_it() {
 async fn messages_behind_a_stuck_lookup_count_from_when_they_were_sent() {
     use TextCommandOutcome::{CoolingDown, Delivered};
     let db = lane_database().await;
-    let pool = db.pool();
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
     let (refused, answered) = tokio::join!(
         // An attempt from a second ago refuses the stuck lookup. Its window ends 4 s
