@@ -103,22 +103,25 @@ Recovery, in order:
    - Neither is provable, or the evidence cannot identify the exact operation:
      leave the claim/fence and escalate for a recorded security disposition.
      Do not guess.
-4. **Close it with the fenced store call.** No operator command on `main`
-   exposes this today. Pull request #398 (open, not merged) adds
-   `two-bot reconcile-member --guild <id> --resolve-unban --request <req> --claim <token> (--completed | --void) [--execute]`,
-   a staging-guild-only command that is dry-run unless `--execute` is given
-   and never prints the claim token. Once #398 merges, prefer it and drop the
-   rest of this step; until then, the only supported close is
-   `resolve_uncertain_unban(request_id, claim_token, resolution)` in
-   `crates/core/src/member_moderation_store.rs`, called under the member queue
-   by an engineer with the exact `request_id` from the report and the row's
-   `claim_token`. The token fences the close: a wrong, stale or already-closed
-   claim errors with `lost uncertain scheduled-unban claim` and changes
-   nothing. Keep the token out of logs, tickets and chat. A row with no token
-   cannot be closed through this call and needs the recorded security
-   disposition. Do not `UPDATE` or delete the row by hand: the call also
-   decides between `done`, `pending`, `superseded` and retained `quarantined`
-   state from the claim and ban intents.
+4. **Close it with `two-bot reconcile-member`.** Run:
+
+   ```sh
+   two-bot reconcile-member --guild <id> --resolve-unban \
+     --request <req> --claim <token> (--completed | --void) [--execute]
+   ```
+
+   It is a staging-guild-only command that is dry-run unless `--execute` is
+   given. Its `--list` output redacts member IDs (and any request ID containing
+   the member ID) and never prints claim tokens, so fetch the exact member ID,
+   request ID if redacted, and `claim_token` with a direct database read first.
+   Keep the token out of logs, tickets and chat. A row with no token cannot be
+   closed through this command and needs the recorded security disposition. Do
+   not `UPDATE` or delete the row by hand: the underlying
+   `resolve_uncertain_unban(request_id, claim_token, resolution)` store call in
+   `crates/core/src/member_moderation_store.rs` fences the close (a wrong, stale
+   or already-closed claim errors with `lost uncertain scheduled-unban claim`
+   and changes nothing) and decides between `done`, `pending`, `superseded` and
+   retained `quarantined` state from the claim and ban intents.
 5. **Re-run preflight without either override.** Omit `--allow-owed` and
    unset the inherited override for this invocation:
 
