@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "wrangler/wrangler.toml"
 ARCHIVE_PREFIX = "two-funnel-"
 ARCHIVE_SUFFIX = ".ndjson.gz"
-DUMP_VERSIONS = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24)
+DUMP_VERSIONS = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25)
 COMPRESSED_CAP = 1 << 30
 DECOMPRESSED_CAP = 1 << 30
 LINE_CAP = 8 << 20
@@ -242,7 +242,9 @@ def validate_manifest(obj: object) -> ValidatedManifest:
             raise ProbeError(f"manifest table {name} has an invalid row count")
     marks = sequence_positions(obj["sequenceMarks"], names) if "sequenceMarks" in obj else {}
     missing = [".".join(key) for key, since in ROWLESS_MARK_REQUIRED_SINCE.items()
-               if obj["version"] >= since and key not in marks]
+               if obj["version"] >= since
+               and not (key == ("rollback_journal", "id") and obj["version"] == 24)
+               and key not in marks]
     if missing:
         raise ProbeError(f"manifest has no sequence mark for {', '.join(missing)}")
     # Narrow the original object only after checking its fields.

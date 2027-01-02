@@ -1,4 +1,4 @@
-//! The v24 backup envelope (also reads v3 through v23): manifest / rows / end marker, gzipped NDJSON.
+//! The v25 backup envelope (also reads v3 through v24): manifest / rows / end marker, gzipped NDJSON.
 //!
 //! Port of the file half of legacy `src/store/dump.ts`. The writer side lives
 //! in [`super::dump`]; everything here touches no database, so every refusal
@@ -377,8 +377,8 @@ pub fn is_destination_owned(table: &str, column: &str) -> bool {
         .any(|(owned_table, owned_column)| *owned_table == table && *owned_column == column)
 }
 
-/// Latest format. The reader also accepts v3 through v23.
-pub const DUMP_VERSION: u32 = 24;
+/// Latest format. The reader also accepts v3 through v24.
+pub const DUMP_VERSION: u32 = 25;
 
 /// A table name in the dump, validated against [`DUMP_TABLES`].
 pub type DumpTable = String;
@@ -491,7 +491,7 @@ impl DumpManifest {
             .iter()
             .filter(|&&key| match version {
                 ..=21 => false,
-                22 => matches!(key, ("music_favorites" | "music_playlists", "id")),
+                22 | 24 => matches!(key, ("music_favorites" | "music_playlists", "id")),
                 _ => true,
             })
             .filter(|(table, column)| self.sequence_mark(table, column).is_none())
