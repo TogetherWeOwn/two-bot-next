@@ -1309,6 +1309,9 @@ pub async fn flush_due_guilds(
 const SHUTDOWN_FLUSH_ATTEMPTS: u32 = 3;
 /// Pause between shutdown flush attempts, kept far inside the drain deadline.
 const SHUTDOWN_FLUSH_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Outer deadline for the entire shutdown flush across all guilds, keeping
+/// `game_activity_flush` bounded inside the service shutdown deadline.
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Persist whatever every guild has buffered, due or not.
 ///
@@ -1318,38 +1321,79 @@ const SHUTDOWN_FLUSH_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// already flushed contributes only what arrived since and is never counted
 /// twice. A failed persist leaves its buffers in the collector (a gate
 /// failure before the drain, a write failure after a requeue), so the guild
-/// is retried up to `SHUTDOWN_FLUSH_ATTEMPTS` times. Guilds still failing
-/// are logged as `game_activity_shutdown_flush_failed` and returned as a
-/// count: their buffered interval is lost when the process exits.
+/// is retried up to `SHUTDOWN_FLUSH_ATTEMPTS` times within
+/// `SHUTDOWN_FLUSH_TIMEOUT`. Guilds still failing or remaining when the
+/// timeout expires are logged as `game_activity_shutdown_flush_failed` or
+/// `game_activity_shutdown_flush_timed_out` and returned as a count: their
+/// buffered interval is lost when the process exits.
 pub async fn flush_remaining_guilds(
     pool: &sqlx::PgPool,
     collector: &GameActivityCollector,
     now_ms: i64,
     gap_timeout_ms: i64,
 ) -> usize {
-    let mut failed = 0;
-    for guild in collector.guilds() {
-        let mut attempt = 1;
-        while persist_guild(pool, collector, guild, gap_timeout_ms, now_ms)
-            .await
-            .is_err()
-        {
-            if attempt == SHUTDOWN_FLUSH_ATTEMPTS {
-                failed += 1;
-                break;
+    flush_remaining_guilds_with_timeout(
+        pool,
+        collector,
+        now_ms,
+        gap_timeout_ms,
+        SHUTDOWN_FLUSH_TIMEOUT,
+    )
+    .await
+}
+
+async fn flush_remaining_guilds_with_timeout(
+    pool: &sqlx::PgPool,
+    collector: &GameActivityCollector,
+    now_ms: i64,
+    gap_timeout_ms: i64,
+    timeout: Duration,
+) -> usize {
+    let guilds = collector.guilds();
+    let total = guilds.len();
+    let mut failed = 0usize;
+    let mut completed = 0usize;
+    let timed_out = {
+        let failed = &mut failed;
+        let completed = &mut completed;
+        tokio::time::timeout(timeout, async move {
+            for guild in guilds {
+                let mut attempt = 1;
+                while persist_guild(pool, collector, guild, gap_timeout_ms, now_ms)
+                    .await
+                    .is_err()
+                {
+                    if attempt == SHUTDOWN_FLUSH_ATTEMPTS {
+                        *failed += 1;
+                        break;
+                    }
+                    attempt += 1;
+                    tokio::time::sleep(SHUTDOWN_FLUSH_RETRY_DELAY).await;
+                }
+                *completed += 1;
             }
-            attempt += 1;
-            tokio::time::sleep(SHUTDOWN_FLUSH_RETRY_DELAY).await;
-        }
-    }
-    if failed > 0 {
+        })
+        .await
+        .is_err()
+    };
+    let remaining = total.saturating_sub(completed);
+    if timed_out {
         tracing::error!(
+            task = "game_activity_flush",
+            timeout_ms = timeout.as_millis() as u64,
+            failed_guilds = failed,
+            remaining_guilds = remaining,
+            "game_activity_shutdown_flush_timed_out"
+        );
+    } else if failed > 0 {
+        tracing::error!(
+            task = "game_activity_flush",
             failed_guilds = failed,
             attempts = SHUTDOWN_FLUSH_ATTEMPTS,
             "game_activity_shutdown_flush_failed"
         );
     }
-    failed
+    failed + remaining
 }
 
 fn now_ms() -> i64 {
@@ -2353,5 +2397,50 @@ mod tests {
             .expect("trailing flush wrote");
         assert_eq!(rows.len(), 1, "the partial interval persisted once");
         assert_eq!(collector.buffered_counts(8).0, 0, "the buffers drained");
+    }
+
+    #[tokio::test]
+    async fn shutdown_flush_times_out_within_bound() {
+        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var("GITHUB_ACTIONS").is_err(),
+                "CI must supply the guarded test database"
+            );
+            eprintln!(
+                "SKIP game-activity shutdown flush timeout: TWO_TEST_DATABASE_URL is not set"
+            );
+            return;
+        };
+        let fixture = two_bot_testsupport::TestDatabase::create(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+        )
+        .await
+        .expect("create migrated agent-testdb fixture");
+        let pool = fixture.pool();
+        let collector = GameActivityCollector::new();
+        collector.observe_presence(
+            8,
+            presence_delta(&update(json!([playing_activity("Apex")])), T0),
+        );
+        let mut lock = pool.begin().await.expect("lock tx");
+        sqlx::query("LOCK TABLE member_exclusions IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .expect("lock member_exclusions");
+        let failed = tokio::time::timeout(
+            Duration::from_secs(2),
+            flush_remaining_guilds_with_timeout(
+                pool,
+                &collector,
+                T0,
+                GAME_ACTIVITY_GAP_TIMEOUT_MS,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("shutdown flush must stop at its outer timeout");
+        assert_eq!(failed, 1, "timed-out guild is counted as unpersisted");
+        lock.rollback().await.expect("release lock");
     }
 }

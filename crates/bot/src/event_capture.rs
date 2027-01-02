@@ -26,6 +26,10 @@ const CAPACITY: usize = 2048;
 const BATCH: usize = 256;
 const CADENCE: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Outer bound for draining queued batches on shutdown, keeping
+/// `event_capture` inside the service shutdown deadline even when every write
+/// hits `WRITE_TIMEOUT` (worst case: 1 in-flight write + drain bound = 12 s).
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The saved position. This writer starts before it is known.
 type Gateway = Arc<OnceLock<GatewaySessionStore>>;
@@ -456,20 +460,55 @@ async fn write_loop(
             }
         }
     }
-    receiver.close();
-    while receiver.recv_many(&mut batch, BATCH).await != 0 {
-        flush(
-            &pool,
-            &gateway,
-            &guild,
-            &mut batch,
-            &mut stretch,
-            &dropped,
-            &writer.0,
-        )
-        .await;
-    }
+    drain_remaining(
+        &pool,
+        &gateway,
+        &guild,
+        &mut receiver,
+        &mut batch,
+        &mut stretch,
+        &dropped,
+        &writer.0,
+        SHUTDOWN_DRAIN_TIMEOUT,
+    )
+    .await;
     writer.0.retire();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_remaining(
+    pool: &PgPool,
+    gateway: &Gateway,
+    guild: &str,
+    receiver: &mut mpsc::Receiver<Row>,
+    batch: &mut Vec<Row>,
+    stretch: &mut Stretch,
+    dropped: &AtomicU64,
+    health: &CaptureHealth,
+    drain_timeout: Duration,
+) {
+    receiver.close();
+    let timed_out = tokio::time::timeout(drain_timeout, async {
+        while receiver.recv_many(batch, BATCH).await != 0 {
+            flush(pool, gateway, guild, batch, stretch, dropped, health).await;
+        }
+    })
+    .await
+    .is_err();
+    if timed_out {
+        let mut unconfirmed = batch.len() as u64 + dropped.swap(0, Ordering::Relaxed);
+        while receiver.try_recv().is_ok() {
+            unconfirmed += 1;
+        }
+        batch.clear();
+        health.invalidate(CaptureLoss::WriteFailed);
+        tracing::warn!(
+            task = "event_capture",
+            timeout_ms = drain_timeout.as_millis() as u64,
+            unconfirmed,
+            "event_capture_shutdown_drain_timed_out"
+        );
+    }
 }
 
 async fn flush(
@@ -1006,6 +1045,57 @@ mod tests {
             .await
             .expect("rows after the erasure");
         assert_eq!(left, 0);
+        fixture.close().await.expect("drop disposable database");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_times_out_and_logs_unconfirmed() {
+        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+            return;
+        };
+        let fixture = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("disposable database");
+        let db = CutoverDb::from_pool(fixture.pool().clone());
+        let guild = GUILD.to_string();
+        let (capture, mut receiver) = local(2);
+        capture.health().committed();
+        capture.gateway(&presence(), &cursor(), None);
+        let mut settings = db.pool().begin().await.expect("settings transaction");
+        privacy::lock_analytics_settings(&mut settings, &guild)
+            .await
+            .expect("hold settings");
+        let logs = tracing_capture::Capture::default();
+        let _logs = tracing::subscriber::set_default(logs.subscriber());
+        let mut batch = Vec::new();
+        let mut stretch = Stretch::default();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            drain_remaining(
+                db.pool(),
+                &Gateway::default(),
+                &guild,
+                &mut receiver,
+                &mut batch,
+                &mut stretch,
+                &capture.dropped,
+                &capture.health,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("bounded shutdown drain must return at its timeout");
+        assert!(!capture.health().healthy());
+        assert!(batch.is_empty());
+        let logged = logs.text();
+        assert!(
+            logged.contains("event_capture_shutdown_drain_timed_out"),
+            "{logged}"
+        );
+        assert!(logged.contains(r#"task="event_capture""#), "{logged}");
+        assert!(logged.contains("unconfirmed=1"), "{logged}");
+        settings.rollback().await.expect("release settings");
         fixture.close().await.expect("drop disposable database");
     }
 }

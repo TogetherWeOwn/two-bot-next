@@ -37,7 +37,7 @@ async fn service_join_expired_budget_aborts_the_nested_worker_through_its_superv
     let latch_mark = std::sync::Mutex::new(Some(expired));
     tokio::time::timeout(
         Duration::from_secs(5),
-        crate::join_worker_supervisors(vec![supervisor], &latch_mark),
+        crate::join_worker_supervisors(vec![("raid_runtime", supervisor)], &latch_mark),
     )
     .await
     .expect("expired service budget must not grant fresh worker budgets");
