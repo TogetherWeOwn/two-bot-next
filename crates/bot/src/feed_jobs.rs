@@ -58,6 +58,10 @@ impl Default for FeedPoller {
 
 impl FeedPoller {
     fn start_index(&self, feeds: &[FeedRelay]) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "feed cursor critical section only reads Option<(i64, String)>"
+        )]
         let cursor = self.cursor.lock().expect("feed cursor");
         cursor.as_ref().map_or(0, |(created_at, id)| {
             feeds
@@ -68,7 +72,12 @@ impl FeedPoller {
     }
 
     fn advance(&self, feed: &FeedRelay) {
-        *self.cursor.lock().expect("feed cursor") = Some((feed.created_at, feed.id.clone()));
+        #[expect(
+            clippy::expect_used,
+            reason = "feed cursor critical section only replaces Option<(i64, String)>"
+        )]
+        let mut cursor = self.cursor.lock().expect("feed cursor");
+        *cursor = Some((feed.created_at, feed.id.clone()));
     }
 
     async fn run_once(
@@ -179,7 +188,12 @@ pub(crate) fn scheduled_job(seconds: u64, action: JobAction) -> Result<Job, Erro
             let schedule = schedule.clone();
             let now = origin.elapsed().as_millis().min(i64::MAX as u128) as i64;
             Box::pin(async move {
-                if !schedule.lock().expect("feed schedule").begin(now) {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "feed schedule critical section only runs infallible state transition"
+                )]
+                let started = schedule.lock().expect("feed schedule").begin(now);
+                if !started {
                     return Ok(());
                 }
                 let _run = ScheduleRun(schedule);
@@ -302,6 +316,10 @@ pub(crate) fn scheduled_job_dynamic(
             let now = origin.elapsed().as_millis().min(i64::MAX as u128) as i64;
             Box::pin(async move {
                 {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "feed schedule critical section only updates interval and runs infallible begin"
+                    )]
                     let mut schedule = schedule.lock().expect("feed schedule");
                     schedule.set_interval_seconds(interval());
                     if !schedule.begin(now) {

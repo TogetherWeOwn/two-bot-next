@@ -210,17 +210,21 @@ impl ScriptedInvites {
 
     /// Queue the next snapshot a read for `guild_id` will return.
     pub fn push(&self, guild_id: Snowflake, snapshot: Vec<InviteState>) {
-        self.inner
-            .lock()
-            .expect("invites lock")
-            .entry(guild_id)
-            .or_default()
-            .push(snapshot);
+        #[expect(
+            clippy::expect_used,
+            reason = "invites critical section performs only infallible map updates"
+        )]
+        let mut inner = self.inner.lock().expect("invites lock");
+        inner.entry(guild_id).or_default().push(snapshot);
     }
 }
 
 impl InviteSource for ScriptedInvites {
     fn current(&self, guild_id: Snowflake) -> Option<Vec<InviteState>> {
+        #[expect(
+            clippy::expect_used,
+            reason = "invites critical section performs only infallible map updates"
+        )]
         let mut inner = self.inner.lock().expect("invites lock");
         match inner.get_mut(&guild_id) {
             Some(queue) if !queue.is_empty() => Some(queue.remove(0)),
@@ -245,14 +249,21 @@ impl PipelineSnapshots {
 
 impl InviteSnapshotStore for PipelineSnapshots {
     fn load(&self, guild_id: Snowflake) -> Vec<InviteState> {
-        self.inner
-            .lock()
-            .expect("snapshot lock")
+        #[expect(
+            clippy::expect_used,
+            reason = "snapshot critical section only reads invite state"
+        )]
+        let inner = self.inner.lock().expect("snapshot lock");
+        inner
             .get(&guild_id)
             .map_or_else(Vec::new, |t| t.values().cloned().collect())
     }
 
     fn store_all(&self, guild_id: Snowflake, states: &[InviteState]) {
+        #[expect(
+            clippy::expect_used,
+            reason = "snapshot critical section performs only infallible map updates"
+        )]
         let mut tables = self.inner.lock().expect("snapshot lock");
         let table = tables.entry(guild_id).or_default();
         for s in states {
@@ -261,7 +272,12 @@ impl InviteSnapshotStore for PipelineSnapshots {
     }
 
     fn delete_missing(&self, guild_id: Snowflake, live_codes: &HashSet<String>) {
-        if let Some(table) = self.inner.lock().expect("snapshot lock").get_mut(&guild_id) {
+        #[expect(
+            clippy::expect_used,
+            reason = "snapshot critical section performs only infallible map retain"
+        )]
+        let mut tables = self.inner.lock().expect("snapshot lock");
+        if let Some(table) = tables.get_mut(&guild_id) {
             table.retain(|code, _| live_codes.contains(code));
         }
     }
@@ -299,6 +315,10 @@ impl SettingsChannelClassifier {
     /// Replace the live config for every clone. Unchanged configs are a
     /// no-op so per-delivery refreshes stay cheap after comparison.
     pub fn refresh(&self, config: ClassifierConfig) {
+        #[expect(
+            clippy::expect_used,
+            reason = "channel classifier critical section performs only infallible config updates"
+        )]
         let mut live = self.0.lock().expect("channel classifier lock");
         if *live != config {
             *live = config;
@@ -308,10 +328,12 @@ impl SettingsChannelClassifier {
 
 impl ChannelClassifier for SettingsChannelClassifier {
     fn classify(&self, channel_id: Snowflake) -> ChannelClass {
-        self.0
-            .lock()
-            .expect("channel classifier lock")
-            .channel_class(channel_id)
+        #[expect(
+            clippy::expect_used,
+            reason = "channel classifier critical section only classifies a channel id"
+        )]
+        let live = self.0.lock().expect("channel classifier lock");
+        live.channel_class(channel_id)
     }
 }
 
@@ -352,8 +374,13 @@ struct ChainLock {
 
 impl ChainLock {
     fn lock(&self) -> ChainGuard<'_> {
+        #[expect(
+            clippy::expect_used,
+            reason = "voice chain mutex guards serial per-member event processing"
+        )]
+        let guard = self.mutex.lock().expect("voice chain");
         ChainGuard {
-            _guard: self.mutex.lock().expect("voice chain"),
+            _guard: guard,
             lock: self,
         }
     }
@@ -423,6 +450,10 @@ struct VoiceChains {
 
 impl VoiceChains {
     fn lock_for(&self, guild_id: Snowflake, member_id: Snowflake, now_ms: i64) -> ChainHandle<'_> {
+        #[expect(
+            clippy::expect_used,
+            reason = "chains critical section performs only infallible map updates"
+        )]
         let mut chains = self.inner.lock().expect("chains lock");
         let key = (guild_id, member_id);
         let entry = chains.entry(key).or_default();
@@ -442,6 +473,10 @@ impl VoiceChains {
     /// last handle drop rather than abandoning cleanup. Pointer-checked so a
     /// recreated entry survives.
     fn remove_after_leave(&self, guild_id: Snowflake, member_id: Snowflake, chain: &ChainHandle) {
+        #[expect(
+            clippy::expect_used,
+            reason = "chains critical section performs only infallible map updates"
+        )]
         let mut chains = self.inner.lock().expect("chains lock");
         let key = (guild_id, member_id);
         let Some(entry) = chains.get_mut(&key) else {
@@ -486,6 +521,10 @@ impl VoiceChains {
     /// Drop entries idle longer than `max_idle_ms` at `now_ms`. Returns the
     /// removed count. Hot entries (touched within the window) are untouched.
     fn prune_idle(&self, now_ms: i64, max_idle_ms: i64) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "chains critical section performs only infallible map updates"
+        )]
         let mut chains = self.inner.lock().expect("chains lock");
         let before = chains.len();
         chains.retain(|_, entry| now_ms.saturating_sub(entry.last_seen_ms) <= max_idle_ms);
@@ -493,7 +532,12 @@ impl VoiceChains {
     }
 
     fn len(&self) -> usize {
-        self.inner.lock().expect("chains lock").len()
+        #[expect(
+            clippy::expect_used,
+            reason = "chains critical section only reads map length"
+        )]
+        let chains = self.inner.lock().expect("chains lock");
+        chains.len()
     }
 }
 
@@ -566,6 +610,10 @@ impl SharedCache {
     }
 
     fn apply(&self, event: &Event) {
+        #[expect(
+            clippy::expect_used,
+            reason = "cache snapshot fence critical section performs only infallible generation/set updates"
+        )]
         let mut snapshots = self.complete_guilds.write().expect("cache snapshot fence");
         let complete = &mut snapshots.guilds;
         let policy_guild = voice_policy_guild(&self.inner, event);
@@ -620,20 +668,30 @@ impl SharedCache {
     /// Invalidate voice projections at reception, before the ordered writer
     /// can apply another frame. RESUMED cannot fill a known dispatch gap.
     pub fn break_voice_continuity(&self) {
+        #[expect(
+            clippy::expect_used,
+            reason = "cache snapshot fence critical section performs only infallible generation/set updates"
+        )]
         let mut snapshots = self.complete_guilds.write().expect("cache snapshot fence");
         snapshots.voice_generation += 1;
     }
 
     /// Stamp each full guild snapshot at reception, before queuing it.
     pub fn voice_generation(&self) -> u64 {
-        self.complete_guilds
-            .read()
-            .expect("cache snapshot fence")
-            .voice_generation
+        #[expect(
+            clippy::expect_used,
+            reason = "cache snapshot fence critical section only reads voice_generation"
+        )]
+        let snapshots = self.complete_guilds.read().expect("cache snapshot fence");
+        snapshots.voice_generation
     }
 
     /// Qualify a full snapshot after the ordered writer has applied it.
     pub fn confirm_voice_snapshot(&self, guild: Snowflake, generation: u64) {
+        #[expect(
+            clippy::expect_used,
+            reason = "cache snapshot fence critical section performs only infallible generation/set updates"
+        )]
         let mut snapshots = self.complete_guilds.write().expect("cache snapshot fence");
         if generation == snapshots.voice_generation {
             if let Some(snapshot) = snapshots.guilds.get_mut(&guild) {
@@ -885,7 +943,12 @@ impl<
     pub fn restore_voice_rooms(&self, guild_id: Snowflake, saved: SavedRooms) {
         self.voice_sessions().restore(guild_id, &saved);
         let rooms = (saved.rooms.into_iter()).map(|(m, room)| ((guild_id, m), room));
-        *self.saved_voice_rooms.lock().expect("saved voice rooms") = rooms.collect();
+        #[expect(
+            clippy::expect_used,
+            reason = "saved voice rooms critical section only replaces the map"
+        )]
+        let mut saved = self.saved_voice_rooms.lock().expect("saved voice rooms");
+        *saved = rooms.collect();
     }
 
     pub fn start_without_voice_rooms(&self) {
@@ -973,6 +1036,10 @@ impl<
 
     /// Mark a guild as vanity-URL-holding (from `GuildCreate` features).
     pub fn set_guild_vanity(&self, guild_id: Snowflake, has_vanity: bool) {
+        #[expect(
+            clippy::expect_used,
+            reason = "vanity guilds critical section performs only infallible set updates"
+        )]
         let mut set = self.vanity_guilds.lock().expect("vanity lock");
         if has_vanity {
             set.insert(guild_id);
@@ -1028,7 +1095,12 @@ impl<
     }
 
     fn voice_sessions(&self) -> MutexGuard<'_, two_bot_core::voice::VoiceSessionTracker> {
-        self.handlers.voice_sessions.lock().expect("voice lock")
+        #[expect(
+            clippy::expect_used,
+            reason = "voice sessions critical section performs only infallible tracker updates"
+        )]
+        let sessions = self.handlers.voice_sessions.lock().expect("voice lock");
+        sessions
     }
 
     /// RESUMED means that every missed frame came, in order. That is not so after
@@ -1044,16 +1116,18 @@ impl<
     /// still use a retired chain or put a pre-gap start back afterwards.
     fn drop_sessions_for_guild(&self, guild_id: Snowflake) {
         self.reset_voice_occupancy(Some(guild_id), None);
-        self.handlers
-            .voice_sessions
-            .lock()
-            .expect("voice lock")
-            .invalidate_guild(guild_id);
-        self.voice_chains
-            .inner
-            .lock()
-            .expect("chains lock")
-            .retain(|(guild, _), _| *guild != guild_id);
+        #[expect(
+            clippy::expect_used,
+            reason = "voice sessions critical section only invalidates a guild"
+        )]
+        let mut sessions = self.handlers.voice_sessions.lock().expect("voice lock");
+        sessions.invalidate_guild(guild_id);
+        #[expect(
+            clippy::expect_used,
+            reason = "chains critical section only retains non-matching guilds"
+        )]
+        let mut chains = self.voice_chains.inner.lock().expect("chains lock");
+        chains.retain(|(guild, _), _| *guild != guild_id);
     }
 
     fn reset_voice_occupancy(&self, guild_id: Option<u64>, channel_id: Option<u64>) {
@@ -1150,31 +1224,48 @@ impl<
     ) {
         match event {
             Event::Ready(_) | Event::Resumed => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice continuity rwlock serializes gateway snapshot and transition handling"
+                )]
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 // Both recovery paths (TOG-6123): RESUMED after a successful
                 // resume, READY after a fresh session.
                 if matches!(event, Event::Ready(_)) {
                     // A resumed session delivered everything since the checkpoint; a new one did not.
-                    self.saved_voice_rooms
-                        .lock()
-                        .expect("saved voice rooms")
-                        .clear();
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "saved voice rooms critical section only clears the map"
+                    )]
+                    let mut saved = self.saved_voice_rooms.lock().expect("saved voice rooms");
+                    saved.clear();
                     self.voice_sessions()
                         .ready(two_bot_core::parse_iso_millis(observed_at));
                 } else {
                     self.voice_sessions().resume();
                 }
-                self.voice_chains.inner.lock().expect("chains lock").clear();
+                #[expect(
+                    clippy::expect_used,
+                    reason = "chains critical section only clears the map"
+                )]
+                let mut chains = self.voice_chains.inner.lock().expect("chains lock");
+                chains.clear();
                 self.reset_voice_occupancy(None, None);
                 self.cache.update(event);
             }
             Event::GuildCreate(gc) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice continuity rwlock serializes gateway snapshot and transition handling"
+                )]
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 // The snapshot says who is in a room of this guild now.
-                self.saved_voice_rooms
-                    .lock()
-                    .expect("saved voice rooms")
-                    .retain(|(guild, _), _| *guild != gc.id().get());
+                #[expect(
+                    clippy::expect_used,
+                    reason = "saved voice rooms critical section only retains other guilds"
+                )]
+                let mut saved = self.saved_voice_rooms.lock().expect("saved voice rooms");
+                saved.retain(|(guild, _), _| *guild != gc.id().get());
                 match gc.as_ref() {
                     twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
                         let gid = guild.id.get();
@@ -1197,20 +1288,36 @@ impl<
                 self.cache.update(event);
             }
             Event::GuildDelete(guild) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice continuity rwlock serializes gateway snapshot and transition handling"
+                )]
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 self.drop_sessions_for_guild(guild.id.get());
                 self.cache.update(event);
             }
             Event::ChannelDelete(channel) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice continuity rwlock serializes gateway snapshot and transition handling"
+                )]
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 if let Some(guild) = channel.guild_id {
                     self.reset_voice_occupancy(Some(guild.get()), Some(channel.id.get()));
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "voice sessions critical section only invalidates a channel"
+                    )]
                     let members = self
                         .handlers
                         .voice_sessions
                         .lock()
                         .expect("voice lock")
                         .invalidate_channel(guild.get(), channel.id.get());
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "chains critical section performs only infallible map updates"
+                    )]
                     let mut chains = self.voice_chains.inner.lock().expect("chains lock");
                     for member in members {
                         chains.remove(&(guild.get(), member));
@@ -1222,11 +1329,19 @@ impl<
                 let guild_id = add.guild_id.get();
                 let member_id = add.user.id.get();
                 let grew = self.snapshot_invites(guild_id, observed_at);
+                #[expect(
+                    clippy::expect_used,
+                    reason = "expected joins critical section only consumes an entry"
+                )]
                 let expected = self
                     .expected_joins
                     .lock()
                     .expect("expected lock")
                     .consume(guild_id, member_id);
+                #[expect(
+                    clippy::expect_used,
+                    reason = "vanity guilds critical section only checks set membership"
+                )]
                 let has_vanity = self
                     .vanity_guilds
                     .lock()
@@ -1328,6 +1443,10 @@ impl<
                 }
             }
             Event::MemberRemove(remove) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice continuity rwlock serializes gateway snapshot and transition handling"
+                )]
                 let _continuity = self.voice_continuity.read().expect("voice continuity");
                 // This is not a gateway continuity gap. Twilight retains the
                 // voice state until its VoiceStateUpdate leave; that frame
@@ -1383,6 +1502,10 @@ impl<
                 }
             }
             Event::VoiceStateUpdate(update) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice continuity rwlock serializes gateway snapshot and transition handling"
+                )]
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 let Some(guild_id) = update.guild_id.map(|g| g.get()) else {
                     return;
@@ -1402,6 +1525,10 @@ impl<
                     .voice_state(user_id_key(member_id), guild_id_key(guild_id))
                     .map(|v| v.channel_id().get())
                     .filter(|_| new_channel.is_none() || in_roster != Some(false));
+                #[expect(
+                    clippy::expect_used,
+                    reason = "saved voice rooms critical section only removes an entry"
+                )]
                 let saved_channel = self
                     .saved_voice_rooms
                     .lock()

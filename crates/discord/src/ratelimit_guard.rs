@@ -269,6 +269,10 @@ impl RateLimitGuard {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let step = {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "Discord guard state critical section performs only infallible updates"
+                )]
                 let mut state = self.state.lock().expect("Discord guard state");
                 let now = Instant::now();
                 self.refresh(&mut state, now);
@@ -329,6 +333,10 @@ impl RateLimitGuard {
             .map(|handle| handle.id());
         loop {
             let until = {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "Discord guard state critical section performs only infallible updates"
+                )]
                 let mut state = self.state.lock().expect("Discord guard state");
                 let now = Instant::now();
                 match (state.last_pace_release, runtime) {
@@ -493,6 +501,10 @@ impl RateLimitGuard {
                 let until = observed_at
                     .checked_add(wait)
                     .unwrap_or(observed_at + self.config.window);
+                #[expect(
+                    clippy::expect_used,
+                    reason = "Discord guard state critical section performs only infallible updates"
+                )]
                 let mut state = self.state.lock().expect("Discord guard state");
                 let entry = state.buckets.0.entry(bucket.clone()).or_insert(until);
                 *entry = (*entry).max(until);
@@ -500,6 +512,10 @@ impl RateLimitGuard {
                 return;
             }
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = self.state.lock().expect("Discord guard state");
         match (remaining, reset_wait) {
             (Some(0), Some(wait)) => {
@@ -528,6 +544,10 @@ impl RateLimitGuard {
     }
 
     fn observe_bare_retry_after(&self, route: &str, timing: Option<f64>, observed_at: Instant) {
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = self.state.lock().expect("Discord guard state");
         self.observe_bare_retry_after_locked(&mut state, route, timing, observed_at);
     }
@@ -580,6 +600,10 @@ impl RateLimitGuard {
     /// arrived after its headers were tallied): the window entry leaves and
     /// the breaker re-evaluates, possibly closing again.
     pub(crate) fn retract_invalid(&self, at: Instant) {
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = self.state.lock().expect("Discord guard state");
         if let Some(pos) = state.invalid.iter().position(|entry| *entry == at) {
             state.invalid.remove(pos);
@@ -594,6 +618,10 @@ impl RateLimitGuard {
     /// A late DB authorization must never be followed by another admission
     /// sleep. Refuse locally if a restriction arrived during that authorization.
     pub(crate) fn check_now(&self, essential: bool) -> Result<(), GuardError> {
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = self.state.lock().expect("Discord guard state");
         let now = Instant::now();
         self.refresh(&mut state, now);
@@ -620,6 +648,10 @@ impl RateLimitGuard {
     /// through [`Self::admit_route_recheck`], so the pause is a retry, not
     /// a refusal. Terminal refusals count exactly like admission's.
     pub(crate) fn check_route_now(&self, route: &str, essential: bool) -> Result<(), GuardError> {
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = self.state.lock().expect("Discord guard state");
         let now = Instant::now();
         self.refresh(&mut state, now);
@@ -649,6 +681,10 @@ impl RateLimitGuard {
         if !matches!(status, 401 | 403 | 429) {
             return;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = self.state.lock().expect("Discord guard state");
         self.observe_status_locked(&mut state, status, bot_authenticated, Instant::now());
         drop(state);
@@ -709,6 +745,10 @@ impl RateLimitGuard {
     }
 
     fn begin_global(&self, timing: Option<f64>, observed_at: Instant) -> u64 {
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = self.state.lock().expect("Discord guard state");
         self.begin_global_locked(&mut state, timing, observed_at)
     }
@@ -737,6 +777,10 @@ impl RateLimitGuard {
 
     fn finish_global(&self, id: u64, timing: Option<f64>, observed_at: Instant) {
         let until = self.global_until(timing, observed_at);
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = self.state.lock().expect("Discord guard state");
         Self::finish_global_locked(&mut state, id, until);
         drop(state);
@@ -765,6 +809,10 @@ impl RateLimitGuard {
 
     #[must_use]
     pub fn snapshot(&self) -> GuardSnapshot {
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = self.state.lock().expect("Discord guard state");
         let now = Instant::now();
         self.refresh(&mut state, now);
@@ -789,13 +837,16 @@ pub fn process_guard() -> Arc<RateLimitGuard> {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_INVALID_REQUEST_THRESHOLD);
-        Arc::new(
-            RateLimitGuard::new(GuardConfig {
-                invalid_request_threshold: threshold,
-                ..GuardConfig::default()
-            })
-            .expect("valid default Discord guard"),
-        )
+        #[expect(
+            clippy::expect_used,
+            reason = "default GuardConfig with positive threshold always validates"
+        )]
+        let guard = RateLimitGuard::new(GuardConfig {
+            invalid_request_threshold: threshold,
+            ..GuardConfig::default()
+        })
+        .expect("valid default Discord guard");
+        Arc::new(guard)
     }))
 }
 
@@ -973,6 +1024,10 @@ impl<'a> ResponseAccounting<'a> {
         let shared_scope = status == 429
             && header("x-ratelimit-scope").is_some_and(|v| v.eq_ignore_ascii_case("shared"));
         let observed_at = Instant::now();
+        #[expect(
+            clippy::expect_used,
+            reason = "Discord guard state critical section performs only infallible updates"
+        )]
         let mut state = guard.state.lock().expect("Discord guard state");
         let tallied = matches!(status, 401 | 403 | 429) && !shared_scope;
         if tallied {

@@ -140,6 +140,10 @@ impl TicketSupervisor {
         let mut this = self;
         let _ = (&mut this.task).await;
         let mut tasks = {
+            #[expect(
+                clippy::expect_used,
+                reason = "ticket task scope critical section performs only infallible task-list updates"
+            )]
             let mut tasks = this.runtime.tasks.lock().expect("ticket task scope");
             std::mem::take(&mut *tasks)
         };
@@ -217,6 +221,10 @@ where
     }
     tickets
         .sort_unstable_by(|a, b| (a.created_at, a.id.as_str()).cmp(&(b.created_at, b.id.as_str())));
+    #[expect(
+        clippy::expect_used,
+        reason = "ticket recovery cursor critical section only reads or updates Option<(i64, String)>"
+    )]
     let after = cursor.lock().expect("ticket recovery cursor").clone();
     if let Some((created_at, id)) = after {
         let behind = tickets
@@ -251,6 +259,10 @@ where
             break;
         }
         {
+            #[expect(
+                clippy::expect_used,
+                reason = "ticket recovery cursor critical section only reads or updates Option<(i64, String)>"
+            )]
             let mut guard = cursor.lock().expect("ticket recovery cursor");
             let key = (ticket.created_at, ticket.id.clone());
             if guard.as_ref().is_none_or(|current| key > *current) {
@@ -587,6 +599,10 @@ impl<'a> OpenRetryGuard<'a> {
         if ticket.status != TicketStatus::Open {
             return None;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket open retry critical section performs only infallible map updates"
+        )]
         let mut retries = runtime.open_retries.lock().expect("ticket open retry set");
         let preexisting = retries.contains_key(&ticket.id);
         if !preexisting {
@@ -614,6 +630,10 @@ impl<'a> OpenRetryGuard<'a> {
     /// silent), failure backs the entry off with its reason code.
     fn settle(mut self, result: &Result<()>) {
         self.settled = true;
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket open retry critical section performs only infallible map updates"
+        )]
         let mut retries = self
             .runtime
             .open_retries
@@ -751,6 +771,10 @@ impl TicketRuntime {
     }
 
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket task scope critical section performs only infallible task-list updates"
+        )]
         let mut tasks = self.tasks.lock().expect("ticket task scope");
         if self.stopping.load(Ordering::Acquire) {
             return;
@@ -777,6 +801,10 @@ impl TicketRuntime {
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket task scope critical section performs only infallible task-list updates"
+        )]
         let mut tasks = self.tasks.lock().expect("ticket task scope");
         if self.stopping.load(Ordering::Acquire) {
             return false;
@@ -807,6 +835,10 @@ impl TicketRuntime {
     /// Carries the interaction id only — no member or token labels.
     pub fn record_component_saturation(&self, interaction_id: u64) {
         two_bot_core::metrics::global().ticket_component_drop();
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket saturation log critical section only updates an Instant"
+        )]
         let mut last = self
             .last_component_drop_log
             .lock()
@@ -825,6 +857,10 @@ impl TicketRuntime {
     }
 
     fn stop_tasks(&self) {
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket task scope critical section performs only infallible task-list updates"
+        )]
         let mut tasks = self.tasks.lock().expect("ticket task scope");
         self.stopping.store(true, Ordering::Release);
         tasks.abort_all();
@@ -850,6 +886,10 @@ impl TicketRuntime {
     /// Serialize the read/compare/apply so concurrent refreshes cannot overwrite
     /// a newer config with an earlier read. Malformed values keep the last good.
     pub(crate) fn refresh_config_with(&self, live: Option<&LiveSettings>) {
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket config critical section performs only infallible config refresh"
+        )]
         let current = self.config.lock().expect("ticket config");
         Self::apply_refresh(&self.deployment, &self.live_vars, current, live);
     }
@@ -880,6 +920,10 @@ impl TicketRuntime {
             return;
         };
         let vars = layered_vars(deployment, &current.guild_id, live);
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket effective vars critical section only replaces Option"
+        )]
         let mut previous = live_vars.lock().expect("ticket effective vars");
         if previous.as_ref() == Some(&vars) {
             return;
@@ -906,13 +950,23 @@ impl TicketRuntime {
     /// published ops layer as well as guild rows.
     fn live_config(&self) -> TicketConfig {
         self.refresh_config_with(crate::settings_jobs::live().as_ref());
-        self.config.lock().expect("ticket config").clone()
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket config critical section only clones TicketConfig"
+        )]
+        let config = self.config.lock().expect("ticket config").clone();
+        config
     }
 
     /// Destinations for tests without a poller.
     #[cfg(test)]
     pub(crate) fn config_for_test(&self) -> TicketConfig {
-        self.config.lock().expect("ticket config").clone()
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket config critical section only clones TicketConfig"
+        )]
+        let config = self.config.lock().expect("ticket config").clone();
+        config
     }
 
     fn bot_id(&self) -> Result<String> {
@@ -1504,6 +1558,10 @@ impl TicketRuntime {
     /// stay zero-work here exactly as in the forward scan.
     async fn retry_open_rows(&self, rows_deadline: Instant) -> Option<ErrorClass> {
         let due: Vec<String> = {
+            #[expect(
+                clippy::expect_used,
+                reason = "ticket open retry critical section performs only infallible map updates"
+            )]
             let retries = self.open_retries.lock().expect("ticket open retry set");
             let now = Instant::now();
             let mut due: Vec<(&String, &OpenRetryEntry)> = retries
@@ -1602,10 +1660,12 @@ impl TicketRuntime {
     /// (`status_changed`) or it is gone (`missing_row`). Exactly one line per
     /// shed entry; the row's forward handling (if any) is unaffected.
     fn shed_open_retry(&self, ticket_id: &str, reason: &'static str) {
-        self.open_retries
-            .lock()
-            .expect("ticket open retry set")
-            .remove(ticket_id);
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket open retry critical section only removes a key"
+        )]
+        let mut retries = self.open_retries.lock().expect("ticket open retry set");
+        retries.remove(ticket_id);
         tracing::info!(
             ticket_id = %ticket_id,
             retryable = false,

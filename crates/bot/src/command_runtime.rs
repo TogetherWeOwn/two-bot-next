@@ -754,16 +754,22 @@ impl CommandRuntime {
     /// No process-global installation; production instances never set it.
     #[cfg(test)]
     pub(crate) fn set_live_settings(&self, live: LiveSettings) {
-        *self.live_override.lock().expect("command live override") = Some(live);
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical section only replaces Option<LiveSettings>"
+        )]
+        let mut slot = self.live_override.lock().expect("command live override");
+        *slot = Some(live);
     }
 
     /// Effective live source: the test override when set, else the poller.
     fn live_source(&self) -> Option<LiveSettings> {
-        self.live_override
-            .lock()
-            .expect("command live override")
-            .clone()
-            .or_else(crate::settings_jobs::live)
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical section only clones Option<LiveSettings>"
+        )]
+        let slot = self.live_override.lock().expect("command live override");
+        slot.clone().or_else(crate::settings_jobs::live)
     }
 
     fn opt_out_policy(&self) -> crate::privacy_opt_out_question::OptOutPolicy {
@@ -932,6 +938,10 @@ impl CommandRuntime {
         let gates = activation.constrain_router(gates);
         let self_roles = self_roles.filter(|_| gates.self_roles);
         let tickets = tickets.filter(|_| gates.tickets);
+        #[expect(
+            clippy::expect_used,
+            reason = "boot activation supplies configured_guild before constructing CommandRuntime"
+        )]
         let guild_id = gates
             .configured_guild
             .expect("boot supplies configured guild");
@@ -1194,6 +1204,10 @@ impl CommandRuntime {
         let Some(response) = response_for_slash(&outcome) else {
             return;
         };
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         let replies = &mut tasks.other_guild_replies;
         replies.retain(|reply| !reply.is_finished());
@@ -1245,6 +1259,10 @@ impl CommandRuntime {
     /// Discord can replay messages before it confirms the connection. So the clean-up may run
     /// already, and that says nothing about this work.
     fn start_stickies(&self) {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped || tasks.sticky_start.is_some() {
             return;
@@ -1255,6 +1273,10 @@ impl CommandRuntime {
     }
 
     fn run_sticky_cleanup(&self) {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped {
             return;
@@ -1286,6 +1308,10 @@ impl CommandRuntime {
         lanes: &[usize],
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> bool {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped {
             return false;
@@ -1476,18 +1502,33 @@ impl CommandRuntime {
     /// Wire the voice vote-kick delegate after boot composes both runtimes.
     /// Called once from `main`; the `None` default keeps router behavior.
     pub fn set_voice_kick_vote(&self, vote: VoiceKickVote) {
-        *self.voice_kick_vote.lock().expect("voice vote lock") = Some(vote);
+        #[expect(
+            clippy::expect_used,
+            reason = "voice vote critical section only replaces Option<VoiceKickVote>"
+        )]
+        let mut slot = self.voice_kick_vote.lock().expect("voice vote lock");
+        *slot = Some(vote);
     }
 
     pub fn set_voice_beacon_dismissal(&self, dismiss: Arc<DismissMemberBeacon>) {
-        *self.voice_beacons.lock().expect("voice beacon lock") = Some(dismiss);
+        #[expect(
+            clippy::expect_used,
+            reason = "voice beacon critical section only replaces Option<Arc<DismissMemberBeacon>>"
+        )]
+        let mut slot = self.voice_beacons.lock().expect("voice beacon lock");
+        *slot = Some(dismiss);
     }
 
     pub fn set_member_milestone_reset(&self, forget: Arc<ForgetMemberMilestones>) {
-        *self
+        #[expect(
+            clippy::expect_used,
+            reason = "member milestones critical section only replaces Option"
+        )]
+        let mut slot = self
             .member_milestones
             .lock()
-            .expect("member milestones lock") = Some(forget);
+            .expect("member milestones lock");
+        *slot = Some(forget);
     }
 
     #[cfg(test)]
@@ -1511,6 +1552,10 @@ impl CommandRuntime {
     /// asserts this never exceeds `DISPATCH_LIMITS[LANE_REACTIONS]`.
     #[cfg(test)]
     pub(crate) fn lane_in_flight(&self, lane: usize) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         tasks.lanes[lane].retain(|handle| !handle.is_finished());
         tasks.lanes[lane].len()
@@ -1519,6 +1564,10 @@ impl CommandRuntime {
     /// Test-only count of unfinished commands and replies.
     #[cfg(test)]
     pub(crate) fn work_in_flight(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let tasks = self.tasks.lock().expect("command task scope");
         let running = tasks.lanes.iter().flatten();
         let running = running.chain(&tasks.other_guild_replies);
@@ -1527,12 +1576,20 @@ impl CommandRuntime {
 
     #[cfg(test)]
     pub(crate) fn sticky_channels(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let tasks = self.tasks.lock().expect("command task scope");
         tasks.sticky_waits.len()
     }
 
     #[cfg(test)]
     pub(crate) fn sticky_wait_handle(&self, channel: u64) -> tokio::task::AbortHandle {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let tasks = self.tasks.lock().expect("command task scope");
         tasks
             .sticky_waits
@@ -1543,6 +1600,10 @@ impl CommandRuntime {
 
     #[cfg(test)]
     pub(crate) fn sticky_cleanup_task(&self) -> Option<tokio::task::Id> {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let tasks = self.tasks.lock().expect("command task scope");
         tasks.sticky_cleanup.as_ref().map(|task| task.id())
     }
@@ -1572,7 +1633,12 @@ impl CommandRuntime {
     /// deterministic under parallel suites that share the global registry.
     #[cfg(test)]
     pub(crate) fn dispatch_drops_total(&self, lane: usize) -> u64 {
-        self.tasks.lock().expect("command task scope").drops[lane]
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section only reads a drop counter"
+        )]
+        let tasks = self.tasks.lock().expect("command task scope");
+        tasks.drops[lane]
     }
 
     #[cfg(test)]
@@ -1889,6 +1955,10 @@ impl CommandRuntime {
         {
             return false;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped {
             return false;
@@ -1923,6 +1993,10 @@ impl CommandRuntime {
         let guild = self.guild_id.to_string();
         loop {
             let batch = {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "command task scope critical section performs only infallible task-state updates"
+                )]
                 let mut tasks = self.tasks.lock().expect("command task scope");
                 match tasks.lfg_deletes.pop_batch(LFG_DELETE_BATCH_LIMIT) {
                     Some(batch) => batch,
@@ -2014,7 +2088,12 @@ impl CommandRuntime {
             }
         };
         if dropped.is_some() {
-            self.tasks.lock().expect("command task scope").record_drop(
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section only increments drop counters"
+            )]
+            let mut tasks = self.tasks.lock().expect("command task scope");
+            tasks.record_drop(
                 &[LANE_REACTIONS],
                 "too many reactions waiting",
                 "command dispatch fairness drop; event not admitted (sampled; see two_bot_dispatch_drops_total)",
@@ -2035,6 +2114,10 @@ impl CommandRuntime {
             return;
         };
         loop {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
             let mut tasks = self.tasks.lock().expect("command task scope");
             if tasks.stopped {
                 return queue.clear();
@@ -2423,6 +2506,10 @@ impl CommandRuntime {
                 }
             )
         {
+            #[expect(
+                clippy::expect_used,
+                reason = "voice vote critical section only clones Option<VoiceKickVote>"
+            )]
             let vote = self
                 .voice_kick_vote
                 .lock()
@@ -2592,11 +2679,19 @@ impl CommandRuntime {
                 crate::privacy_opt_out_question::ask(&self.pool, &self.executor, interaction).await;
             }
             "privacy" => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice beacon critical section only clones Option<Arc<DismissMemberBeacon>>"
+                )]
                 let voice = self
                     .voice_beacons
                     .lock()
                     .expect("voice beacon lock")
                     .clone();
+                #[expect(
+                    clippy::expect_used,
+                    reason = "member milestones critical section only clones Option"
+                )]
                 let forget_milestones = self
                     .member_milestones
                     .lock()
@@ -2910,6 +3005,10 @@ impl CommandRuntime {
     }
 
     fn sticky_retrying(&self, channel: u64) -> bool {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let tasks = self.tasks.lock().expect("command task scope");
         let state = tasks.sticky_waits.get(&channel);
         state.is_some_and(|state| state.retry.is_some())
@@ -2925,6 +3024,10 @@ impl CommandRuntime {
     }
 
     pub(crate) fn repost_sticky_later(&self, channel: u64, message: u64, wait: Duration) {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         self.repost_sticky_later_locked(&mut tasks, channel, message, wait);
     }
@@ -2956,6 +3059,10 @@ impl CommandRuntime {
                 turn = Some(next_try);
             }
             let (message, _running) = {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "command task scope critical section performs only infallible task-state updates"
+                )]
                 let mut tasks = runtime.tasks.lock().expect("command task scope");
                 let Some(state) = tasks.sticky_waits.get_mut(&channel) else {
                     return;
@@ -3023,6 +3130,10 @@ impl CommandRuntime {
 
         let next_look = debounce.max(POST_TIMEOUT);
         let _running = {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
             let mut tasks = self.tasks.lock().expect("command task scope");
             let state = tasks.sticky_waits.entry(channel).or_default();
             state.start_repost(&self.tasks, channel)
@@ -3070,6 +3181,10 @@ impl CommandRuntime {
         let retry = rate_limited || matches!(&posted, Err(failed) if failed.had_no_turn());
         let unwanted = matches!(&posted, Err(failed) if failed.was_unwanted());
         let already_audited = {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
             let mut tasks = self.tasks.lock().expect("command task scope");
             let state = tasks.sticky_waits.get_mut(&channel);
             state.is_some_and(|state| {
@@ -3114,6 +3229,10 @@ impl CommandRuntime {
                     armed: true,
                 };
                 let settlement = {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "command task scope critical section performs only infallible task-state updates"
+                    )]
                     let mut tasks = self.tasks.lock().expect("command task scope");
                     if tasks.stopped {
                         guard.armed = false;
@@ -3127,6 +3246,10 @@ impl CommandRuntime {
                             .finish_sticky_post(&channel_id, &post, grant.previous_message_id)
                             .await;
                         {
+                            #[expect(
+                                clippy::expect_used,
+                                reason = "command task scope critical section performs only infallible task-state updates"
+                            )]
                             let mut tasks = runtime.tasks.lock().expect("command task scope");
                             if tasks
                                 .sticky_last_posts
@@ -3229,6 +3352,10 @@ impl CommandRuntime {
             }
         };
         {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
             let mut tasks = self.tasks.lock().expect("command task scope");
             let state = tasks.sticky_waits.get(&channel);
             // The claim is released before the audit completes. A later answer or
@@ -3478,7 +3605,15 @@ impl CommandRuntime {
                 previous_message_id,
             }) => {
                 {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "interaction channel_id was validated as a numeric snowflake"
+                    )]
                     let channel = channel_id.parse::<u64>().expect("interaction channel id");
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "command task scope critical section performs only infallible task-state updates"
+                    )]
                     let mut tasks = self.tasks.lock().expect("command task scope");
                     if let Some(state) = tasks.sticky_waits.get_mut(&channel) {
                         state.cancel_rate_limit();
@@ -4068,6 +4203,10 @@ impl CommandRuntime {
         let Some(runtime) = self.weak_self.upgrade() else {
             return;
         };
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped {
             return;
@@ -4114,6 +4253,10 @@ impl CommandRuntime {
         channel_id: &str,
     ) -> Result<(), sqlx::Error> {
         let post = channel_id.parse::<u64>().ok().and_then(|channel| {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
             let tasks = self.tasks.lock().expect("command task scope");
             tasks.sticky_last_posts.get(&channel).cloned()
         });

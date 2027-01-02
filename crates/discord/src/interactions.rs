@@ -724,20 +724,30 @@ impl InteractionRuntime {
     /// ordered announcements bit from this instead of the poller snapshot.
     /// No process-global installation; production runtimes never set it.
     pub fn set_live_settings(&self, live: two_bot_core::settings::LiveSettings) {
-        *self
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical section only replaces an Option<LiveSettings>"
+        )]
+        let mut slot = self
             .live_override
             .lock()
-            .expect("interaction live override") = Some(live);
+            .expect("interaction live override");
+        *slot = Some(live);
     }
 
     /// Installed per-instance live source, if any. Gateway reception reads
     /// the poller snapshot when this is `None`, so production behavior is
     /// unchanged.
     pub fn live_settings_override(&self) -> Option<two_bot_core::settings::LiveSettings> {
-        self.live_override
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical section only clones an Option<LiveSettings>"
+        )]
+        let slot = self
+            .live_override
             .lock()
-            .expect("interaction live override")
-            .clone()
+            .expect("interaction live override");
+        slot.clone()
     }
 
     /// Current application pin (0 = unpinned). READY callers check this before

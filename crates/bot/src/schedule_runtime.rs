@@ -450,8 +450,7 @@ pub(crate) async fn schedule_list(
                 {
                     lines.push(overflow);
                 }
-                if matches!(total_opt, Some(total) if total > SCHEDULE_LIST_CAP) {
-                    let total = total_opt.expect("guarded by the known-overflow match above");
+                if let Some(total) = total_opt.filter(|total| *total > SCHEDULE_LIST_CAP) {
                     let first_pages = schedule_list_first_pages(&lines, true);
                     let first_total = first_pages.len() as i64;
                     if page > first_total {

@@ -777,7 +777,13 @@ impl RoomPersistence for PgRoomStore {
 /// two-bot 30 s cooldown silently kept members who rejoined the creator in
 /// the lobby.
 fn temp_voice_admission() -> CreateAdmissionConfig {
-    CreateAdmissionConfig::new(1, 40, 0).expect("temp-voice admission limits are in range")
+    #[expect(
+        clippy::expect_used,
+        reason = "hardcoded temp-voice admission limits (1, 40, 0) are always in range"
+    )]
+    let config =
+        CreateAdmissionConfig::new(1, 40, 0).expect("temp-voice admission limits are in range");
+    config
 }
 
 /// Boot-time temp-voice create-admission keys: cold-class settings resolved
@@ -817,7 +823,13 @@ pub fn configured_admission(env: impl Fn(&str) -> Option<String>) -> CreateAdmis
         MIN_CREATE_COOLDOWN_SECS,
         MAX_CREATE_COOLDOWN_SECS,
     );
-    CreateAdmissionConfig::new(user, guild, cooldown).expect("admission knobs validated per knob")
+    #[expect(
+        clippy::expect_used,
+        reason = "user, guild, and cooldown knobs were each validated against bounds above"
+    )]
+    let config = CreateAdmissionConfig::new(user, guild, cooldown)
+        .expect("admission knobs validated per knob");
+    config
 }
 
 /// One admission knob: blank counts as unset (silent), anything else must
@@ -2601,12 +2613,16 @@ impl LiveGuild {
                     return false;
                 };
                 if !can_manage_room(Some(permissions)) {
-                    *observed.lock().expect("voice guard lock") =
-                        Some(LifecycleFailure::MissingPermission {
-                            write,
-                            channel_id: *channel_id,
-                            findings: write_permission_findings(&state, live.guild_id, *channel_id),
-                        });
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "voice guard critical section only stores Option<LifecycleFailure>"
+                    )]
+                    let mut guard = observed.lock().expect("voice guard lock");
+                    *guard = Some(LifecycleFailure::MissingPermission {
+                        write,
+                        channel_id: *channel_id,
+                        findings: write_permission_findings(&state, live.guild_id, *channel_id),
+                    });
                     return false;
                 }
             }
@@ -4641,6 +4657,10 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
 
     fn owner_action_failed(&mut self, action: QueuedAction, reason: &str, now_ms: u64) {
         if action.attempts.saturating_add(1) >= QUEUE_MAX_ATTEMPTS {
+            #[expect(
+                clippy::expect_used,
+                reason = "ownership queue entries always carry a channel_id"
+            )]
             let channel = action.action.channel_id().expect("ownership channel");
             self.ownership_queued.remove(&channel);
             self.ownership_repairs
@@ -4682,10 +4702,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     return Err(RoomHttpError::AccessDenied);
                 }
                 let grant_owed = {
-                    self.grants_owed
-                        .lock()
-                        .expect("grant-owed marker")
-                        .contains(&channel_id)
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "grants_owed critical section only queries HashSet membership"
+                    )]
+                    let markers = self.grants_owed.lock().expect("grant-owed marker");
+                    markers.contains(&channel_id)
                 };
                 if grant_owed {
                     return Err(RoomHttpError::AccessDenied);
@@ -4726,10 +4748,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             (overwrites, changed, current.to_vec(), live.generation)
         };
         if !changed {
-            self.grants_owed
-                .lock()
-                .expect("grant-owed marker")
-                .remove(&channel_id);
+            #[expect(
+                clippy::expect_used,
+                reason = "grants_owed critical section only removes a channel ID"
+            )]
+            let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+            markers.remove(&channel_id);
             return Ok(());
         }
         match write_owner_overwrite_delta(
@@ -4789,10 +4813,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 return Err(error);
             }
         }
-        self.grants_owed
-            .lock()
-            .expect("grant-owed marker")
-            .remove(&channel_id);
+        #[expect(
+            clippy::expect_used,
+            reason = "grants_owed critical section only removes a channel ID"
+        )]
+        let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+        markers.remove(&channel_id);
         Ok(())
     }
 
@@ -4814,10 +4840,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 })
             });
         if !granted {
-            self.grants_owed
-                .lock()
-                .expect("grant-owed marker")
-                .insert(channel_id);
+            #[expect(
+                clippy::expect_used,
+                reason = "grants_owed critical section only inserts a channel ID"
+            )]
+            let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+            markers.insert(channel_id);
         }
     }
 
@@ -6558,10 +6586,13 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 let Some(room) = self.rooms.get(&channel_id).cloned() else {
                     self.ownership_queued.remove(&channel_id);
                     self.ownership_repairs.remove(&channel_id);
-                    self.grants_owed
-                        .lock()
-                        .expect("grant-owed marker")
-                        .remove(&channel_id);
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "grants_owed critical section only removes a channel ID"
+                    )]
+                    let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+                    markers.remove(&channel_id);
+                    drop(markers);
                     self.notify_ownership_commit(channel_id, OwnershipCommit::Pending);
                     self.queue.mark_succeeded(&action);
                     return true;
@@ -6583,10 +6614,13 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         } else if error == StoreError::Conflict {
                             self.ownership_queued.remove(&channel_id);
                             self.ownership_repairs.remove(&channel_id);
-                            self.grants_owed
-                                .lock()
-                                .expect("grant-owed marker")
-                                .remove(&channel_id);
+                            #[expect(
+                                clippy::expect_used,
+                                reason = "grants_owed critical section only removes a channel ID"
+                            )]
+                            let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+                            markers.remove(&channel_id);
+                            drop(markers);
                             self.queue.mark_succeeded(&action);
                         } else {
                             self.owner_action_failed(
@@ -7289,12 +7323,16 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         guard: &GuardedWrite,
     ) {
         if error == RoomHttpError::Cancelled {
-            if let Some(failure) = guard
+            #[expect(
+                clippy::expect_used,
+                reason = "voice guard critical section only takes Option<LifecycleFailure>"
+            )]
+            let failure = guard
                 .permission_failure
                 .lock()
                 .expect("voice guard lock")
-                .take()
-            {
+                .take();
+            if let Some(failure) = failure {
                 self.queue.mark_succeeded(&action);
                 observe_voice_operation(
                     match write {
@@ -8230,9 +8268,12 @@ where
     }
 
     fn live_actor(&self, guild: Snowflake) -> Option<GuildActor> {
-        self.actors
-            .lock()
-            .expect("voice runtime lock")
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only clones an actor handle"
+        )]
+        let actors = self.actors.lock().expect("voice runtime lock");
+        actors
             .get(&guild)
             .filter(|actor| !actor.tx.is_closed())
             .cloned()
@@ -8243,10 +8284,12 @@ where
     /// lost reply from a known worker is a transient failure, never a cold
     /// cache. Only a guild with no entry at all is still warming up.
     fn has_actor(&self, guild: Snowflake) -> bool {
-        self.actors
-            .lock()
-            .expect("voice runtime lock")
-            .contains_key(&guild)
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only checks key membership"
+        )]
+        let actors = self.actors.lock().expect("voice runtime lock");
+        actors.contains_key(&guild)
     }
 
     /// Interaction member.permissions includes source-channel overwrites, so
@@ -8331,6 +8374,10 @@ where
         if !self.enabled {
             return None;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section performs only infallible map updates"
+        )]
         let mut actors = self.actors.lock().expect("voice runtime lock");
         if let Some(actor) = actors.get(&guild) {
             if !actor.tx.is_closed() {
@@ -8396,12 +8443,12 @@ where
 
     /// Guilds with a live actor (reconnect refresh iterates these).
     fn known_guilds(&self) -> Vec<Snowflake> {
-        self.actors
-            .lock()
-            .expect("voice runtime lock")
-            .keys()
-            .copied()
-            .collect()
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only copies guild keys"
+        )]
+        let actors = self.actors.lock().expect("voice runtime lock");
+        actors.keys().copied().collect()
     }
 
     /// Publish a complete snapshot, spawning the guild actor on first use.
@@ -8417,7 +8464,12 @@ where
     fn gateway_now_connected(&self) {
         self.gateway_connected.store(true, Ordering::Release);
         let now = tokio::time::Instant::now();
-        for actor in self.actors.lock().expect("voice runtime lock").values() {
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only notifies live handles"
+        )]
+        let actors = self.actors.lock().expect("voice runtime lock");
+        for actor in actors.values() {
             actor.live.gateway_connected(now);
         }
     }
@@ -8439,6 +8491,10 @@ where
         if !self.gateway_connected.load(Ordering::Acquire) {
             return;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only scans live ready flags"
+        )]
         let stuck: Vec<Snowflake> = self
             .actors
             .lock()
@@ -8812,12 +8868,16 @@ where
 
     /// Invalidate first: even an in-flight task cannot write after GuildDelete.
     pub fn remove_guild(&self, guild: Snowflake) {
-        if let Some(actor) = self
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only removes a guild handle"
+        )]
+        let removed = self
             .actors
             .lock()
             .expect("voice runtime lock")
-            .remove(&guild)
-        {
+            .remove(&guild);
+        if let Some(actor) = removed {
             actor.live.disconnect();
         }
         self.game_activity.clear_guild(guild);
@@ -8909,6 +8969,10 @@ where
         hash: &str,
         candidate: VoiceConfiguration,
     ) {
+        #[expect(
+            clippy::expect_used,
+            reason = "pending_imports critical section performs only infallible map updates"
+        )]
         let mut pending = self.pending_imports.lock().expect("voice runtime lock");
         let now = Instant::now();
         pending.retain(|_, entry| entry.expires_at > now);
@@ -8939,6 +9003,10 @@ where
         member_id: Snowflake,
         hash: &str,
     ) -> Option<VoiceConfiguration> {
+        #[expect(
+            clippy::expect_used,
+            reason = "pending_imports critical section performs only infallible map updates"
+        )]
         let mut pending = self.pending_imports.lock().expect("voice runtime lock");
         let now = Instant::now();
         pending.retain(|_, entry| entry.expires_at > now);
@@ -8950,10 +9018,12 @@ where
     /// Drop a preview without writing (Cancel). Missing entries are fine:
     /// Cancel is idempotent and also covers already-consumed previews.
     fn cancel_pending_import(&self, guild_id: Snowflake, member_id: Snowflake, hash: &str) {
-        self.pending_imports
-            .lock()
-            .expect("voice runtime lock")
-            .remove(&(guild_id, member_id, hash.to_owned()));
+        #[expect(
+            clippy::expect_used,
+            reason = "pending_imports critical section only removes a map entry"
+        )]
+        let mut pending = self.pending_imports.lock().expect("voice runtime lock");
+        pending.remove(&(guild_id, member_id, hash.to_owned()));
     }
 
     /// Hand an edited creator row to the guild worker (V9d `/textchannels`).
@@ -9024,6 +9094,10 @@ where
 
     pub fn disconnect(&self) {
         self.gateway_connected.store(false, Ordering::Release);
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only notifies disconnect"
+        )]
         let actors = self.actors.lock().expect("voice runtime lock");
         self.disconnect_locked(&actors);
     }
@@ -9061,10 +9135,15 @@ where
         &self,
         identities: two_bot_discord::command_identity::CommandIdentities,
     ) {
-        *self
+        #[expect(
+            clippy::expect_used,
+            reason = "command_identities critical section only replaces the CommandIdentities table"
+        )]
+        let mut slot = self
             .command_identities
             .write()
-            .expect("voice identity lock") = identities;
+            .expect("voice identity lock");
+        *slot = identities;
     }
 
     fn presence(&self, update: &twilight_model::gateway::payload::incoming::PresenceUpdate) {
@@ -9867,7 +9946,12 @@ impl<H: RoomWrites> StallShared<H> {
         let guild = worker.live.guild_id;
         let (urgent, deferred) = worker.queue.pending_counts(guild);
         let oldest_enqueued_at = worker.queue.oldest_pending_at(guild);
-        *self.state.lock().expect("stall snapshot lock") = StallState {
+        #[expect(
+            clippy::expect_used,
+            reason = "stall snapshot critical section only replaces StallState"
+        )]
+        let mut state = self.state.lock().expect("stall snapshot lock");
+        *state = StallState {
             last_progress,
             urgent,
             deferred,
@@ -9896,6 +9980,10 @@ impl<H: RoomWrites> StallShared<H> {
             (live.ready, live.not_ready_since)
         };
         let snap = {
+            #[expect(
+                clippy::expect_used,
+                reason = "stall snapshot critical section only reads StallState"
+            )]
             let state = self.state.lock().expect("stall snapshot lock");
             if self.retired.load(Ordering::Relaxed) {
                 return;
@@ -15528,6 +15616,10 @@ impl ResponderAdmission {
         received: tokio::time::Instant,
     ) {
         let place = {
+            #[expect(
+                clippy::expect_used,
+                reason = "last refusal critical section only updates an Instant"
+            )]
             let mut last = self.last_refused.lock().expect("last refusal lock");
             last.voice = Some(tokio::time::Instant::now());
             Arc::clone(&self.busy).try_acquire_owned()
@@ -15551,8 +15643,12 @@ impl ResponderAdmission {
         interaction: &Interaction,
         received: tokio::time::Instant,
     ) {
-        self.last_refused.lock().expect("last refusal lock").lobby =
-            Some(tokio::time::Instant::now());
+        #[expect(
+            clippy::expect_used,
+            reason = "last refusal critical section only updates an Instant"
+        )]
+        let mut last = self.last_refused.lock().expect("last refusal lock");
+        last.lobby = Some(tokio::time::Instant::now());
         let Ok(waiting) = Arc::clone(&self.lobby_refused).try_acquire_owned() else {
             self.drop_refused(interaction, "lobby_dropped");
             return;
@@ -15578,6 +15674,10 @@ impl ResponderAdmission {
         loop {
             {
                 // Held while taking a place, so a voice control refused meanwhile goes first.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "last refusal critical section only reads timestamps"
+                )]
                 let last = self.last_refused.lock().expect("last refusal lock");
                 let quiet = |at: Option<tokio::time::Instant>| {
                     at.is_none_or(|at| at.elapsed() >= LOBBY_BUSY_YIELD)
@@ -15789,11 +15889,20 @@ where
                 inventory.as_ref(),
                 &names,
                 move |response| async move {
-                    *writer.lock().unwrap() = Some(response);
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "voice response capture slot only stores Option<InteractionResponse>"
+                    )]
+                    let mut slot = writer.lock().expect("voice response slot");
+                    *slot = Some(response);
                 },
             )
             .await;
-            let response = answered.lock().unwrap().take();
+            #[expect(
+                clippy::expect_used,
+                reason = "voice response capture slot only takes Option<InteractionResponse>"
+            )]
+            let response = answered.lock().expect("voice response slot").take();
             if let Some(response) = response {
                 if let Err(error) = replies.respond(interaction, response).await {
                     record_failure("voice_delivery");
@@ -15907,11 +16016,20 @@ where
             invite_code,
             inventory,
             move |response| async move {
-                *writer.lock().unwrap() = Some(response);
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice response capture slot only stores Option<InteractionResponse>"
+                )]
+                let mut slot = writer.lock().expect("voice response slot");
+                *slot = Some(response);
             },
         )
         .await;
-        let mut slot = answered.lock().unwrap();
+        #[expect(
+            clippy::expect_used,
+            reason = "voice response capture slot only takes Option<InteractionResponse>"
+        )]
+        let mut slot = answered.lock().expect("voice response slot");
         slot.take()
     }
 }

@@ -1,7 +1,6 @@
 //! Finds servers that have purgeable data and no queued purge (#3534).
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 
 use sqlx::PgPool;
 
@@ -54,7 +53,8 @@ fn query(raw_captures: bool) -> String {
                  ) SELECT guild::text FROM held WHERE guild IS NOT NULL)"
             )
         };
-        write!(held, " UNION ALL {servers}").expect("a String takes every write");
+        held.push_str(" UNION ALL ");
+        held.push_str(&servers);
     }
     format!(
         "SELECT DISTINCT guild_id FROM ({held}) AS held WHERE NOT EXISTS (
