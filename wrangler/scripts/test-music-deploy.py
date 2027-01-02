@@ -915,8 +915,14 @@ class MusicDeployTest(unittest.TestCase):
                 with self.subTest(settings=unsafe), mock.patch.object(music, "_open", settings(explicit_null, unsafe)), self.assertRaises(music.Refused):
                     music.verify_followups("staging", SHA, "music staging run 42")
 
-    def test_observability_requires_logs_traces_and_query_redaction(self):
-        valid = {
+    def test_observability_requires_logs_traces_and_query_redaction(self) -> None:
+        from collections.abc import Callable
+        from typing import cast
+
+        verify_obs = cast(Callable[[str], None], music.verify_worker_observability)
+        refused_cls = cast(type[BaseException], music.Refused)
+        run_main = cast(Callable[[list[str]], int], music.main)
+        valid: dict[str, object] = {
             "enabled": True,
             "redact_query_string": True,
             "head_sampling_rate": 1,
@@ -925,21 +931,22 @@ class MusicDeployTest(unittest.TestCase):
         }
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
 
-        def answer(payload, raw=None):
-            def open_settings(request):
+        def answer(payload: object, raw: bytes | None = None) -> Callable[[urllib.request.Request], io.BytesIO]:
+            def open_settings(_request: urllib.request.Request) -> io.BytesIO:
                 return io.BytesIO(raw if raw is not None else json.dumps(payload).encode())
             return open_settings
 
         with mock.patch.dict("os.environ", env):
+            valid_cases: list[dict[str, object]] = [
+                valid,
+                valid | {"head_sampling_rate": 1.0, "issues": {"enabled": True}},
+            ]
             for worker in ("two-bot-next-production", "two-music-production"):
-                for obs in (
-                    valid,
-                    valid | {"head_sampling_rate": 1.0, "issues": {"enabled": True}},
-                ):
+                for obs in valid_cases:
                     with mock.patch.object(music, "_open", answer({"success": True, "result": {"observability": obs}})):
-                        music.verify_worker_observability(worker)
+                        verify_obs(worker)
 
-            for unsafe in (
+            unsafe_results: list[dict[str, object]] = [
                 {},
                 {"observability": None},
                 {"observability": valid | {"enabled": False}},
@@ -952,24 +959,25 @@ class MusicDeployTest(unittest.TestCase):
                 {"observability": valid | {"traces": {"enabled": False, "head_sampling_rate": 0.1}}},
                 {"observability": valid | {"traces": {"enabled": True, "head_sampling_rate": 0}}},
                 {"observability": valid | {"traces": {"enabled": True, "head_sampling_rate": 0.5}}},
-            ):
+            ]
+            for unsafe in unsafe_results:
                 with self.subTest(result=unsafe), mock.patch.object(music, "_open", answer({"success": True, "result": unsafe})):
-                    with self.assertRaises(music.Refused):
-                        music.verify_worker_observability("two-music-production")
+                    with self.assertRaises(refused_cls):
+                        verify_obs("two-music-production")
 
             with mock.patch.object(music, "_open", answer({"success": False, "result": {"observability": valid}})):
-                self.assertRaises(music.Refused, music.verify_worker_observability, "two-bot-next-production")
+                self.assertRaises(refused_cls, verify_obs, "two-bot-next-production")
             with mock.patch.object(music, "_open", answer({"success": True, "errors": [{"code": 1}], "result": {"observability": valid}})):
-                self.assertRaises(music.Refused, music.verify_worker_observability, "two-bot-next-production")
+                self.assertRaises(refused_cls, verify_obs, "two-bot-next-production")
             with mock.patch.object(music, "_open", answer(None, raw=b" " * 65537)):
-                self.assertRaises(music.Refused, music.verify_worker_observability, "two-bot-next-production")
-            self.assertRaises(music.Refused, music.verify_worker_observability, "two-bot-next-staging")
+                self.assertRaises(refused_cls, verify_obs, "two-bot-next-production")
+            self.assertRaises(refused_cls, verify_obs, "two-bot-next-staging")
 
             with mock.patch.object(music, "verify_worker_observability") as verify:
-                self.assertEqual(music.main(["observability", "--worker", "two-bot-next-production"]), 0)
+                self.assertEqual(run_main(["observability", "--worker", "two-bot-next-production"]), 0)
                 verify.assert_called_once_with("two-bot-next-production")
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                music.main(["observability", "--worker", "other"])
+                run_main(["observability", "--worker", "other"])
 
     def test_production_config_limits_playback_to_one_player(self):
         config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())

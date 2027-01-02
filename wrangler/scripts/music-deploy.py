@@ -47,9 +47,11 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException, IncompleteRead
 from pathlib import Path
+from typing import Protocol, cast
 
 CONFIG = "music.wrangler.toml"
 FOLLOWUPS_CONFIG = "music-followups.wrangler.toml"
@@ -724,8 +726,12 @@ def verify_followups(env: str, sha: str, message: str) -> None:
     print(f"{env} Discord delivery serves {live.get('id')} tagged {sha} with telemetry disabled")
 
 
-OBSERVED_WORKERS = ("two-bot-next-production", "two-music-production")
-EXPECTED_OBSERVABILITY = {
+class _Readable(Protocol):
+    def read(self, size: int = -1) -> bytes: ...
+
+
+OBSERVED_WORKERS: tuple[str, str] = ("two-bot-next-production", "two-music-production")
+EXPECTED_OBSERVABILITY: dict[str, object] = {
     "enabled": True,
     "redact_query_string": True,
     "head_sampling_rate": 1,
@@ -735,14 +741,15 @@ EXPECTED_OBSERVABILITY = {
 
 
 def require_enabled_observability(observability: object, worker: str) -> None:
-    def check(actual: object, expected: dict, prefix: str) -> None:
+    def check(actual: object, expected: dict[str, object], prefix: str) -> None:
         if not isinstance(actual, dict):
             raise Refused(f"{worker} observability readback is missing {prefix or 'settings'}")
+        actual_dict = cast(dict[object, object], actual)
         for key, want in expected.items():
             field = f"{prefix}.{key}" if prefix else key
-            got = actual.get(key)
+            got = actual_dict.get(key)
             if isinstance(want, dict):
-                check(got, want, field)
+                check(got, cast(dict[str, object], want), field)
             elif isinstance(want, bool):
                 if got is not want:
                     raise Refused(f"{worker} observability {field} must be {want!r}")
@@ -756,20 +763,24 @@ def verify_worker_observability(worker: str) -> None:
     if worker not in OBSERVED_WORKERS:
         raise Refused(f"unsupported observability readback worker: {worker}")
     try:
-        with _response(cloudflare_request(f"/workers/scripts/{worker}/script-settings")) as response:
+        with cast(AbstractContextManager[_Readable], _response(cloudflare_request(f"/workers/scripts/{worker}/script-settings"))) as response:
             body = response.read(65537)
             if len(body) > 65536:
                 raise Refused(f"{worker} script settings exceed the readback limit")
-            payload = json.loads(body)
+            payload = cast(object, json.loads(body))
     except (OSError, ValueError, RecursionError, HTTPException) as error:
         raise Refused(f"could not read {worker} script settings") from error
-    result = payload.get("result") if isinstance(payload, dict) else None
-    if (not isinstance(payload, dict) or payload.get("success") is not True
-            or payload.get("errors") not in (None, []) or not isinstance(result, dict)):
+    if not isinstance(payload, dict):
         raise Refused(f"could not verify {worker} script settings")
-    if "observability" not in result:
+    payload_dict = cast(dict[str, object], payload)
+    result = payload_dict.get("result")
+    if (payload_dict.get("success") is not True
+            or payload_dict.get("errors") not in (None, []) or not isinstance(result, dict)):
+        raise Refused(f"could not verify {worker} script settings")
+    result_dict = cast(dict[str, object], result)
+    if "observability" not in result_dict:
         raise Refused(f"{worker} observability readback is missing")
-    require_enabled_observability(result.get("observability"), worker)
+    require_enabled_observability(result_dict.get("observability"), worker)
     print(f"{worker} observability readback verified: logs=1 invocation_logs=true traces=0.1 redact_query_string=true")
 
 
@@ -834,8 +845,8 @@ def main(argv: list[str]) -> int:
                         help="qualify: the largest production pool tolerated; staging arms only identities above it")
     args = parser.parse_args(argv)
     try:
-        if args.check == "observability":
-            verify_worker_observability(args.worker)
+        if cast(str, args.check) == "observability":
+            verify_worker_observability(cast(str, args.worker))
             return 0
         if args.check == "qualify":
             if committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production") > args.production_holds:
