@@ -885,9 +885,26 @@ async fn a_timed_out_role_menu_save_counts_once_and_replays() {
     let mock = role_menu_mock().await;
     let origin = mock.origin();
     let setup_origin = origin.clone();
+    // TestDatabase defaults to a 5 s statement_timeout, which races
+    // CHECKPOINT_IO_MAX (5 s) under CI load and can fail the save as a DB error
+    // instead of a checkpoint timeout. Match production's 15 s statement_timeout.
+    let role_pool_slot = Arc::new(std::sync::Mutex::new(None));
+    let role_pool_setup = Arc::clone(&role_pool_slot);
     let mut fixture =
         Fixture::start_with_runtime(vec![role_menu_reaction(2, ROLE_EMOJI)], move |pool| {
-            Some(role_menu_runtime(pool, &setup_origin))
+            let role_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        sqlx::query("SET statement_timeout = '15000ms'")
+                            .execute(conn)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect_lazy_with(pool.connect_options().as_ref().clone());
+            *role_pool_setup.lock().expect("role pool slot") = Some(role_pool.clone());
+            Some(role_menu_runtime(&role_pool, &setup_origin))
         })
         .await;
     fixture.identified().await;
@@ -911,6 +928,10 @@ async fn a_timed_out_role_menu_save_counts_once_and_replays() {
     assert_eq!(checkpoint_failures(), [pre_commit + 1, commit]);
     assert_eq!(fixture.sequence().await, Some(1));
     lock.rollback().await.expect("release lock");
+    let role_pool = role_pool_slot.lock().expect("role pool slot").take();
+    if let Some(role_pool) = role_pool {
+        role_pool.close().await;
+    }
     assert_eq!(
         role_menu_audits(fixture.db.pool()).await,
         Vec::<String>::new()

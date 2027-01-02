@@ -305,7 +305,9 @@ async fn answer_that_gets_the_slot_late(kind: &str) {
         let held = slot.admission().admit().await.unwrap();
         let free = async {
             tokio::time::sleep(Duration::from_millis(2300)).await;
-            held.complete(None).await.unwrap();
+            held.finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .unwrap();
         };
         let answer = runtime.handle_acknowledged(&interaction, RECEIPT_AT);
         let (answered, ()) = tokio::join!(answer, free);

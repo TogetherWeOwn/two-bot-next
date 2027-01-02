@@ -40,7 +40,10 @@ async fn refused(cases: Vec<(&str, ScriptedResponse)>) {
         let executor =
             ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
                 .expect("loopback executor");
-        match executor.create_ticket_channel(&request()).await {
+        match executor
+            .create_ticket_channel(&request(), two_bot_discord::LanePolicy::FailFast)
+            .await
+        {
             Ok(_) => violations.push(format!("{name}: unproven receipt accepted")),
             Err(error) => {
                 if error.is_safe_pre_mutation() {
@@ -73,7 +76,10 @@ async fn full_private_receipt_keeps_one_create_and_the_requested_permission_cont
     let executor = ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
         .expect("loopback executor");
     assert_eq!(
-        executor.create_ticket_channel(&request()).await.unwrap(),
+        executor
+            .create_ticket_channel(&request(), two_bot_discord::LanePolicy::FailFast)
+            .await
+            .unwrap(),
         "600"
     );
     let requests = mock.requests();
@@ -236,7 +242,9 @@ async fn incomplete_receipt_can_succeed_only_after_one_matching_private_fetch() 
     .await;
     let executor = ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
         .expect("loopback executor");
-    let result = executor.create_ticket_channel(&request()).await;
+    let result = executor
+        .create_ticket_channel(&request(), two_bot_discord::LanePolicy::FailFast)
+        .await;
     let requests = mock.requests();
     let corroborated = requests.len() == 2
         && requests[1].method == "GET"
@@ -275,7 +283,9 @@ async fn a_matching_fetch_cannot_launder_a_contradictory_create_receipt() {
     .await;
     let executor = ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
         .expect("loopback executor");
-    let result = executor.create_ticket_channel(&request()).await;
+    let result = executor
+        .create_ticket_channel(&request(), two_bot_discord::LanePolicy::FailFast)
+        .await;
     let refused_as_uncertain = result.is_err_and(|error| !error.is_safe_pre_mutation());
     assert_eq!(
         mock.requests()

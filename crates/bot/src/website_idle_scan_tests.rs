@@ -423,4 +423,125 @@ async fn a_change_during_a_scan_makes_the_next_tick_scan_again() {
     db.close().await.unwrap();
 }
 
+fn member_add_event(guild: &str, id: &str, roles: &[&str]) -> Event {
+    Event::MemberAdd(Box::new(
+        serde_json::from_value(json!({
+            "guild_id": guild,
+            "user": {"id": id, "username": "member", "discriminator": "0", "bot": false},
+            "roles": roles,
+            "deaf": false,
+            "mute": false,
+            "flags": 0,
+            "pending": false,
+            "joined_at": "2026-09-28T00:00:00.000000+00:00"
+        }))
+        .unwrap(),
+    ))
+}
+
+fn member_update_event(guild: &str, id: &str, roles: &[&str]) -> Event {
+    Event::MemberUpdate(Box::new(
+        serde_json::from_value(json!({
+            "guild_id": guild,
+            "user": {"id": id, "username": "member", "discriminator": "0", "bot": false},
+            "roles": roles,
+            "pending": false,
+            "joined_at": "2026-09-28T00:00:00.000000+00:00"
+        }))
+        .unwrap(),
+    ))
+}
+
+fn member_remove_event(guild: &str, id: &str) -> Event {
+    Event::MemberRemove(
+        serde_json::from_value(json!({
+            "guild_id": guild,
+            "user": {"id": id, "username": "member", "discriminator": "0"}
+        }))
+        .unwrap(),
+    )
+}
+
+/// A scan taken while Discord's REST member list still lags behind a member
+/// add, update or remove must not be reused as current until REST catches up.
+#[tokio::test]
+async fn a_scan_lagging_behind_a_member_event_is_not_reused() {
+    let Some(db) = database().await else { return };
+    let truth = truth();
+    let mock = discord(&truth).await;
+    let rest = rest(&mock);
+    let lane = ObservationLane::default();
+    let minute = Duration::from_secs(60);
+
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    let humans = count(&db).await;
+    assert_eq!(scans(&mock), 1);
+
+    // Foreign guild event is ignored and keeps reuse intact.
+    lane.watch
+        .observe(&member_add_event("3333", "999", &[]), GUILD);
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 1);
+
+    // MemberAdd lags: scan is not reused even immediately or after a minute.
+    lane.watch
+        .observe(&member_add_event(GUILD, "100", &["11"]), GUILD);
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 2);
+    assert_eq!(count(&db).await, humans);
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 3, "lagged add scan is not reused immediately");
+    truth.lock().unwrap().push((100, false, vec!["11"]));
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 4);
+    assert_eq!(count(&db).await, humans + 1);
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 4, "settled add restores reuse");
+
+    // MemberUpdate lags: stale role set is not reused; role order does not matter.
+    lane.watch
+        .observe(&member_update_event(GUILD, "100", &["12", "11"]), GUILD);
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 5);
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 6, "lagged role update scan is not reused");
+    truth
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|member| member.0 == 100)
+        .unwrap()
+        .2 = vec!["11", "12"];
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 7);
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 7, "settled role update restores reuse");
+
+    // MemberRemove lags: scan still listing the departed member is not reused.
+    lane.watch.observe(&member_remove_event(GUILD, "3"), GUILD);
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 8);
+    assert_eq!(count(&db).await, humans + 1);
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 9, "lagged remove scan is not reused");
+    truth.lock().unwrap().retain(|member| member.0 != 3);
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 10);
+    assert_eq!(count(&db).await, humans);
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 10, "settled remove restores reuse");
+
+    mock.shutdown().await;
+    db.close().await.unwrap();
+}
+
 const _: () = assert!(24 * 60 * 60 / ROSTER_RECONCILE_INTERVAL.as_secs() <= 96);

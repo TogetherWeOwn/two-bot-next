@@ -29,6 +29,7 @@ function guild(t: TestContext, token?: string) {
       } },
       getAlarm: async () => alarm,
       setAlarm: async (at: number) => { alarm = at; },
+      deleteAlarm: async () => { alarm = null; },
     },
     id: { equals: (other: string) => other === GUILD },
     waitUntil: (promise: Promise<unknown>) => background.push(promise),

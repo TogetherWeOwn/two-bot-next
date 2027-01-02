@@ -42,6 +42,7 @@ function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:"), 
     } },
     getAlarm: async () => state.alarm,
     setAlarm: async (at: number) => { state.alarm = at; },
+    deleteAlarm: async () => { state.alarm = null; },
   };
   const env = {
     MUSIC_POOL_SIZE: "2", MUSIC_GUILD_ID: GUILD, MUSIC_BOT_TOKEN_1: "token-one", MUSIC_BOT_APP_1: BOT,
@@ -526,11 +527,67 @@ test("a card is recorded before its create, deleted by its verified ID when the 
   await drain();
   assert.ok(calls.every((call) => call.auth === "Bot token-one"));
   assert.deepEqual(cards(), []);
-  const count = calls.length;
-  time.now = state.alarm!;
-  await fire();
-  assert.equal(calls.length, count);
   assert.equal(state.alarm, null);
+});
+
+test("retiring a card clears its pre-claimed retry alarm, or re-arms to the next pending work", async (t) => {
+  // 1. Only card retired with nothing else pending: alarm is cancelled immediately.
+  {
+    const { fire, cards, state, ended, drain } = setup(t, discord((call) => (history(call) ? Response.json([]) : undefined)));
+    await ended(null);
+    await fire();
+    assert.equal(cards().length, 1);
+    await drain();
+    assert.deepEqual(cards(), []);
+    assert.equal(state.alarm, null);
+  }
+  // 2. One card retired while another card is due later than the pre-claimed retry: alarm moves forward.
+  {
+    const db = new DatabaseSync(":memory:");
+    const { music, fire, cards, state, time } = setup(t, discord((call) => (history(call) ? Response.json([]) : undefined)), db);
+    await music.lease(GUILD, CHANNEL);
+    await music.cardBegin(1, 1, MARKER);
+    await music.cardSettled(1, 1, MARKER, null);
+    await music.cardBegin(1, 1, NEWER);
+    await music.release(1, 1);
+    const later = time.now + SETTLED_MS;
+    // Mark MARKER ready for retirement on this alarm while NEWER is deferred beyond the 2-minute pre-claim.
+    db.prepare("UPDATE cards SET proofs = 1, due = ? WHERE marker = ?").run(time.now, MARKER);
+    db.prepare("UPDATE cards SET due = ? WHERE marker = ?").run(later, NEWER);
+    await fire();
+    assert.deepEqual(cards().map((row) => row.marker), [NEWER]);
+    assert.equal(state.alarm, later);
+  }
+  // 3. Last card retired while a scrobbler outbox item is queued later: scrobbler alarm is preserved.
+  {
+    const db = new DatabaseSync(":memory:");
+    const { fire, cards, state, time, ended } = setup(t, discord((call) => (history(call) ? Response.json([]) : undefined)),
+      db, { LISTENBRAINZ_TOKEN: "fixture-token" });
+    await ended(null);
+    const scrobbleDue = time.now + 10 * MINUTE;
+    db.prepare("INSERT INTO scrobble_outbox (play_uuid, queued_at, payload) VALUES (?, ?, ?)")
+      .run("10000000-0000-4000-8000-000000000099", time.now, "{}");
+    db.prepare("UPDATE scrobble_retry SET due = ? WHERE id = 1").run(scrobbleDue);
+    db.prepare("UPDATE cards SET proofs = 1, due = ? WHERE marker = ?").run(time.now, MARKER);
+    await fire();
+    assert.deepEqual(cards(), []);
+    assert.equal(state.alarm, scrobbleDue);
+  }
+  // 4. Last card retired while a scrobbler outbox item is queued earlier than the pre-claimed retry: scrobbler alarm is kept.
+  {
+    const db = new DatabaseSync(":memory:");
+    const { fire, cards, state, time, ended } = setup(t, discord((call) => (history(call) ? Response.json([]) : undefined)),
+      db, { LISTENBRAINZ_TOKEN: "fixture-token" });
+    await ended(null);
+    const scrobbleDue = time.now + 30_000;
+    db.prepare("INSERT INTO scrobble_outbox (play_uuid, queued_at, payload) VALUES (?, ?, ?)")
+      .run("10000000-0000-4000-8000-000000000098", time.now, "{}");
+    db.prepare("UPDATE scrobble_retry SET due = ? WHERE id = 1").run(scrobbleDue);
+    db.prepare("UPDATE cards SET proofs = 1, due = ? WHERE marker = ?").run(time.now, MARKER);
+    await fire();
+    assert.deepEqual(cards(), []);
+    assert.equal(state.alarm, scrobbleDue);
+  }
 });
 
 test("a reported ID that is missing or not this card is never deleted; the card is found by marker instead", async (t) => {
@@ -593,8 +650,6 @@ test("an ambiguous create is scanned in pages and retired only after it settles 
   assert.ok(calls.filter(history).at(-1)!.path.endsWith(`after=${last}`));
   // A first empty scan cannot prove absence: Discord may still finish the create.
   assert.deepEqual(cards().map((row) => row.state), ["unresolved"]);
-  time.now = state.alarm!;
-  await fire();
   assert.equal(state.alarm, started + SETTLED_MS);
   time.now = started + SETTLED_MS;
   await fire();
@@ -771,7 +826,7 @@ test("the settle window follows the latest begin of a create retried late in a s
   assert.equal(await music.cardBegin(1, 1, MARKER), true);
   const begun = time.now;
   await music.release(1, 1);
-  await drain(2);
+  await fire();
   assert.deepEqual(cards().map((row) => row.state), ["unresolved"]);
   assert.equal(state.alarm, begun + SETTLED_MS);
   await drain();
@@ -840,8 +895,9 @@ test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes 
   await fire();
   assert.deepEqual(deletes(calls), [ID]);
   assert.deepEqual(cards().map((row) => [row.failures, row.due]), [[1, first + 30_000 + 10 * MINUTE]]);
+  assert.equal(state.alarm, first + 30_000 + 10 * MINUTE);
   music = make();
-  time.now = state.alarm!;
+  time.now = first + 2 * MINUTE;
   const count = calls.length;
   await fire();
   assert.equal(calls.length, count);

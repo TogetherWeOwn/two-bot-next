@@ -107,12 +107,8 @@ impl ChannelModerationStore {
                 "only Postgres is supported".to_owned(),
             ));
         }
-        crate::database_url::validate(url)
+        let mut options = crate::database_tls::connect_options(url, tls)
             .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
-        crate::database_tls::enforce(url, tls)
-            .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
-        let mut options =
-            crate::database_tls::apply(crate::database_url::connect_options(url)?, tls);
         options = options.options([("statement_timeout", format!("{}ms", STATEMENT_TIMEOUT_MS))]);
         let pool = PgPoolOptions::new()
             .max_connections(pool_max)

@@ -75,18 +75,28 @@ async fn shared_executor_defer_role_delta_and_edit_are_not_broadcasts() {
     )
     .await;
     let exec = executor(&mock);
-    exec.answer_interaction(33, "mock-callback", &defer_ephemeral())
-        .await
-        .unwrap();
+    exec.answer_interaction(
+        33,
+        "mock-callback",
+        &defer_ephemeral(),
+        two_bot_discord::LanePolicy::FailFast,
+    )
+    .await
+    .unwrap();
     exec.set_member_role("22", "44", "55", true, "member selected games")
         .await
         .unwrap();
     exec.set_member_role("22", "44", "66", false, "member deselected games")
         .await
         .unwrap();
-    exec.edit_interaction_response(11, "mock-callback", "Done")
-        .await
-        .unwrap();
+    exec.edit_interaction_response(
+        11,
+        "mock-callback",
+        "Done",
+        two_bot_discord::LanePolicy::FailFast,
+    )
+    .await
+    .unwrap();
     let reqs = mock.requests();
     assert_eq!(reqs.len(), 4);
     assert_eq!(
@@ -113,12 +123,22 @@ async fn shared_executor_defer_role_delta_and_edit_are_not_broadcasts() {
     assert_eq!(body["allowed_mentions"]["users"], serde_json::json!([]));
     assert_eq!(body["allowed_mentions"]["roles"], serde_json::json!([]));
     assert_eq!(body["allowed_mentions"]["parse"], serde_json::json!([]));
-    exec.edit_interaction_response(11, "mock-callback", &"😀".repeat(1001))
-        .await
-        .unwrap();
-    exec.edit_interaction_response(11, "mock-callback", "")
-        .await
-        .unwrap();
+    exec.edit_interaction_response(
+        11,
+        "mock-callback",
+        &"😀".repeat(1001),
+        two_bot_discord::LanePolicy::FailFast,
+    )
+    .await
+    .unwrap();
+    exec.edit_interaction_response(
+        11,
+        "mock-callback",
+        "",
+        two_bot_discord::LanePolicy::FailFast,
+    )
+    .await
+    .unwrap();
     let edits = mock.requests();
     assert_eq!(edits.len(), 6);
     for (index, expected) in [(4, "😀".repeat(1000)), (5, String::new())] {

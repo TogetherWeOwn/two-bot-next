@@ -38,8 +38,8 @@ const WRITE_VERBS: [&str; 17] = [
     ".purge",
     ".finish_interaction",
     ".sync_guild_commands",
-    ".send_request",
-    ".call_once_raw",
+    ".send_mutation",
+    ".call_mutation",
     ".recover_message",
     ".member_role_ids",
 ];

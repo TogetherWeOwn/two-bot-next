@@ -183,15 +183,16 @@ pub async fn ping(pool: &Pool<Postgres>) -> bool {
 }
 
 fn runtime_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions, ConnectError> {
-    two_bot_core::database_url::validate(url).map_err(|message| match message {
-        "unsupported database URL parameter" => ConnectError::UnsupportedParameter,
-        _ => ConnectError::InvalidUrl,
-    })?;
-    database_tls::enforce(url, tls).map_err(ConnectError::Tls)?;
-    let parsed =
-        two_bot_core::database_url::connect_options(url).map_err(|_| ConnectError::InvalidUrl)?;
-    Ok(database_tls::apply(parsed, tls)
-        .options([("statement_timeout", format!("{STATEMENT_TIMEOUT_MS}ms"))]))
+    database_tls::connect_options(url, tls)
+        .map(|options| {
+            options.options([("statement_timeout", format!("{STATEMENT_TIMEOUT_MS}ms"))])
+        })
+        .map_err(|message| match message {
+            "unsupported database URL parameter" => ConnectError::UnsupportedParameter,
+            "invalid database URL" => ConnectError::InvalidUrl,
+            other if other.starts_with("PGHOSTADDR") => ConnectError::InvalidUrl,
+            other => ConnectError::Tls(other),
+        })
 }
 
 #[cfg(test)]

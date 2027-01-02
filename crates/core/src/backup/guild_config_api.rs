@@ -11,7 +11,9 @@
 //! for the same reason legacy honoured it — a staging run against a mock is
 //! how the restore path is rehearsed without touching Discord.
 
-use crate::send_admission::{cooldown_from_delays, AdmissionError, SendAdmission, TokenKey};
+use crate::send_admission::{
+    cooldown_from_delays, run_in_lane, AdmissionError, LaneOutcome, SendAdmission, TokenKey,
+};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -230,41 +232,68 @@ impl GuildConfigDiscordApi {
                 headers.pop();
             }
             let payload = body.clone().map(|b| b.to_string().into_bytes());
-            let permit = match &self.admission {
-                Some(admission) => Some(admission.admit().await?),
-                None if checked_base(Some(self.api_base.expose()), "GUILD_CONFIG_API_BASE", "")
-                    .is_ok() =>
-                {
-                    None
-                }
-                None => return Err(AdmissionError::Configuration.into()),
-            };
-            let res =
-                http::request(method.clone(), &url, headers, payload, self.timeout_secs).await?;
-            let status = res.status.as_u16();
-            let response = res.json();
-            let definite = method == HttpMethod::GET
-                || matches!(status, 400 | 401 | 403 | 404 | 405 | 429)
-                || mutation_receipt_is_definite(&method, path, status, response.as_ref());
-            if let Some(permit) = permit.filter(|_| definite) {
-                let cooldown = (status == 429).then(|| {
-                    cooldown_from_delays(
+            let execute = || async {
+                let res =
+                    match http::request(method.clone(), &url, headers, payload, self.timeout_secs)
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(error) => {
+                            return (Err(GuildConfigApiError::from(error)), LaneOutcome::Unknown)
+                        }
+                    };
+                let status = res.status.as_u16();
+                let response = res.json();
+                let outcome = if status == 429 {
+                    let cooldown = cooldown_from_delays(
                         res.header("retry-after")
                             .and_then(|value| value.parse().ok()),
-                        res.json()
+                        response
                             .as_ref()
                             .and_then(|body| body.get("retry_after"))
                             .and_then(Value::as_f64),
-                    )
-                });
-                if let Err(error) = permit.complete(cooldown).await {
-                    if status == 429 {
-                        return Ok((status, res.json()));
-                    }
-                    return Err(error.into());
+                    );
+                    LaneOutcome::Refused(Some(cooldown))
+                } else if method == HttpMethod::GET {
+                    LaneOutcome::Sent
+                } else if matches!(status, 400 | 401 | 403 | 404 | 405) {
+                    LaneOutcome::Refused(None)
+                } else if mutation_receipt_is_definite(&method, path, status, response.as_ref()) {
+                    LaneOutcome::Sent
+                } else {
+                    LaneOutcome::Unknown
+                };
+                (Ok((res, status, response)), outcome)
+            };
+            let (exchange, outcome, settled) = match &self.admission {
+                Some(admission) => {
+                    let ((exchange, outcome), settled) =
+                        run_in_lane(admission.as_ref(), None, || async {
+                            let (exchange, outcome) = execute().await;
+                            ((exchange, outcome), outcome)
+                        })
+                        .await?;
+                    (exchange, outcome, settled.map(|_| ()))
                 }
+                None if checked_base(Some(self.api_base.expose()), "GUILD_CONFIG_API_BASE", "")
+                    .is_ok() =>
+                {
+                    let (exchange, outcome) = execute().await;
+                    (exchange, outcome, Ok(()))
+                }
+                None => return Err(AdmissionError::Configuration.into()),
+            };
+            let (res, status, response) = exchange?;
+            if let Err(error) = settled {
+                if status == 429 {
+                    return Ok((status, res.json()));
+                }
+                return Err(error.into());
             }
-            if method != HttpMethod::GET && (200..300).contains(&status) && !definite {
+            if method != HttpMethod::GET
+                && (200..300).contains(&status)
+                && outcome == LaneOutcome::Unknown
+            {
                 return Err(GuildConfigApiError::Discord(
                     "Discord mutation receipt unavailable.".to_owned(),
                 ));

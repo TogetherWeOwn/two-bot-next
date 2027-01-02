@@ -102,7 +102,7 @@ async fn in_the_next_session(bench: &Bench) {
     in_session(bench, NEXT_SESSION).await;
 }
 
-async fn in_session(bench: &Bench, session: &str) {
+pub(super) async fn in_session(bench: &Bench, session: &str) {
     while !bench
         .store()
         .load()
@@ -132,7 +132,11 @@ async fn describe_the_next_session(ws: &GatewayFixture, member_since: Option<i64
     describe_session(ws, NEXT_SESSION, member_since).await;
 }
 
-async fn describe_session(ws: &GatewayFixture, session: &str, member_since: Option<i64>) {
+pub(super) async fn describe_session(
+    ws: &GatewayFixture,
+    session: &str,
+    member_since: Option<i64>,
+) {
     let mut begins = ready(&ws.mock.url, session);
     begins["d"]["guilds"] = json!([{"id":server().to_string(),"unavailable":true}]);
     ws.send(begins).await;

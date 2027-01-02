@@ -52,7 +52,10 @@ async fn a_claim_that_could_not_be_given_back_at_once_is_given_back_later() {
         let relay = Relay::between(&mut world, RELEASE, &[lost], outage).await;
         let other_call = lane(world.pool()).admit().await.unwrap();
         assert_eq!(world.chat().await, ActivityOutcome::Held);
-        other_call.complete(None).await.unwrap();
+        other_call
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .unwrap();
         moves_after_the_outage(world, &relay).await;
     });
     join_all(worlds).await;

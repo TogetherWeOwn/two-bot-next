@@ -7,8 +7,9 @@ use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::json;
 use twilight_model::http::interaction::{InteractionResponse, InteractionResponseType};
 use two_bot_core::send_admission::{
-    AdmissionError, AdmissionPermit, PgSendAdmission, SendAdmission,
+    AdmissionPermit, LaneOutcome, PgSendAdmission, SendAdmission, IN_FLIGHT_LEASE_MS,
 };
+use two_bot_discord::lane::TICKET_OPEN_LANE_WAIT;
 use two_bot_testsupport::TestDatabase;
 
 const TOKEN: &str = "ticket-lane-token";
@@ -199,7 +200,7 @@ async fn confirm_press(rest: &ActionExecutor, id: u64) {
         kind: InteractionResponseType::DeferredChannelMessageWithSource,
         data: None,
     };
-    rest.answer_interaction_with_blocked_retry(id, "press", &response)
+    rest.answer_interaction(id, "press", &response, LanePolicy::InteractionCallback)
         .await
         .expect("Discord confirms the press");
 }
@@ -351,7 +352,8 @@ async fn members_who_press_close_together_both_get_their_ticket() {
                 tokio::time::sleep(Duration::from_millis(apart) * member as u32).await;
                 confirm_press(rest, 800 + member as u64).await;
                 let reply = open(tickets, MEMBERS[member]).await;
-                let shown = rest.edit_interaction_response_with_blocked_retry(400, "press", &reply);
+                let shown =
+                    rest.edit_interaction_response(400, "press", &reply, LanePolicy::Receipt);
                 assert!(shown.await.is_ok());
                 reply
             }
@@ -396,7 +398,7 @@ async fn an_opening_that_waited_too_long_ends_and_can_be_tried_again() {
                 while tickets_of(&db).await[0].2 != "cleanup_pending" {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                permit.complete(None).await.unwrap();
+                permit.finish(LaneOutcome::Sent).await.unwrap();
                 None
             } else {
                 Some(permit)
@@ -407,7 +409,7 @@ async fn an_opening_that_waited_too_long_ends_and_can_be_tried_again() {
         let left = tickets_of(&db).await;
         if let Some(permit) = permit {
             assert_eq!(left, []);
-            permit.complete(None).await.unwrap();
+            permit.finish(LaneOutcome::Sent).await.unwrap();
         } else {
             assert_eq!(left[0].2, "closed");
         }
@@ -443,7 +445,7 @@ async fn an_opening_that_gets_the_lane_too_late_sends_nothing() {
             let permit = interrupt(&db, &mock, step, hold(&lane)).await;
             tokio::time::sleep(Duration::from_millis(3500)).await;
             let mut pause = pause_lane(&db).await;
-            tokio::time::sleep(OPEN_LANE_WAIT - Duration::from_millis(2500)).await;
+            tokio::time::sleep(TICKET_OPEN_LANE_WAIT - Duration::from_millis(2500)).await;
             sqlx::query("UPDATE public.discord_send_admission SET in_flight = FALSE")
                 .execute(&mut *pause)
                 .await
@@ -494,11 +496,11 @@ async fn a_call_that_gets_the_lane_too_late_gives_it_back_unused() {
     for step in [Step::Category, Step::Channel] {
         let pause = pause_lane(&db).await;
         let end = Instant::now() + Duration::from_millis(500);
-        let rest = rest.starting_by(end);
+        let policy = LanePolicy::TicketOpenBefore(end);
         let call = async {
             match step {
-                Step::Category => rest.fetch_ticket_channel("200").await.map(drop),
-                _ => rest.create_ticket_channel(&request).await.map(drop),
+                Step::Category => rest.fetch_ticket_channel("200", policy).await.map(drop),
+                _ => rest.create_ticket_channel(&request, policy).await.map(drop),
             }
         };
         let (result, ()) = tokio::join!(call, async {
@@ -508,28 +510,10 @@ async fn a_call_that_gets_the_lane_too_late_gives_it_back_unused() {
         assert!(result.unwrap_err().is_admission_blocked(), "{step:?}");
         assert!(mock.requests().is_empty(), "{step:?}: sent late");
         let permit = lane(&db).admit().await.expect("the lane is free");
-        permit.complete(None).await.unwrap();
+        permit.finish(LaneOutcome::Sent).await.unwrap();
     }
     mock.shutdown().await;
     db.close().await.unwrap();
-}
-
-/// A busy machine can end the pause between two attempts long after the whole wait.
-#[tokio::test(start_paused = true)]
-async fn no_attempt_begins_after_the_wait() {
-    let attempts = std::cell::Cell::new(0);
-    let waiting = once_send_lane_is_free(OPEN_LANE_WAIT, |_| {
-        attempts.set(attempts.get() + 1);
-        std::future::ready(if attempts.get() == 1 {
-            let taken = AdmissionError::Blocked.to_string();
-            Err(Failure::Rest(DiscordError::Unavailable(taken)))
-        } else {
-            Ok(())
-        })
-    });
-    let (result, ()) = tokio::join!(waiting, tokio::time::advance(2 * OPEN_LANE_WAIT));
-    assert!(result.unwrap_err().send_lane_is_taken());
-    assert_eq!(attempts.get(), 1);
 }
 
 /// Discord did the work, and its answer is lost. Only a refusal by the lane proves
