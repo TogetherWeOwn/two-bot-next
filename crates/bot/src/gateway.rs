@@ -3154,6 +3154,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 match admitted {
                                     Some(permit) => {
                                         let interaction = interaction.0.clone();
+                                        let flow =
+                                            two_bot_discord::flow::interaction_meta(&interaction);
                                         let runtime = Arc::clone(runtime);
                                         let guild = interaction.guild_id.map(|id| id.get().to_string()).unwrap_or_default();
                                         let boot = runtime.router.gates().announcements;
@@ -3183,7 +3185,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                             };
                                             runtime.prepare_before(interaction, announcements_live, expires).await
                                         };
-                                        let press = Press { member, old, expires, acknowledge };
+                                        let press = Press { member, old, expires, flow, acknowledge };
                                         let completion = sender.accept(permit, press).ok_or_else(|| {
                                             sqlx::Error::InvalidArgument("interaction drain stopped".into())
                                         })?;
