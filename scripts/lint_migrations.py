@@ -25,7 +25,31 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 import check_migration_rollback_safe as rollback_safe  # noqa: E402
-from check_migration_rollback_safe import LITERAL_RE, strip_sql_comments, unquote_literal  # noqa: E402
+from check_migration_rollback_safe import (  # noqa: E402
+    LITERAL_RE,
+    UNKNOWN_TEXT,
+    PlpgsqlNode,
+    _first_top_level,
+    _split_at,
+    do_block_body,
+    eval_text,
+    extract_balanced_parens,
+    mask_literals,
+    mask_nested,
+    normalize_expr,
+    normalize_sql as normalize_sql,
+    parse_plpgsql,
+    plpgsql_collect_assigned,
+    plpgsql_constants,
+    plpgsql_executed_expr,
+    plpgsql_literal_rows,
+    shorten,
+    split_top_level_commas,
+    split_top_level_statements,
+    strip_outer_parens,
+    strip_sql_comments,
+    unquote_literal,
+)
 import script_intake as intake  # noqa: E402
 
 ROOT = SCRIPT_DIR.parent
@@ -115,7 +139,6 @@ EXEMPT_SQL_FILES = frozenset({
 
 IDENT = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
-BLANK = "\x01"
 
 CREATE_TABLE_RE = re.compile(
     rf"\bCREATE\s+(?:UNLOGGED\s+|TEMP(?:ORARY)?\s+)?TABLE\s+(IF\s+NOT\s+EXISTS\s+)?({QUALIFIED})(?=\s|\(|$)",
@@ -236,7 +259,6 @@ FUNCTION_KINDS = ("function", "procedure")
 RELATION_KINDS = (*VIEW_KINDS, "table", "index")
 CONTRACT_VERSION = ("contract_version", "", "")
 UNKNOWN_PATH = ("?",)
-UNKNOWN_TEXT = "\0"
 
 # DDL that can change a tracked definition without naming it the way the fold expects.
 OPAQUE_DDL = (
@@ -250,9 +272,6 @@ SQL_VERB = (
 # The statements squawk's kept rules look at. COMMIT and ROLLBACK end sqlx's transaction.
 DDL_VERB = r"(?:ALTER|CREATE|DROP|TRUNCATE|REINDEX|COMMIT|ROLLBACK)\b"
 UNRESOLVED_NAME = "unresolved"
-PLPGSQL_KEYWORD_RE = re.compile(
-    r"(?:DECLARE|BEGIN|IF|ELSIF|ELSEIF|ELSE|CASE|WHEN|FOREACH|FOR|WHILE|LOOP|EXCEPTION|END)\b", re.I
-)
 
 # Existence guards, matched against normalize_expr() output.
 CATALOG = r"(?:pg_catalog\.)?"
@@ -310,8 +329,8 @@ class ConstraintSpec(NamedTuple):
 class TableSpec(NamedTuple):
     schema: str
     name: str
-    columns: dict
-    constraints: list
+    columns: dict[str, ColumnSpec]
+    constraints: list[ConstraintSpec]
 
 
 class IndexSpec(NamedTuple):
@@ -370,69 +389,6 @@ def strip_string_literals_for_scan(sql):
     return LITERAL_RE.sub(lambda m: m.group() if m.group().startswith('"') else "''", sql)
 
 
-def mask_literals(sql):
-    """Blank literals and quoted identifiers without moving any other character."""
-    return LITERAL_RE.sub(lambda m: BLANK * len(m.group()), sql)
-
-
-def mask_nested(sql):
-    """mask_literals, and also blank everything inside (...) and [...]."""
-    masked = mask_literals(sql)
-    out = []
-    pos = depth = 0
-    for bracket in re.finditer(r"[()\[\]]", masked):
-        if bracket.group() in "([":
-            if depth == 0:
-                out.append(masked[pos : bracket.end()])
-                pos = bracket.end()
-            depth += 1
-        elif depth:
-            depth -= 1
-            if depth == 0:
-                out.append(BLANK * (bracket.start() - pos))
-                pos = bracket.start()
-    out.append(BLANK * (len(masked) - pos) if depth else masked[pos:])
-    return "".join(out)
-
-
-def normalize_sql(sql, *, lowercase_outside=False):
-    """Collapse whitespace only outside SQL string literals, dollar-quotes, and quoted identifiers."""
-    out = []
-    pos = 0
-    for literal in [*LITERAL_RE.finditer(sql), None]:
-        plain = re.sub(r"\s+", " ", sql[pos : literal.start() if literal else len(sql)])
-        out.append(plain.lower() if lowercase_outside else plain)
-        if literal:
-            out.append(literal.group())
-            pos = literal.end()
-    return "".join(out).strip()
-
-
-def normalize_expr(expr):
-    """Canonicalize SQL expression while preserving exact literal and quoted-identifier contents."""
-    norm = normalize_sql(strip_sql_comments(expr).strip().rstrip(";"), lowercase_outside=True)
-    out = []
-    pos = 0
-    for literal in [*LITERAL_RE.finditer(norm), None]:
-        plain = norm[pos : literal.start() if literal else len(norm)]
-        out.append(re.sub(r" (?=[,)])|(?<=\() ", "", plain))
-        if literal:
-            out.append(literal.group())
-            pos = literal.end()
-    return "".join(out).strip()
-
-
-def strip_outer_parens(expr):
-    s = expr.strip()
-    while s.startswith("(") and s.endswith(")"):
-        inner, end_pos = extract_balanced_parens(s, 0)
-        if end_pos == len(s):
-            s = inner.strip()
-        else:
-            break
-    return s
-
-
 def normalize_pg_type(raw_type):
     """Canonicalize PostgreSQL built-in type aliases while preserving quoted tokens and COLLATE."""
     t = normalize_expr(raw_type)
@@ -458,43 +414,9 @@ def normalize_pg_type(raw_type):
     return normalize_expr(t)
 
 
-def _split_at(text, masked, pattern):
-    parts = []
-    pos = 0
-    for separator in re.finditer(pattern, masked, re.I):
-        parts.append(text[pos : separator.start()].strip())
-        pos = separator.end()
-    parts.append(text[pos:].strip())
-    return [p for p in parts if p]
-
-
-def split_top_level_statements(sql: str) -> list[str]:
-    """Split comment-stripped SQL on semicolons outside quotes and dollar-quoted strings."""
-    cleaned = strip_sql_comments(sql)
-    return _split_at(cleaned, mask_literals(cleaned), ";")
-
-
-def split_top_level_commas(text):
-    return _split_at(text, mask_nested(text), ",")
-
-
-def extract_balanced_parens(text, open_idx):
-    """Given index of '(' in text, return (inner_text, index_after_close_paren)."""
-    depth = 0
-    for paren in re.compile(r"[()]").finditer(mask_literals(text), open_idx):
-        depth += 1 if paren.group() == "(" else -1
-        if depth == 0:
-            return text[open_idx + 1 : paren.start()], paren.end()
-    return text[open_idx + 1 :], len(text)
-
-
 def _top_level_keyword_positions(text, pattern):
     """Return matches of pattern outside quotes, parentheses and square brackets."""
     return list(pattern.finditer(mask_nested(text)))
-
-
-def _first_top_level(text, keyword):
-    return re.search(rf"\b{keyword}\b", mask_nested(text), re.I)
 
 
 def _column_constraint_positions(col_rest):
@@ -700,7 +622,12 @@ def _next_auto_name(base, used):
     return chosen
 
 
-def parse_column_def(col_name, rest, table_name, used_constraint_names):
+def parse_column_def(
+    col_name: str,
+    rest: str,
+    table_name: str,
+    used_constraint_names: set[str],
+) -> tuple[ColumnSpec, list[ConstraintSpec]]:
     positions = _column_constraint_positions(rest)
     type_end = positions[0].start() if positions else len(rest)
     data_type = normalize_pg_type(rest[:type_end])
@@ -770,7 +697,7 @@ def parse_column_def(col_name, rest, table_name, used_constraint_names):
     return ColumnSpec(col_name, data_type, not_null, default_expr, generated_expr), constraints
 
 
-def parse_table_constraint(entry, table_name, used_constraint_names):
+def parse_table_constraint(entry: str, table_name: str, used_constraint_names: set[str]) -> ConstraintSpec:
     text = entry.strip()
     cname = ""
     cm = re.match(rf"^CONSTRAINT\s+({IDENT})\s+(.*)$", text, re.I | re.S)
@@ -831,7 +758,7 @@ def parse_create_table(stmt, default_schema="public"):
     inner, _ = extract_balanced_parens(stmt, open_idx)
     columns = {}
     constraints = []
-    used_names = set()
+    used_names: set[str] = set()
     for entry in split_top_level_commas(inner):
         if re.match(r"^\s*(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK|EXCLUDE)\b", entry, re.I):
             constraints.append(parse_table_constraint(entry, name, used_names))
@@ -887,176 +814,15 @@ def parse_create_index(stmt, default_schema="public"):
     return spec, if_not_exists
 
 
-def _quote_ident(text):
-    return text if re.fullmatch(r"[a-z_][a-z0-9_$]*", text) else '"' + text.replace('"', '""') + '"'
-
-
-def eval_text(expr: str, variables: dict[str, str], schema: str) -> str:
-    """Evaluate a PL/pgSQL text expression. Every part that is not a known constant becomes UNKNOWN_TEXT."""
-    expr = strip_outer_parens(expr)
-    # How 0515 picks the schema. Test databases use another one, production always uses this branch.
-    by_schema = re.fullmatch(
-        r"case current_schema\(\) when 'public' then ('[^']*') else [^']*'[^']*' end", normalize_expr(expr)
-    )
-    if by_schema:
-        text = unquote_literal(by_schema.group(1))
-        return text if schema == "public" and text is not None else UNKNOWN_TEXT
-    parts = _split_at(expr, mask_nested(expr), r"\|\|")
-    if len(parts) > 1:
-        return "".join(eval_text(part, variables, schema) for part in parts)
-    if LITERAL_RE.fullmatch(expr):
-        text = unquote_literal(expr)
-        return UNKNOWN_TEXT if text is None else text
-    if re.fullmatch(r"\w+", expr):
-        return variables.get(expr.lower(), UNKNOWN_TEXT)
-    call = re.match(r"(?:pg_catalog\s*\.\s*)?(format|replace|quote_ident)\s*\(", expr, re.I)
-    if not call:
-        return UNKNOWN_TEXT
-    inner, end = extract_balanced_parens(expr, call.end() - 1)
-    args = [eval_text(arg, variables, schema) for arg in split_top_level_commas(inner)]
-    name = call.group(1).lower()
-    if end != len(expr) or not args or UNKNOWN_TEXT in args[0]:
-        return UNKNOWN_TEXT
-    if name == "quote_ident" and len(args) == 1:
-        return _quote_ident(args[0])
-    if name == "replace" and len(args) == 3 and UNKNOWN_TEXT not in args[1] + args[2]:
-        return args[0].replace(args[1], args[2])
-    if name == "format":
-        values = iter(args[1:])
-
-        def fill(spec):
-            if spec.group() == "%%":
-                return "%"
-            value = next(values, UNKNOWN_TEXT)
-            if spec.group() not in ("%s", "%I", "%L") or UNKNOWN_TEXT in value:
-                return UNKNOWN_TEXT
-            quoted = {"%I": _quote_ident(value), "%L": "'" + value.replace("'", "''") + "'"}
-            return quoted.get(spec.group(), value)
-
-        return re.sub(r"%.", fill, args[0], flags=re.S)
-    return UNKNOWN_TEXT
-
-
-class PlpgsqlNode:
-    """One statement, or one BEGIN/IF/CASE/LOOP with a list of [condition, nodes] branches."""
-
-    def __init__(self, kind, text="", condition=""):
-        self.kind = kind
-        self.text = text
-        self.branches = [[condition, []]]
-
-
-def parse_plpgsql(body):
-    """Split a PL/pgSQL body into (declarations, top-level nodes). Raises ValueError when it cannot."""
-    declarations = []
-    root = PlpgsqlNode("root")
-    stack = [root]
-    declaring = False
-
-    def upto(text, keyword):
-        found = _first_top_level(text, keyword)
-        if not found:
-            raise ValueError(f"no {keyword} after `{shorten(text)}`")
-        return text[: found.start()].strip(), text[found.end() :].lstrip()
-
-    def push(node):
-        stack[-1].branches[-1][1].append(node)
-        if node.kind != "statement":
-            stack.append(node)
-
-    for rest in split_top_level_statements(body):
-        while rest:
-            rest = re.sub(r"^(?:<<\s*\w+\s*>>\s*)+", "", rest)
-            keyword = PLPGSQL_KEYWORD_RE.match(rest)
-            word = keyword.group().upper() if keyword else ""
-            after = rest[len(word) :].lstrip()
-            if declaring and word != "BEGIN":
-                declarations.append(rest)
-                break
-            if word == "DECLARE":
-                declaring, rest = True, after
-            elif word == "BEGIN":
-                declaring, rest = False, after
-                push(PlpgsqlNode("block"))
-            elif word in ("FOR", "FOREACH", "WHILE", "LOOP"):
-                header, rest = upto(rest, "LOOP")
-                push(PlpgsqlNode("loop", header))
-            elif word == "IF":
-                condition, rest = upto(after, "THEN")
-                push(PlpgsqlNode("if", condition=condition))
-            elif word in ("ELSIF", "ELSEIF", "WHEN"):
-                condition, rest = upto(after, "THEN")
-                stack[-1].branches.append([condition, []])
-            elif word == "CASE":
-                push(PlpgsqlNode("case"))
-                rest = "WHEN " + upto(rest, "WHEN")[1]
-            elif word == "ELSE":
-                stack[-1].branches.append(["true", []])
-                rest = after
-            elif word == "EXCEPTION":
-                stack[-1].kind = "handled block"
-                rest = after
-            elif word == "END":
-                if len(stack) == 1:
-                    raise ValueError("unbalanced END")
-                stack.pop()
-                break
-            else:
-                push(PlpgsqlNode("statement", rest))
-                break
-    if len(stack) != 1:
-        raise ValueError(f"unclosed {stack[-1].kind}")
-    return declarations, root.branches[0][1]
-
-
-def do_block_body(stmt):
-    """The body of a DO statement and its offset. Raises ValueError unless it is a plain PL/pgSQL block."""
-    literal = LITERAL_RE.search(stmt)
-    around = (stmt[: literal.start()] + " " + stmt[literal.end() :]).lower().split() if literal else []
-    body = unquote_literal(literal.group()) if literal else None
-    if literal is None or body is None or around not in (["do"], ["do", "language", "plpgsql"]):
-        raise ValueError("it is not a plain PL/pgSQL block")
-    return body, literal.start()
-
-
 class PlpgsqlRun:
     """Run one DO body against a SchemaState, following only control flow it can decide."""
 
-    def __init__(self, state, body):
+    def __init__(self, state: "SchemaState", body: str) -> None:
         self.state = state
         declarations, self.nodes = parse_plpgsql(body)
         self.may_have_left = False
-        self.assigned = set()
-        self._collect_assigned(self.nodes)
-        self.variables = {}
-        for declaration in declarations:
-            name = re.match(r"\w+", declaration)
-            default = re.search(r":=|=|\bDEFAULT\b", mask_nested(declaration), re.I)
-            if not name:
-                continue
-            name = name.group().lower()
-            constant = name not in self.assigned and name not in self.variables
-            self.variables[name] = (
-                eval_text(declaration[default.end() :], self.variables, state.schema) if default and constant else UNKNOWN_TEXT
-            )
-
-    def _collect_assigned(self, nodes):
-        """Collect every variable the body can assign, so that only true constants are trusted."""
-        for node in nodes:
-            text = mask_literals(node.text)
-            for names in re.findall(
-                r"^(\w+)\s*(?:\[[^\]]*\]\s*)?:?=|\bINTO\s+([\w\s,.]+)|^(?:GET|FETCH)\b(.*)", text, re.I | re.S
-            ):
-                self.assigned.update(word.lower() for word in re.findall(r"\w+", " ".join(names)))
-            if node.kind == "loop" and self._literal_rows(node.text, {}) is None:
-                self.assigned.update(self._loop_targets(node.text))
-            for _, children in node.branches:
-                self._collect_assigned(children)
-
-    @staticmethod
-    def _loop_targets(header):
-        targets = re.match(r"FOR(?:EACH)?\s+([\w\s,]+?)\s+(?:SLICE\s+\d+\s+)?IN\b", header, re.I)
-        return re.findall(r"\w+", targets.group(1).lower()) if targets else []
+        self.assigned = plpgsql_collect_assigned(self.nodes)
+        self.variables = plpgsql_constants(declarations, self.assigned, state.schema)
 
     def run(self):
         self._run_nodes(self.nodes)
@@ -1090,8 +856,8 @@ class PlpgsqlRun:
             for _, children in node.branches:
                 self.state.maybe(reason, lambda c=children: self._run_nodes(c))
 
-    def _run_loop(self, node):
-        rows = self._literal_rows(node.text, self.variables)
+    def _run_loop(self, node: PlpgsqlNode) -> None:
+        rows = plpgsql_literal_rows(node.text, self.variables, self.assigned, self.state.schema)
         if rows is None:
             self.state.maybe(
                 f"its loop `{shorten(node.text or 'LOOP')}` may not run", lambda: self._run_nodes(node.branches[0][1])
@@ -1102,26 +868,6 @@ class PlpgsqlRun:
             self.variables = {**outer, **row}
             self._run_nodes(node.branches[0][1])
         self.variables = outer
-
-    def _literal_rows(self, header, variables):
-        """Rows of `FOR a, b IN VALUES (...), (...)` as variable bindings, or None for any other loop."""
-        values = re.match(r"FOR\s+[\w\s,]+?\s+IN\s+VALUES\b(.*)$", header, re.I | re.S)
-        if not values:
-            return None
-        targets = self._loop_targets(header)
-        rows = []
-        for raw_row in split_top_level_commas(values.group(1)):
-            if not raw_row.startswith("("):
-                return None
-            inner, end = extract_balanced_parens(raw_row, 0)
-            cells = split_top_level_commas(inner)
-            if end != len(raw_row) or len(cells) != len(targets):
-                return None
-            rows.append({
-                target: UNKNOWN_TEXT if target in self.assigned else eval_text(cell, variables, self.state.schema)
-                for target, cell in zip(targets, cells)
-            })
-        return rows
 
     def _holds(self, condition):
         """True when an existence guard is proven to hold for the tracked definitions, otherwise None."""
@@ -1146,7 +892,7 @@ class PlpgsqlRun:
             return self.state.relation_exists(schema or self.state.schema, table)
         return None
 
-    def _run_statement(self, text):
+    def _run_statement(self, text: str) -> None:
         if re.match(r"(?:RETURN|EXIT|CONTINUE)\b", text, re.I):
             self.may_have_left = True
             return
@@ -1170,10 +916,8 @@ class PlpgsqlRun:
         else:
             self.state.distrust(reason, text=text)
 
-    def _executed_sql(self, text):
-        expression = text[len("EXECUTE") :].strip()
-        clause = _first_top_level(expression, "(?:USING|INTO)")
-        return eval_text(expression[: clause.start()] if clause else expression, self.variables, self.state.schema)
+    def _executed_sql(self, text: str) -> str:
+        return eval_text(plpgsql_executed_expr(text), self.variables, self.state.schema)
 
 
 class DoBlockDdl(PlpgsqlRun):
@@ -1306,7 +1050,7 @@ class SchemaState:
         self.trust_first_version = trust_first_version
 
     @property
-    def schema(self):
+    def schema(self) -> str:
         return self.search_path[0]
 
     def run_file(self, sql: str) -> None:
@@ -1746,11 +1490,6 @@ class SchemaState:
         return True
 
 
-def shorten(stmt, limit=90):
-    text = " ".join(stmt.split())
-    return text if len(text) <= limit else text[: limit - 3] + "..."
-
-
 def _expand_privileges(raw, kind):
     expanded = []
     for item in split_top_level_commas(raw):
@@ -1763,11 +1502,11 @@ def _expand_privileges(raw, kind):
     return expanded
 
 
-def alter_table(table, clauses, notes):
+def alter_table(table: "TableSpec", clauses, notes):
     """Return the TableSpec after one ALTER TABLE."""
     columns = dict(table.columns)
     constraints = list(table.constraints)
-    used_names = {c.name for c in constraints}
+    used_names: set[str] = {c.name for c in constraints}
     for clause in clauses:
         add_col = ADD_COLUMN_CLAUSE_RE.match(clause)
         if add_col:
@@ -1859,7 +1598,7 @@ def _git(git_root, *args):
         raise LintError(f"failed to run git: {exc}") from exc
 
 
-def resolve_git_context(root, base_ref):
+def resolve_git_context(root: Path, base_ref: str | None) -> tuple[Path | None, str | None]:
     """Return (git_root, base_commit) or (None, None) when root is not in a Git repo."""
     if base_ref:
         rev = _git(root, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}")
@@ -1877,7 +1616,7 @@ def resolve_git_context(root, base_ref):
     return git_root, head.stdout.decode("utf-8", "replace").strip()
 
 
-def resolve_effect_base(git_root, head_commit, explicit_base_ref):
+def resolve_effect_base(git_root: Path, head_commit: str | None, explicit_base_ref: str | None) -> str | None:
     """Resolve branch base for contract/schema SQL final-effect verification.
 
     In CI (--base-ref set), uses that exact base commit. At commit time (no --base-ref),
@@ -1952,11 +1691,11 @@ def _migration_order_key(rel):
     return (chain, int(match.group(1)) if match else 10**9, rel)
 
 
-def discover_changed_files(root, git_root, base_commit):
+def discover_changed_files(root: Path, git_root: Path, base_commit: str | None) -> tuple[list[str], list[str]]:
     """Find new/changed migrations and new/changed/deleted watched non-migration SQL files."""
     blobs = base_tree_blobs(git_root, base_commit)
-    changed_migrations = []
-    changed_sql = set()
+    changed_migrations: list[str] = []
+    changed_sql: set[str] = set()
 
     crates_dir = root / "crates"
     if crates_dir.is_dir():
@@ -2431,7 +2170,7 @@ def run_squawk(changed_migrations, root):
     return problems
 
 
-def lint_changed_files(root, *, base_ref=None):
+def lint_changed_files(root: Path, *, base_ref: str | None = None) -> list[str]:
     """Run squawk + custom SQL migration checks on files changed relative to base_ref/HEAD."""
     git_root, base_commit = resolve_git_context(root, base_ref)
     if git_root is None:
