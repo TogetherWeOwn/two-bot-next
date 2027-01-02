@@ -48,20 +48,34 @@ pub(crate) struct LookupTurns {
 }
 
 /// Counts one in-flight interaction reply attempt for its exact duration.
-struct ActiveReply<'a>(&'a LookupTurns);
+struct ActiveReply<'a> {
+    turns: &'a LookupTurns,
+    count_end: bool,
+}
 
 impl<'a> ActiveReply<'a> {
     fn start(turns: &'a LookupTurns) -> Self {
         turns.active_replies.fetch_add(1, Ordering::SeqCst);
-        Self(turns)
+        Self {
+            turns,
+            count_end: true,
+        }
+    }
+
+    /// Skip bumping `replies_ended` for confirmed pre-wire refusals so a
+    /// retrying reply under a 429/foreign hold cannot spin waiting callers.
+    fn finish_refused(mut self) {
+        self.count_end = false;
     }
 }
 
 impl Drop for ActiveReply<'_> {
     fn drop(&mut self) {
-        self.0.replies_ended.fetch_add(1, Ordering::SeqCst);
-        if self.0.active_replies.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.reply_done.notify_waiters();
+        if self.count_end {
+            self.turns.replies_ended.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.turns.active_replies.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.turns.reply_done.notify_waiters();
         }
     }
 }
@@ -162,8 +176,12 @@ impl LookupTurns {
         let pause = Duration::from_millis(BLOCKED_RETRY_SLEEP_MS);
         let ended = self.ended.load(Ordering::SeqCst);
         let mut sent = {
-            let _active = ActiveReply::start(self);
-            attempt().await
+            let active = ActiveReply::start(self);
+            let sent = attempt().await;
+            if refused(&sent) {
+                active.finish_refused();
+            }
+            sent
         };
         if !refused(&sent) || !self.lookup_since(ended) {
             return sent;
@@ -191,8 +209,12 @@ impl LookupTurns {
                 return sent;
             }
             sent = {
-                let _active = ActiveReply::start(self);
-                attempt().await
+                let active = ActiveReply::start(self);
+                let sent = attempt().await;
+                if refused(&sent) {
+                    active.finish_refused();
+                }
+                sent
             };
             if !refused(&sent) {
                 return sent;
@@ -219,7 +241,7 @@ impl LookupTurns {
         if self.active_replies.load(Ordering::SeqCst) == 0 {
             return Instant::now() < end;
         }
-        timeout_at(end, notified).await.is_ok()
+        timeout_at(end, notified).await.is_ok() && Instant::now() < end
     }
 }
 
