@@ -154,6 +154,7 @@ class Findings(unittest.TestCase):
             ("'a/*x*/b'", "a/*x*/b"),
             ("E'act\\x69ve'", "active"),
             ("$$active$$", "active"),
+            ("'ready to ship'", "ready to ship"),
         ):
             rename = f"ALTER TYPE k RENAME VALUE {literal} TO 'z';"
             with self.subTest(literal=literal):
@@ -208,6 +209,21 @@ class Findings(unittest.TestCase):
             with self.subTest(unreadable=text):
                 found = self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;")
                 self.assertTrue(any(kind == "unreadable" for kind, _ in found), found)
+
+        self.assertEqual(
+            self.kinds("SELECT run(replace('DRXP TABLE events', 'X', 'O'));"),
+            [("drop", "events")],
+        )
+        ret_query_dyn = (
+            "CREATE FUNCTION f(sql_var text) RETURNS SETOF int LANGUAGE plpgsql AS "
+            "$$ BEGIN RETURN QUERY EXECUTE sql_var; END $$;"
+        )
+        self.assertTrue(any(kind == "unreadable" for kind, _ in self.kinds(ret_query_dyn)))
+        ret_query_drop = (
+            "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS "
+            "$$ BEGIN RETURN QUERY EXECUTE format('DROP TABLE %I', 'events'); END $$;"
+        )
+        self.assertEqual(self.kinds(ret_query_drop), [("drop", "events")])
 
     def test_an_operator_between_joined_strings_does_not_hide_a_drop(self):
         for value in (

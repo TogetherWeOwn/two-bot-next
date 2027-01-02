@@ -132,7 +132,7 @@ ALTER_FUNCTION_RENAME = re.compile(
     rf"^\s*ALTER\s+(?:FUNCTION|PROCEDURE)\s+({QUALIFIED})(?:\s*\([^)]*\))?\s+RENAME\s+TO\b", re.I
 )
 ALTER_TYPE_RENAME = re.compile(
-    rf"^\s*ALTER\s+TYPE\s+({QUALIFIED})\s+RENAME\s+(?:VALUE\s+(.*?)\s+TO\b|TO\b)",
+    rf"^\s*ALTER\s+TYPE\s+({QUALIFIED})\s+RENAME\s+(?:(VALUE)\s+(.*)|TO\b)",
     re.I | re.S,
 )
 DROP_COLUMN = re.compile(
@@ -185,7 +185,7 @@ SAFE_ALTER_TABLE_CLAUSE_RE = re.compile(
     rf")",
     re.I | re.S,
 )
-EMBEDDED_CALL_RE = re.compile(r"(?:pg_catalog\s*\.\s*)?\b(?:format|concat|concat_ws)\s*\(", re.I)
+EMBEDDED_CALL_RE = re.compile(r"(?:pg_catalog\s*\.\s*)?\b(?:format|concat|concat_ws|replace)\s*\(", re.I)
 CONCAT_STOP_LEFT_RE = re.compile(
     r"[,;]|\b(?:SELECT|PERFORM|CALL|RETURN|VALUES|WHERE|SET|THEN|ELSE|WHEN|AND|OR)\b|:=|=",
     re.I,
@@ -1149,6 +1149,10 @@ def _plpgsql_findings(
         for stmt in _fallback_plpgsql_statements(body):
             if re.match(r"EXECUTE\b", stmt, re.I):
                 found.extend(_check_execute(stmt, {}, seen, pending, schema))
+            elif open_exec := re.match(r"OPEN\s+.+?\s+FOR\s+(EXECUTE\b.*)$", stmt, re.I | re.S):
+                found.extend(_check_execute(open_exec.group(1), {}, seen, pending, schema))
+            elif ret_exec := re.match(r"RETURN\s+QUERY\s+(EXECUTE\b.*)$", stmt, re.I | re.S):
+                found.extend(_check_execute(ret_exec.group(1), {}, seen, pending, schema))
             else:
                 pending.append((stmt, False))
         return found
@@ -1165,6 +1169,8 @@ def _plpgsql_findings(
                     found.extend(_check_execute(node.text, env, seen, pending, schema))
                 elif open_exec := re.match(r"OPEN\s+.+?\s+FOR\s+(EXECUTE\b.*)$", node.text, re.I | re.S):
                     found.extend(_check_execute(open_exec.group(1), env, seen, pending, schema))
+                elif ret_exec := re.match(r"RETURN\s+QUERY\s+(EXECUTE\b.*)$", node.text, re.I | re.S):
+                    found.extend(_check_execute(ret_exec.group(1), env, seen, pending, schema))
                 else:
                     found.extend(_statement_findings(node.text, seen, pending, strict=True, env=env, schema=schema))
             elif node.kind == "loop":
@@ -1314,17 +1320,22 @@ def _statement_findings(
             matched = True
             _record_target(found, "drop", bare(match.group(1)), label, strict=strict)
         elif match := ALTER_TYPE_RENAME.match(statement):
-            matched = True
-            raw_val = match.group(2)
-            if raw_val is None:
+            if match.group(2) is None:
+                matched = True
                 _record_target(found, "drop", bare(match.group(1)), label, strict=strict)
             else:
-                raw_val = raw_val.strip()
-                if UNKNOWN_LITERAL in raw_val:
+                rest = match.group(3).lstrip()
+                if rest.startswith(UNKNOWN_LITERAL) and re.match(r"\s+TO\b", rest[len(UNKNOWN_LITERAL) :], re.I):
+                    matched = True
                     if strict:
                         found.append(("unreadable", label))
-                else:
-                    decoded_val = literal_text(raw_val)
+                elif (
+                    (lit := LITERAL_RE.match(rest))
+                    and not lit.group().startswith('"')
+                    and re.match(r"\s+TO\b", rest[lit.end() :], re.I)
+                ):
+                    matched = True
+                    decoded_val = literal_text(lit.group())
                     if decoded_val is None:
                         if strict:
                             found.append(("unreadable", label))
