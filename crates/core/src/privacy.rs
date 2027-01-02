@@ -45,7 +45,7 @@ pub fn record_changed_error() -> sqlx::Error {
 /// True when `error` is [`record_changed_error`].
 #[must_use]
 pub fn is_record_changed(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::InvalidArgument(message) if message.to_string() == RECORD_CHANGED_MESSAGE)
+    matches!(error, sqlx::Error::InvalidArgument(message) if message == RECORD_CHANGED_MESSAGE)
 }
 
 /// Expected row state inside `gateway_sessions` that a side write must verify.

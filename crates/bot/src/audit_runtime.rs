@@ -32,9 +32,9 @@ use sqlx::PgPool;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use two_bot_core::audit::{AuditChannelIds, AuditEvent};
 use two_bot_core::audit_mirror::AuditMirror;
-use two_bot_core::audit_service::{
-    AuditMirrorService, DeliverOutcome, DrainReport, MirrorConfig, RecordOutcome,
-};
+#[cfg(test)]
+use two_bot_core::audit_service::RecordOutcome;
+use two_bot_core::audit_service::{AuditMirrorService, DeliverOutcome, DrainReport, MirrorConfig};
 use two_bot_core::audit_store::AuditStore;
 use two_bot_core::metrics::Metrics;
 use two_bot_core::settings::LiveSettings;
@@ -481,6 +481,7 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
 
     /// Durably record one event (route + insert) for the next sweep to
     /// deliver. A failed write is `database`; nothing is sent either way.
+    #[cfg(test)]
     pub(crate) async fn record(&self, event: &AuditEvent) -> Result<RecordOutcome, ErrorClass> {
         self.wired()
             .await?
