@@ -606,3 +606,109 @@ async fn an_old_offset_spelling_keeps_its_send_fence_and_lease() {
     claimed(claim_live(&pool, &later).await.unwrap());
     cleanup(pool, &schema).await;
 }
+
+#[tokio::test]
+async fn retry_of_started_unconfirmed_claim_warns_and_counts_while_delivered_stays_quiet() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = CaptureWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(Arc::clone(&self.0))
+        }
+    }
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn suppressed_count() -> u64 {
+        let text = two_bot_core::metrics::global().render(None);
+        text.lines()
+            .find_map(|line| {
+                line.strip_prefix("two_bot_unconfirmed_posts_suppressed_total{kind=\"go_live\"} ")
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+            .expect("go_live suppressed counter present")
+    }
+
+    let (pool, schema) = setup().await;
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let key_unconfirmed = "d".repeat(64);
+    let token_unconfirmed = claimed(claim_live(&pool, &claim(&key_unconfirmed)).await.unwrap());
+    assert!(
+        mark_live_send_started(&pool, &key_unconfirmed, &token_unconfirmed)
+            .await
+            .unwrap()
+    );
+    let before = suppressed_count();
+    assert_eq!(
+        claim_live(&pool, &claim(&key_unconfirmed)).await.unwrap(),
+        ClaimOutcome::Duplicate
+    );
+    assert!(suppressed_count() > before);
+    let text = String::from_utf8_lossy(&capture.0.lock().expect("capture")).into_owned();
+    let warn_line = text
+        .lines()
+        .find(|line| line.contains("WARN") && line.contains("unconfirmed_claim_suppressed"))
+        .unwrap_or_else(|| panic!("expected unconfirmed_claim_suppressed WARN, got: {text}"));
+    for forbidden in [
+        "123456",
+        "ourgamenight",
+        "777",
+        &key_unconfirmed,
+        &token_unconfirmed,
+    ] {
+        assert!(
+            !warn_line.contains(forbidden),
+            "warn must not leak {forbidden}: {warn_line}"
+        );
+    }
+
+    // A delivered row dedupes silently without incrementing or warning again.
+    let key_delivered = "e".repeat(64);
+    let mut delivered_claim = claim(&key_delivered);
+    delivered_claim.started_at = "2026-10-12T20:05:00Z".into();
+    let token_delivered = claimed(claim_live(&pool, &delivered_claim).await.unwrap());
+    assert!(
+        mark_live_send_started(&pool, &key_delivered, &token_delivered)
+            .await
+            .unwrap()
+    );
+    assert!(mark_live_delivered(
+        &pool,
+        &key_delivered,
+        &token_delivered,
+        "100000000000000099"
+    )
+    .await
+    .unwrap());
+    assert_eq!(
+        claim_live(&pool, &delivered_claim).await.unwrap(),
+        ClaimOutcome::Duplicate
+    );
+    let warns = String::from_utf8_lossy(&capture.0.lock().expect("capture"))
+        .lines()
+        .filter(|line| line.contains("unconfirmed_claim_suppressed"))
+        .count();
+    assert_eq!(warns, 1);
+
+    cleanup(pool, &schema).await;
+}

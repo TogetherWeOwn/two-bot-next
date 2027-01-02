@@ -525,21 +525,32 @@ redeploy: verified deliveries return to ack-only.
 
 ## Lost go-live announcements
 
-Outcome reason `send_failed_unreleased` means the Discord send provably
-never landed, but releasing the started claim row failed (database error
-or noop), so the row stays fenced: the Twitch retry is answered
-`Duplicate` (2xx) and the announcement never posts. There is no
-automatic re-post or release retry; the row is never reclaimed. It
-counts as attempted+failed in `eventsub_post_failed_share`, like every
-other sender-reaching failure, and it logs one fixed-class warn naming
-the reason with no delivery data, safe to alert on as-is.
+Restart policy (#3499): never double-post and never silently drop. Every
+suppressed or closed unconfirmed post increments
+`two_bot_unconfirmed_posts_suppressed_total{kind}` (`go_live` or `lfg_create`)
+and emits a fixed-class `WARN` with no delivery data or secrets:
+
+- `unconfirmed_claim_suppressed` — a Twitch retry matched a started claim
+  (`send_started_at IS NOT NULL AND delivered_at IS NULL`) from a crashed or
+  prior attempt. It is answered `Duplicate` (2xx) without re-posting; a
+  delivered claim (`delivered_at IS NOT NULL`) dedupes quietly.
+- `ambiguous_send` — the Discord send returned an ambiguous outcome; the claim
+  stays fenced and later retries log `unconfirmed_claim_suppressed`.
+- `stamp_failed` — the Discord send succeeded but recording the receipt failed;
+  the claim stays fenced so retries do not double-post.
+- `send_failed_unreleased` — the Discord send provably never landed, but
+  releasing the started claim row failed (database error or noop), so the row
+  stays fenced: the Twitch retry is answered `Duplicate` (2xx) and the
+  announcement never posts. There is no automatic re-post or release retry; the
+  row is never reclaimed. It also counts as attempted+failed in
+  `eventsub_post_failed_share`, like every other sender-reaching failure.
 
 Operator action: confirm the stream is (or was) actually live on
 Twitch, post a manual announcement if the moment still matters, and
-investigate the release failure in the container logs and database
+investigate the crash or failure in the container logs and database
 health around the warn. Do not hand-delete the ledger row and do not
 redeploy to repair one lost announcement.
-Source: `crates/core/src/stream_live_store.rs:614-642`,
+Source: `crates/core/src/stream_live_store.rs`,
 `crates/bot/src/eventsub_delivery.rs:86-98`.
 
 ## Dark-unless-enabled behavior

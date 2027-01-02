@@ -407,8 +407,8 @@ async fn classify_conflict(
         // Tokenless row (pre-token writer): owned elsewhere, never ours.
         return Ok(Some(ClaimOutcome::InFlight));
     }
-    let row: Option<(bool,)> = sqlx::query_as(
-        "SELECT delivered_at IS NULL AND send_started_at IS NULL
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT send_started_at IS NULL, delivered_at IS NOT NULL
          FROM stream_live_claims WHERE dedup_key = $1",
     )
     .bind(existing_key)
@@ -416,8 +416,18 @@ async fn classify_conflict(
     .await?;
     Ok(match row {
         None => None,
-        Some((true,)) => Some(ClaimOutcome::InFlight),
-        Some((false,)) => Some(ClaimOutcome::Duplicate),
+        Some((true, false)) => Some(ClaimOutcome::InFlight),
+        Some((_, true)) => Some(ClaimOutcome::Duplicate),
+        Some((false, false)) => {
+            crate::metrics::global().unconfirmed_post_suppressed("go_live");
+            tracing::warn!(
+                target: "two_bot_core::stream_live",
+                reason = "unconfirmed_claim_suppressed",
+                "unconfirmed_claim_suppressed: started go-live claim has no delivery receipt; \
+                 suppressing retry to avoid double-post"
+            );
+            Some(ClaimOutcome::Duplicate)
+        }
     })
 }
 
@@ -629,6 +639,7 @@ where
             let reason = match released {
                 Ok(true) => "send_failed",
                 Ok(false) | Err(_) => {
+                    crate::metrics::global().unconfirmed_post_suppressed("go_live");
                     tracing::warn!(
                         target: "two_bot_core::stream_live",
                         reason = "send_failed_unreleased",
@@ -642,6 +653,13 @@ where
             return settled(GoLiveOutcome::Failed { reason }, Stage::SendFailed);
         }
         Err(LiveSendError::Ambiguous) => {
+            crate::metrics::global().unconfirmed_post_suppressed("go_live");
+            tracing::warn!(
+                target: "two_bot_core::stream_live",
+                reason = "ambiguous_send",
+                "ambiguous_send: go-live send outcome is uncertain; claim stays fenced \
+                 so retries dedupe without double-posting"
+            );
             return settled(
                 GoLiveOutcome::Failed {
                     reason: "ambiguous_send",
@@ -655,12 +673,21 @@ where
         .await
     {
         Ok(true) => settled(GoLiveOutcome::Posted { message_id }, Stage::Sent),
-        Ok(false) | Err(_) => settled(
-            GoLiveOutcome::Failed {
-                reason: "stamp_failed",
-            },
-            Stage::StampFailed,
-        ),
+        Ok(false) | Err(_) => {
+            crate::metrics::global().unconfirmed_post_suppressed("go_live");
+            tracing::warn!(
+                target: "two_bot_core::stream_live",
+                reason = "stamp_failed",
+                "stamp_failed: go-live delivery receipt could not be recorded; claim stays \
+                 fenced so retries dedupe without double-posting"
+            );
+            settled(
+                GoLiveOutcome::Failed {
+                    reason: "stamp_failed",
+                },
+                Stage::StampFailed,
+            )
+        }
     }
 }
 
@@ -887,16 +914,16 @@ mod tests {
     /// `send_failed_unreleased` reason and carrying no delivery data
     /// (no broadcaster, login, channel, invite, claim token or dedup
     /// key) and no database error text, so it is safe to alert on as-is.
-    fn assert_unreleased_warn(capture: &WarnCapture) {
+    fn assert_fixed_class_warn(capture: &WarnCapture, reason: &str) {
         let text = capture.text();
         assert!(
             text.lines()
-                .any(|line| line.contains("WARN") && line.contains("send_failed_unreleased")),
-            "expected an unreleased warn, got: {text}"
+                .any(|line| line.contains("WARN") && line.contains(reason)),
+            "expected a {reason} warn, got: {text}"
         );
         let line = text
             .lines()
-            .find(|line| line.contains("WARN") && line.contains("send_failed_unreleased"))
+            .find(|line| line.contains("WARN") && line.contains(reason))
             .expect("warn line present (asserted above)");
         for forbidden in [
             "123456",
@@ -912,6 +939,10 @@ mod tests {
                 "warn must not carry delivery data or database error text ({forbidden}): {line}"
             );
         }
+    }
+
+    fn assert_unreleased_warn(capture: &WarnCapture) {
+        assert_fixed_class_warn(capture, "send_failed_unreleased");
     }
 
     #[tokio::test]
@@ -1036,6 +1067,8 @@ mod tests {
 
     #[tokio::test]
     async fn deliver_ambiguous_send_stays_fenced_and_retry_dedupes() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
         let ledger = FakeLedger::default();
         let sender = FakeSender::scripted(vec![Err(LiveSendError::Ambiguous)]);
         let config = delivery_config();
@@ -1053,6 +1086,7 @@ mod tests {
             ledger.row(&live_dedup_key(&stream())),
             Some(RowState::Started)
         );
+        assert_fixed_class_warn(&capture, "ambiguous_send");
 
         let retry = deliver_go_live(&ledger, &sender, &config, &stream()).await;
         assert_eq!(retry.outcome, GoLiveOutcome::Duplicate);
@@ -1061,6 +1095,8 @@ mod tests {
 
     #[tokio::test]
     async fn deliver_stamp_failure_keeps_the_row_fenced() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
         let ledger = FakeLedger {
             fail_stamp: true,
             ..FakeLedger::default()
@@ -1076,6 +1112,7 @@ mod tests {
         );
         assert_eq!(first.disposition, disposition(Stage::StampFailed));
         assert_eq!(ledger.releases(), 0);
+        assert_fixed_class_warn(&capture, "stamp_failed");
         let retry = deliver_go_live(&ledger, &sender, &config, &stream()).await;
         assert_eq!(retry.outcome, GoLiveOutcome::Duplicate);
         assert_eq!(sender.calls().len(), 1);
