@@ -894,19 +894,7 @@ def bare(name: str) -> str:
 
 
 def split_clauses(body: str) -> list[str]:
-    clauses: list[str] = []
-    depth = 0
-    current: list[str] = []
-    for char in body:
-        depth += char == "("
-        depth -= char == ")"
-        if char == "," and depth == 0:
-            clauses.append("".join(current))
-            current = []
-        else:
-            current.append(char)
-    clauses.append("".join(current))
-    return clauses
+    return split_top_level_commas(body)
 
 
 def _has_unknown_inside_token(sql: str) -> bool:

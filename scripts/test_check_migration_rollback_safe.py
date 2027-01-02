@@ -234,6 +234,31 @@ class Findings(unittest.TestCase):
             [("drop", "foo,bar")],
         )
 
+    def test_quoted_names_with_brackets_or_commas_do_not_hide_later_clauses(self):
+        for ch in ("(", ")", ","):
+            for sql, expected in (
+                (
+                    f'ALTER TABLE events DROP COLUMN "note{ch}", DROP COLUMN starts_at;',
+                    [("drop", f"note{ch}"), ("drop", "starts_at")],
+                ),
+                (
+                    f'DROP FUNCTION "f{ch}"(int), live_fn(int);',
+                    [("drop", f"f{ch}"), ("drop", "live_fn")],
+                ),
+                (
+                    f'ALTER TABLE events ADD COLUMN "x{ch}" int, ADD COLUMN y text NOT NULL;',
+                    [("not-null", "y")],
+                ),
+            ):
+                execute = "EXECUTE '" + sql.replace("'", "''") + "';"
+                for wrapped in (
+                    sql,
+                    f"DO $$ BEGIN {sql} END $$;",
+                    f"DO $$ BEGIN {execute} END $$;",
+                ):
+                    with self.subTest(sql=wrapped):
+                        self.assertEqual(self.kinds(wrapped), expected)
+
     def test_an_operator_between_joined_strings_does_not_hide_a_drop(self):
         for value in (
             "n + 1",
