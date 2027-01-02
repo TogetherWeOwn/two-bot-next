@@ -364,6 +364,10 @@ impl Membership {
                 unclear = true;
                 continue;
             }
+            #[expect(
+                clippy::expect_used,
+                reason = "two_bot_cutover::is_snowflake verified the id parses as u64"
+            )]
             let guild = id.parse().expect("a canonical snowflake fits in u64");
             match seen.bot_is_in(guild) {
                 Some(true) => {}

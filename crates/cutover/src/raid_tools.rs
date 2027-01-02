@@ -473,7 +473,9 @@ pub async fn remove_accounts(
         let (outcome, status, attempts) = if run.mode == RemovalMode::DryRun {
             (RemovalOutcome::WouldKick, None, 0)
         } else {
-            let ex = executor.unwrap();
+            let Some(ex) = executor else {
+                return Err("execute requires an executor".into());
+            };
             let result = ex
                 .kick_paced_guarded(run.guild, id, run.reason, |attempt| async move {
                     match target_state(ex, run.guild, id, run.protected).await {

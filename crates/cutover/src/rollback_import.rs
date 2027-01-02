@@ -768,6 +768,10 @@ pub async fn apply_import(
         let sql = if waiting {
             waiting_insert_sql.clone()
         } else {
+            #[expect(
+                clippy::expect_used,
+                reason = "insert SQL for row.table was cached immediately above"
+            )]
             insert_sql_cache
                 .get(row.table.as_str())
                 .expect("just cached")
@@ -803,6 +807,10 @@ pub async fn apply_import(
                     left_out: 0,
                     divergent: 0,
                 });
+                #[expect(
+                    clippy::expect_used,
+                    reason = "per_table was just pushed immediately above"
+                )]
                 per_table.last_mut().expect("just pushed")
             }
         };
@@ -818,6 +826,10 @@ pub async fn apply_import(
     let mut left_out: u64 = 0;
     for (table, rows) in erasures.take_back(&mut tx, rows).await? {
         let entry = per_table.iter_mut().find(|entry| entry.table == table);
+        #[expect(
+            clippy::expect_used,
+            reason = "erasures.take_back only yields tables present in per_table"
+        )]
         let entry = entry.expect("only rows of this import are taken back");
         entry.inserted -= rows;
         entry.left_out += rows;
@@ -839,6 +851,10 @@ pub async fn apply_import(
         let identical_sql = if is_waiting_message(row) {
             &waiting_check_sql
         } else {
+            #[expect(
+                clippy::expect_used,
+                reason = "divergence SQL for row.table was cached during its insert loop"
+            )]
             divergence_sql_cache
                 .get(row.table.as_str())
                 .expect("cached at its insert")
@@ -871,6 +887,10 @@ pub async fn apply_import(
             .await?;
         if !identical {
             let entry = per_table.iter_mut().find(|entry| entry.table == row.table);
+            #[expect(
+                clippy::expect_used,
+                reason = "skipped rows come from tables already inserted into per_table"
+            )]
             let entry = entry.expect("counted at its insert");
             if erasures.is_left_out(&mut tx, row).await? {
                 skipped -= 1;

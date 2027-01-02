@@ -138,6 +138,7 @@ pub(crate) fn sign_post(
     nonce: &str,
     raw: &[u8],
 ) -> String {
+    #[expect(clippy::expect_used, reason = "HMAC-SHA256 accepts keys of any length")]
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts keys of any length");
     mac.update(canonical_post(path, timestamp, nonce, raw).as_bytes());
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
@@ -1962,6 +1963,10 @@ pub fn new_request_id(now_ms: u64, rand: &[u8; 16]) -> String {
         time_part[i] = CROCKFORD[(t % 32) as usize];
         t /= 32;
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "time_part contains only bytes from the ASCII Crockford alphabet"
+    )]
     out.push_str(std::str::from_utf8(&time_part).expect("Crockford alphabet is ASCII"));
     for b in rand {
         out.push(CROCKFORD[(b % 32) as usize] as char);

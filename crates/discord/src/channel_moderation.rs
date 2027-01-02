@@ -628,6 +628,10 @@ impl ChannelModerationRuntime {
                 return Ok(reply);
             }
         };
+        #[expect(
+            clippy::expect_used,
+            reason = "request row channel_id was populated during request validation"
+        )]
         let channel = request
             .row
             .channel_id
@@ -1227,6 +1231,10 @@ impl ChannelModerationRuntime {
         request: &Request,
         expected: Option<PreviewedWrite>,
     ) -> Result<Result<Prepared, String>, ChannelRuntimeError> {
+        #[expect(
+            clippy::expect_used,
+            reason = "request row channel_id was populated during request validation"
+        )]
         let channel_id = request.row.channel_id.clone().expect("validated channel");
         let guild_id = request.row.guild_id.clone();
         let reason = request.row.reason.clone();
@@ -1234,6 +1242,10 @@ impl ChannelModerationRuntime {
             ModerationAction::Purge => Prepared {
                 call: ChannelCall::Purge {
                     channel_id,
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "purge request validation requires a numeric count"
+                    )]
                     count: request.numeric.expect("validated count"),
                     reason,
                 },
@@ -1243,6 +1255,10 @@ impl ChannelModerationRuntime {
             ModerationAction::Slowmode => Prepared {
                 call: ChannelCall::Slowmode {
                     channel_id,
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "slowmode request validation requires numeric seconds"
+                    )]
                     seconds: request.numeric.expect("validated seconds"),
                     reason,
                 },
@@ -1426,6 +1442,10 @@ impl ChannelModerationRuntime {
             outcome: reply.outcome.clone(),
             idempotency_key: interaction.id.to_string(),
             metadata_json: json!({"stage": "validation", "cause": "missing_context"}).to_string(),
+            #[expect(
+                clippy::expect_used,
+                reason = "UTC OffsetDateTime always formats as RFC 3339"
+            )]
             created_at: time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("UTC formats"),
@@ -1579,6 +1599,10 @@ fn request(interaction: &Interaction, action: ModerationAction) -> Option<Reques
             outcome: "refused".to_owned(),
             idempotency_key: interaction.id.to_string(),
             metadata_json,
+            #[expect(
+                clippy::expect_used,
+                reason = "UTC OffsetDateTime always formats as RFC 3339"
+            )]
             created_at: time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("UTC formats"),
@@ -1624,6 +1648,10 @@ fn confirm_request_row(
             outcome: "refused".to_owned(),
             idempotency_key: confirm_id,
             metadata_json: json!({"preview_request_id": pending.preview_request_id}).to_string(),
+            #[expect(
+                clippy::expect_used,
+                reason = "UTC OffsetDateTime always formats as RFC 3339"
+            )]
             created_at: at
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("UTC formats"),

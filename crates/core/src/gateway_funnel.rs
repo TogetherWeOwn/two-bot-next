@@ -64,6 +64,42 @@ pub struct GatewayFunnelBuffer {
 }
 
 impl GatewayFunnelBuffer {
+    #[expect(
+        clippy::expect_used,
+        reason = "message ladders critical section performs only infallible map updates"
+    )]
+    fn lock_ladders(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(Snowflake, Snowflake), MessageLadder>> {
+        self.ladders.lock().expect("message ladders")
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "funnel buffer critical section performs only infallible vec/struct updates"
+    )]
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, FunnelBatch> {
+        self.pending.lock().expect("funnel buffer")
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "buffer keys critical section performs only infallible set updates"
+    )]
+    fn lock_keys(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.keys.lock().expect("buffer keys")
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "snapshot buffer critical section performs only infallible map updates"
+    )]
+    fn lock_snapshots(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<Snowflake, HashMap<String, InviteState>>> {
+        self.snapshots.lock().expect("snapshot buffer")
+    }
+
     pub fn from_milestones(events: Vec<FunnelEvent>) -> Self {
         let buffer = Self::default();
         for event in events {
@@ -71,7 +107,7 @@ impl GatewayFunnelBuffer {
                 .iter()
                 .position(|rung| *rung == event.event_type);
             if let (Some(rung), Some(member)) = (rung, event.member_id) {
-                let mut ladders = buffer.ladders.lock().expect("message ladders");
+                let mut ladders = buffer.lock_ladders();
                 let ladder = ladders.entry((event.guild_id, member)).or_default();
                 ladder[rung] = Some(event);
             } else {
@@ -83,7 +119,7 @@ impl GatewayFunnelBuffer {
 
     /// Hydrate a durable baseline before dispatch starts, without staging writes.
     pub fn seed_snapshots(&self, guild_id: Snowflake, states: Vec<InviteState>) {
-        self.snapshots.lock().expect("snapshot buffer").insert(
+        self.lock_snapshots().insert(
             guild_id,
             states
                 .into_iter()
@@ -99,7 +135,7 @@ impl GatewayFunnelBuffer {
         channel: Snowflake,
         code: &str,
     ) -> Option<Snowflake> {
-        let snapshots = self.snapshots.lock().expect("snapshot buffer");
+        let snapshots = self.lock_snapshots();
         let invite = snapshots.get(&guild)?.get(code)?;
         if invite.channel_id == Some(channel) {
             invite.inviter_id
@@ -110,20 +146,17 @@ impl GatewayFunnelBuffer {
 
     /// Called only by the serial dispatch worker, after handling one dispatch.
     pub fn take_batch(&self) -> FunnelBatch {
-        self.keys.lock().expect("buffer keys").clear();
-        std::mem::take(&mut *self.pending.lock().expect("funnel buffer"))
+        self.lock_keys().clear();
+        std::mem::take(&mut *self.lock_pending())
     }
 
     /// Forget one member's cached milestones and any still-buffered milestone
     /// events for `(guild_id, member_id)`. Other members and guilds are untouched.
     pub fn forget_member(&self, guild_id: Snowflake, member_id: Snowflake) {
-        self.ladders
-            .lock()
-            .expect("message ladders")
-            .remove(&(guild_id, member_id));
+        self.lock_ladders().remove(&(guild_id, member_id));
         self.milestones.forget_member(guild_id, member_id);
         let removed_keys: Vec<String> = {
-            let mut pending = self.pending.lock().expect("funnel buffer");
+            let mut pending = self.lock_pending();
             let mut keys = Vec::new();
             pending.events.retain(|event| {
                 let drop = event.guild_id == guild_id
@@ -138,7 +171,7 @@ impl GatewayFunnelBuffer {
             keys
         };
         if !removed_keys.is_empty() {
-            let mut keys = self.keys.lock().expect("buffer keys");
+            let mut keys = self.lock_keys();
             for key in removed_keys {
                 keys.remove(&key);
             }
@@ -151,7 +184,7 @@ impl FunnelStore for GatewayFunnelBuffer {
         for state in &mut snapshot.states {
             state.uses = crate::invites::saturate_invite_uses(state.uses);
         }
-        let mut pending = self.pending.lock().expect("funnel buffer");
+        let mut pending = self.lock_pending();
         // The persistent tracker has just staged this same mutation through
         // InviteSnapshotStore. Replace only that matching tail with the receipt-
         // stamped form, not unrelated/directly staged snapshot writes.
@@ -174,33 +207,20 @@ impl FunnelStore for GatewayFunnelBuffer {
     }
 
     fn mark_bot(&self, guild_id: Snowflake, member_id: Snowflake) {
-        self.pending
-            .lock()
-            .expect("funnel buffer")
-            .bots
-            .push((guild_id, member_id));
+        self.lock_pending().bots.push((guild_id, member_id));
     }
 
     fn record(&self, event: FunnelEvent) -> RecordOutcome {
         if let (true, Some(member)) = (MESSAGE_RUNGS.contains(&event.event_type), event.member_id) {
-            let mut ladders = self.ladders.lock().expect("message ladders");
+            let mut ladders = self.lock_ladders();
             let ladder = ladders.entry((event.guild_id, member)).or_default();
             let inserted = place_message(ladder, event.clone());
             if inserted {
-                self.pending
-                    .lock()
-                    .expect("funnel buffer")
-                    .events
-                    .push(event);
+                self.lock_pending().events.push(event);
             }
             return RecordOutcome { inserted };
         }
-        if !self
-            .keys
-            .lock()
-            .expect("buffer keys")
-            .insert(crate::idempotency_key(&event))
-        {
+        if !self.lock_keys().insert(crate::idempotency_key(&event)) {
             return RecordOutcome { inserted: false };
         }
         if event.event_type == EventType::FirstVoiceSession
@@ -208,11 +228,7 @@ impl FunnelStore for GatewayFunnelBuffer {
         {
             return RecordOutcome { inserted: false };
         }
-        self.pending
-            .lock()
-            .expect("funnel buffer")
-            .events
-            .push(event);
+        self.lock_pending().events.push(event);
         RecordOutcome { inserted: true }
     }
 
@@ -223,16 +239,12 @@ impl FunnelStore for GatewayFunnelBuffer {
         at: &str,
         family: AnalyticsCategory,
     ) {
-        self.pending
-            .lock()
-            .expect("funnel buffer")
-            .activity
-            .push(ActivityTouch {
-                guild_id,
-                member_id,
-                at: at.to_owned(),
-                family,
-            });
+        self.lock_pending().activity.push(ActivityTouch {
+            guild_id,
+            member_id,
+            at: at.to_owned(),
+            family,
+        });
     }
 
     fn next_message_rung(
@@ -241,7 +253,7 @@ impl FunnelStore for GatewayFunnelBuffer {
         member_id: Snowflake,
         at: &str,
     ) -> Option<EventType> {
-        let ladders = self.ladders.lock().expect("message ladders");
+        let ladders = self.lock_ladders();
         let Some(ladder) = ladders.get(&(guild_id, member_id)) else {
             return Some(EventType::FirstMessage);
         };
@@ -262,9 +274,7 @@ impl FunnelStore for GatewayFunnelBuffer {
     fn has_event(&self, guild_id: Snowflake, member_id: Snowflake, event_type: EventType) -> bool {
         match MESSAGE_RUNGS.iter().position(|rung| *rung == event_type) {
             Some(rung) => self
-                .ladders
-                .lock()
-                .expect("message ladders")
+                .lock_ladders()
                 .get(&(guild_id, member_id))
                 .is_some_and(|ladder| ladder[rung].is_some()),
             None => self.milestones.has_event(guild_id, member_id, event_type),
@@ -274,9 +284,7 @@ impl FunnelStore for GatewayFunnelBuffer {
 
 impl InviteSnapshotStore for GatewayFunnelBuffer {
     fn load(&self, guild_id: Snowflake) -> Vec<InviteState> {
-        self.snapshots
-            .lock()
-            .expect("snapshot buffer")
+        self.lock_snapshots()
             .get(&guild_id)
             .map_or_else(Vec::new, |states| states.values().cloned().collect())
     }
@@ -294,30 +302,21 @@ impl InviteSnapshotStore for GatewayFunnelBuffer {
                 state.uses = uses;
             }
         }
-        let mut snapshots = self.snapshots.lock().expect("snapshot buffer");
+        let mut snapshots = self.lock_snapshots();
         let table = snapshots.entry(guild_id).or_default();
         for state in &states {
             table.insert(state.code.clone(), state.clone());
         }
-        self.pending
-            .lock()
-            .expect("funnel buffer")
+        self.lock_pending()
             .snapshots
             .push(SnapshotWrite::StoreAll(guild_id, states));
     }
 
     fn delete_missing(&self, guild_id: Snowflake, live_codes: &HashSet<String>) {
-        if let Some(table) = self
-            .snapshots
-            .lock()
-            .expect("snapshot buffer")
-            .get_mut(&guild_id)
-        {
+        if let Some(table) = self.lock_snapshots().get_mut(&guild_id) {
             table.retain(|code, _| live_codes.contains(code));
         }
-        self.pending
-            .lock()
-            .expect("funnel buffer")
+        self.lock_pending()
             .snapshots
             .push(SnapshotWrite::DeleteMissing(guild_id, live_codes.clone()));
     }

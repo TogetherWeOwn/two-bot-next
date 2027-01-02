@@ -1067,6 +1067,10 @@ impl ReceiverState {
         let class = RejectionClass::classify(failure.class_code, &key, action);
         self.action_metrics()
             .internal_action(family, class.as_str());
+        #[expect(
+            clippy::expect_used,
+            reason = "telemetry critical section performs only infallible counter updates"
+        )]
         let records = self
             .telemetry
             .lock()
@@ -1095,12 +1099,16 @@ impl ReceiverState {
             };
             let class = RejectionClass::classify(code, &key, action);
             metrics::global().internal_action(family, class.as_str());
-            log_records(
-                self.telemetry
-                    .lock()
-                    .expect("telemetry lock")
-                    .record(Rejection::new(code, key, action), now_ms()),
-            );
+            #[expect(
+                clippy::expect_used,
+                reason = "telemetry critical section performs only infallible counter updates"
+            )]
+            let records = self
+                .telemetry
+                .lock()
+                .expect("telemetry lock")
+                .record(Rejection::new(code, key, action), now_ms());
+            log_records(records);
         } else {
             metrics::global().internal_action(family, "executed");
         }
@@ -1108,6 +1116,10 @@ impl ReceiverState {
     }
 
     fn flush(&self, shutdown: bool) {
+        #[expect(
+            clippy::expect_used,
+            reason = "telemetry critical section performs only infallible flush/close updates"
+        )]
         let mut telemetry = self.telemetry.lock().expect("telemetry lock");
         let records = if shutdown {
             telemetry.close_window()
@@ -1580,6 +1592,10 @@ async fn receive(
         }
     };
     let verified = {
+        #[expect(
+            clippy::expect_used,
+            reason = "auth clock critical section only reads and advances monotonic timestamps"
+        )]
         let mut clock = state.clock.lock().expect("clock lock");
         AuthenticatedRequest::verify(
             &headers.auth,
@@ -1630,6 +1646,10 @@ async fn receive(
         flags
     };
     let decision = {
+        #[expect(
+            clippy::expect_used,
+            reason = "rate-limit bucket critical section performs only infallible counter updates"
+        )]
         let mut buckets = state.buckets.lock().expect("buckets lock");
         burned.authorize(&flags, true, true, &mut buckets)
     };
@@ -1768,12 +1788,20 @@ async fn receive(
         Ok(channel) => channel,
         Err(error) => return reject(Failure::from_action(error), action),
     };
+    #[expect(
+        clippy::expect_used,
+        reason = "TWO_STAGING_GUILD_ID is a constant valid Discord snowflake"
+    )]
+    let guild_discord_id = DiscordId::new(two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID)
+        .expect("staging guild ID");
+    #[expect(
+        clippy::expect_used,
+        reason = "channel was validated as a Discord snowflake before building AuditSubject"
+    )]
+    let target_discord_id = DiscordId::new(channel).expect("validated channel ID");
     let subject = AuditSubject {
-        guild_id: Some(
-            DiscordId::new(two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID)
-                .expect("staging guild ID"),
-        ),
-        target_id: Some(DiscordId::new(channel).expect("validated channel ID")),
+        guild_id: Some(guild_discord_id),
+        target_id: Some(target_discord_id),
         ..AuditSubject::default()
     };
     let Some(caller) = state.config.caller_for(&decision.key_id) else {
@@ -2784,6 +2812,10 @@ async fn mutate_event(
         (
             EventCall::Upsert {
                 event_id,
+                #[expect(
+                    clippy::expect_used,
+                    reason = "upsert branch validated and populated event input above"
+                )]
                 input: input.expect("upsert validated its event input"),
             },
             if created {
@@ -2795,13 +2827,22 @@ async fn mutate_event(
     } else {
         (
             EventCall::Cancel {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "cancel branch resolved event_id mapping above"
+                )]
                 event_id: event_id.expect("cancel resolved a mapping"),
             },
             EventOutcome::Cancelled,
         )
     };
+    #[expect(
+        clippy::expect_used,
+        reason = "receiver guild_id is a validated Discord snowflake"
+    )]
+    let guild_discord_id = DiscordId::new(guild_id).expect("receiver guild ID");
     let subject = AuditSubject {
-        guild_id: Some(DiscordId::new(guild_id).expect("receiver guild ID")),
+        guild_id: Some(guild_discord_id),
         target_id,
         ..AuditSubject::default()
     };
@@ -2959,10 +3000,24 @@ async fn write_setting(
         Err(error) => return reject(Failure::from_action(error)),
     };
     let guild_id = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+    #[expect(
+        clippy::expect_used,
+        reason = "settings.set command parsed as a write command above"
+    )]
     let (_, actor, _) = command.write().expect("set parses as a write");
+    #[expect(
+        clippy::expect_used,
+        reason = "TWO_STAGING_GUILD_ID is a constant valid Discord snowflake"
+    )]
+    let guild_discord_id = DiscordId::new(guild_id).expect("staging guild ID");
+    #[expect(
+        clippy::expect_used,
+        reason = "actor was validated as a Discord snowflake during command parsing"
+    )]
+    let actor_discord_id = DiscordId::new(actor).expect("validated actor ID");
     let subject = AuditSubject {
-        guild_id: Some(DiscordId::new(guild_id).expect("staging guild ID")),
-        actor_id: Some(DiscordId::new(actor).expect("validated actor ID")),
+        guild_id: Some(guild_discord_id),
+        actor_id: Some(actor_discord_id),
         ..AuditSubject::default()
     };
     let Some(caller) = state.config.caller_for(&decision.key_id) else {
@@ -2985,6 +3040,10 @@ async fn write_setting(
     let store = SettingsStore::new(state.store.pool());
     match execute_settings(&store, guild_id, &command).await {
         Ok(outcome) => {
+            #[expect(
+                clippy::expect_used,
+                reason = "settings.set command parsed as a write command above"
+            )]
             let deleted = command.write().expect("set parses as a write").0.is_none();
             let terminal = TerminalResponse::Success {
                 resource_id: None,
@@ -3043,6 +3102,10 @@ async fn replay_setting(
         TerminalResponse::Success { .. } => {
             let rebuilt = SettingsCommand::parse("settings.set", body)
                 .map(|command| {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "claimed settings.set command always parses as a write"
+                    )]
                     let deleted = command.write().expect("claimed set is a write").0.is_none();
                     let outcome = if deleted { "unset" } else { "saved" };
                     json!({"key": command.key(), "outcome": outcome})
@@ -3215,9 +3278,19 @@ async fn import_automations(
         )));
     }
     let guild_id = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+    #[expect(
+        clippy::expect_used,
+        reason = "TWO_STAGING_GUILD_ID is a constant valid Discord snowflake"
+    )]
+    let guild_discord_id = DiscordId::new(guild_id).expect("staging guild ID");
+    #[expect(
+        clippy::expect_used,
+        reason = "actor was validated as a Discord snowflake above"
+    )]
+    let actor_discord_id = DiscordId::new(&actor).expect("validated actor ID");
     let subject = AuditSubject {
-        guild_id: Some(DiscordId::new(guild_id).expect("staging guild ID")),
-        actor_id: Some(DiscordId::new(&actor).expect("validated actor ID")),
+        guild_id: Some(guild_discord_id),
+        actor_id: Some(actor_discord_id),
         ..AuditSubject::default()
     };
     let Some(caller) = state.config.caller_for(&decision.key_id) else {
@@ -3550,12 +3623,12 @@ struct Failure {
 
 impl Failure {
     fn code(code: ErrorCode) -> Self {
-        Self::http(
-            StatusCode::from_u16(code.status()).expect("fixed HTTP status"),
-            code.as_str(),
-            code.retryable(),
-            code,
-        )
+        #[expect(
+            clippy::expect_used,
+            reason = "ErrorCode::status returns only valid fixed HTTP status codes"
+        )]
+        let status = StatusCode::from_u16(code.status()).expect("fixed HTTP status");
+        Self::http(status, code.as_str(), code.retryable(), code)
     }
 
     fn from_action(error: ActionError) -> Self {
