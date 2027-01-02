@@ -175,7 +175,7 @@ async fn a_stop_after_the_request_left_still_locks_the_sticky() {
 /// the first one had it for so long.
 #[tokio::test]
 async fn two_processes_that_wait_for_the_lane_post_one_copy() {
-    let stories = [(); 6].map(|()| async {
+    for _ in 0..6 {
         let world = World::new([]).await;
         due_again(world.pool()).await;
         let other_call = lane(world.pool()).admit().await.unwrap();
@@ -202,6 +202,5 @@ async fn two_processes_that_wait_for_the_lane_post_one_copy() {
         assert_eq!(world.audit().await, ["ok"]);
         world.end(&["chat", "rules"], 1).await;
         drop(other.dispatch_guard());
-    });
-    join_all(stories).await;
+    }
 }
