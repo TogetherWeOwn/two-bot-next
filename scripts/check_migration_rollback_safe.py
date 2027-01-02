@@ -405,7 +405,8 @@ def split_top_level_commas(text: str) -> list[str]:
 
 
 def _first_top_level(text: str, keyword: str) -> re.Match[str] | None:
-    return re.search(rf"\b{keyword}\b", mask_nested(text), re.I)
+    masked = mask_case_and_nested(text) if keyword.upper() == "THEN" else mask_nested(text)
+    return re.search(rf"\b{keyword}\b", masked, re.I)
 
 
 def _quote_ident(text: str) -> str:
@@ -1294,7 +1295,7 @@ def _statement_findings(
             match = pattern.match(statement)
             if match:
                 matched = True
-                for item in re.split(r"\s*,\s*", match.group(1).strip()):
+                for item in split_top_level_commas(match.group(1).strip()):
                     _record_target(found, "drop", bare(item), label, strict=strict)
         func_match = DROP_FUNCTION.match(statement)
         if func_match:

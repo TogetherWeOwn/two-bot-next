@@ -224,6 +224,15 @@ class Findings(unittest.TestCase):
             "$$ BEGIN RETURN QUERY EXECUTE format('DROP TABLE %I', 'events'); END $$;"
         )
         self.assertEqual(self.kinds(ret_query_drop), [("drop", "events")])
+        if_case_drop = (
+            "DO $$ BEGIN IF CASE WHEN true THEN 1 ELSE 0 END = 1 THEN "
+            "ALTER TABLE t DROP COLUMN a; END IF; END $$;"
+        )
+        self.assertEqual(self.kinds(if_case_drop), [("drop", "a")])
+        self.assertEqual(
+            self.kinds("DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'foo,bar'); END $$;"),
+            [("drop", "foo,bar")],
+        )
 
     def test_an_operator_between_joined_strings_does_not_hide_a_drop(self):
         for value in (

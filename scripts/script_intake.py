@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import json
 import math
-import re
 from typing import Any, TypeAlias, final
 import urllib.request
 
@@ -43,14 +42,18 @@ class JsonObject:
 JsonValue: TypeAlias = None | bool | int | float | str | JsonObject | list["JsonValue"]
 
 
-_JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
-
-
 def json_depth_exceeds(text: str, limit: int) -> bool:
+    """Count containers in one pass. The JSON decoder checks syntax afterwards."""
     depth = 0
-    for match in _JSON_TOKEN.finditer(text):
-        token = match.group()
-        if token in "[{":
+    chars = iter(text)
+    for token in chars:
+        if token == '"':
+            for char in chars:
+                if char == '\\':
+                    next(chars, None)  # An escaped quote does not end the string.
+                elif char == '"':
+                    break
+        elif token in "[{":
             depth += 1
             if depth > limit:
                 return True

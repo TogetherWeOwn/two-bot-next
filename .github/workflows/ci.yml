@@ -472,6 +472,9 @@ jobs:
           # Voice takeovers can push the shared program past its 900-second limit.
           visits=gateway_tests::voice_visits::
           tests --bin two-bot "$visits"
+          # These wait real seconds and fail when the processor is too busy.
+          resumes=gateway_tests::cold_resume_buffer::
+          tests --bin two-bot "$resumes"
           gateway=gateway_tests::
           RUST_TEST_THREADS=16 tests --lib --bins -- --skip "$renewals" --skip "$gateway" \
             --skip "$name_filter" --skip ticket_runtime::cursor_budget --skip settings_jobs::tests::ops_overrides_acceptance_tests::
@@ -494,7 +497,7 @@ jobs:
           # Queue these last so the long integration programs get slots early. Give retention
           # its own 900-second budget because its return scenarios take turns on one lock.
           retention=gateway_tests::voice::retention::
-          RUST_TEST_THREADS=16 tests --bin two-bot "$gateway" -- --skip "$visits" --skip "$retention"
+          RUST_TEST_THREADS=16 tests --bin two-bot "$gateway" -- --skip "$visits" --skip "$resumes" --skip "$retention"
           RUST_TEST_THREADS=16 tests --bin two-bot "$retention"
 
           python3 scripts/ci/side_by_side.py finish

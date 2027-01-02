@@ -29,7 +29,10 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
-use twilight_model::id::{marker::GuildMarker, Id};
+use twilight_model::id::{
+    marker::{ChannelMarker, GuildMarker},
+    Id,
+};
 use two_bot::live_gateway::LiveGateway;
 use two_bot::voice_rooms::{build_production_runtime, VoiceEventSink};
 use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
@@ -256,6 +259,22 @@ pub async fn load_boot_session(
     })
     .await
     .map_err(|_| sqlx::Error::InvalidArgument("gateway boot deadline exceeded".into()))?
+}
+
+/// Discord will not replay `session`, so events the bot had not read or saved
+/// may be gone, and nothing can say how many. The caller drops the session
+/// next, so each one is reported once. Without a session (an ordinary start, or
+/// another refusal before READY) there is nothing to lose. `code` is absent for
+/// opcode 9.
+fn report_refused_session(session: Option<&GatewaySession>, code: Option<u16>) {
+    if session.is_none() {
+        return;
+    }
+    two_bot_core::metrics::global().gateway_session_refused();
+    warn!(
+        msg = "gateway_session_refused",
+        code, "Discord refused to continue the gateway session; events may be lost"
+    );
 }
 
 fn record_resume_endpoint_policy_refusal(decision: BootDecision, configured: Option<&str>) {
@@ -756,7 +775,70 @@ async fn join_rsvp_drain(
     }
 }
 
+/// Read in dispatch order, before the independent thread activity writer can lag.
+/// On overflow, forget older comparisons rather than keeping an unbounded guild history.
+#[derive(Default)]
+struct Visibility {
+    bans: u64,
+    overwrites: u64,
+    threads: std::collections::HashMap<Id<ChannelMarker>, u64>,
+    forgotten: u64,
+}
+
+impl Visibility {
+    // Channel overwrites may also affect threads and children of a category.
+    fn channel_since(&self) -> u64 {
+        self.bans.max(self.overwrites)
+    }
+
+    fn thread_since(&self, id: Id<ChannelMarker>) -> u64 {
+        self.threads.get(&id).copied().unwrap_or(self.forgotten)
+    }
+
+    fn thread_since_dispatch(&self, text: &str) -> u64 {
+        #[derive(serde::Deserialize)]
+        struct ThreadDispatch {
+            d: ThreadId,
+        }
+        #[derive(serde::Deserialize)]
+        struct ThreadId {
+            id: Option<Id<ChannelMarker>>,
+        }
+        serde_json::from_str::<ThreadDispatch>(text)
+            .ok()
+            .and_then(|msg| msg.d.id)
+            .map_or(self.forgotten, |id| self.thread_since(id))
+    }
+
+    fn observe(&mut self, event: &Event, sequence: u64) -> u64 {
+        match event {
+            Event::RoleCreate(_)
+            | Event::RoleDelete(_)
+            | Event::RoleUpdate(_)
+            | Event::GuildUpdate(_) => {
+                self.bans = sequence;
+            }
+            Event::MemberUpdate(member) if member.user.bot => self.bans = sequence,
+            Event::ChannelUpdate(_) => self.overwrites = sequence,
+            Event::ThreadUpdate(thread) => {
+                if self.threads.len() >= 1024 {
+                    self.threads.clear();
+                    self.forgotten = sequence;
+                }
+                self.threads.insert(thread.id, sequence);
+            }
+            Event::ThreadMemberUpdate(member) => {
+                return member.id.map_or(self.forgotten, |id| self.thread_since(id));
+            }
+            _ => {}
+        }
+        0
+    }
+}
+
 struct ReceivedDispatch {
+    identities: crate::gateway_lifecycle_capture::Identities,
+    thread_since: u64,
     event: Event,
     observed_at: String,
     received: tokio::time::Instant,
@@ -778,6 +860,8 @@ impl ReceivedDispatch {
             voice_snapshot_generation: None,
             capture_guild: None,
             lifecycle_guild: None,
+            thread_since: 0,
+            identities: Default::default(),
         }
     }
 }
@@ -1330,7 +1414,7 @@ enum ReceivedWork {
         /// A MESSAGE_UPDATE decoded from its raw dispatch before Twilight's
         /// parse, with its receipt stamp. Only set while automod is active.
         edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
-        lifecycle_message: Option<LifecycleMessage>,
+        lifecycle_message: Option<Box<LifecycleMessage>>,
         extra_capture: Option<Box<GatewayCapture>>,
         checkpoint: GatewaySession,
         /// Member events may be missing before this dispatch.
@@ -1690,7 +1774,7 @@ fn apply_dispatch<I: InviteSource>(
     writer_signal: Arc<tokio::sync::Notify>,
     dispatch: Option<Box<ReceivedDispatch>>,
     edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
-    lifecycle_message: Option<LifecycleMessage>,
+    lifecycle_message: Option<Box<LifecycleMessage>>,
     extra_capture: Option<Box<GatewayCapture>>,
     checkpoint: GatewaySession,
     deadline: std::time::Duration,
@@ -1763,7 +1847,7 @@ fn apply_dispatch<I: InviteSource>(
     let mut music_departure = None;
     let mut lifecycle = Vec::new();
     let mut award_saved = false;
-    if let Some((guild, mut row)) = lifecycle_message {
+    if let Some((guild, mut row)) = lifecycle_message.map(|msg| *msg) {
         crate::gateway_lifecycle_capture::attribute_message(&mut row, pipeline.cache(), guild);
         lifecycle.push(row);
     }
@@ -1792,19 +1876,24 @@ fn apply_dispatch<I: InviteSource>(
             Event::Resumed if committed.is_none() => Some("gateway_resumed"),
             _ => None,
         };
+        let mut ids = dispatch.identities;
         event_capture = dispatch.capture_guild.and_then(|guild| {
             crate::gateway_capture::translate(
                 guild,
                 &dispatch.event,
                 pipeline.cache(),
                 pipeline.handlers().store(),
+                &mut ids,
             )
         });
         if let Some(guild) = dispatch.lifecycle_guild {
-            lifecycle.extend(crate::gateway_lifecycle_capture::dispatch(
-                guild,
-                &dispatch.event,
-            ));
+            let mut rows = crate::gateway_lifecycle_capture::dispatch(guild, &dispatch.event, ids);
+            for row in &mut rows {
+                if let Some(identity) = &mut row.identity {
+                    identity.visible_since = dispatch.thread_since;
+                }
+            }
+            lifecycle.extend(rows);
         }
         onboarding_job = writer_onboarding
             .as_ref()
@@ -2212,14 +2301,16 @@ impl DispatchCapture {
         text: &str,
         cursor: &GatewaySession,
         pending: &mut Vec<ActivityRow>,
+        visible_since: u64,
     ) -> bool {
         if !is_activity(kind) {
             return false;
         }
-        if let Some(row) = self
+        if let Some(mut row) = self
             .guild_for(kind)
             .and_then(|guild| ActivityRow::project(guild, kind, text, cursor))
         {
+            row.limit_history(visible_since);
             pending.push(row);
         }
         true
@@ -2473,6 +2564,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         membership.clone(),
     );
     let writer_membership = membership.clone();
+    let reportable_session = saved.is_some();
     let events = futures_util::stream::unfold(
         (
             shard,
@@ -2489,6 +2581,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
             None::<crate::member_list::Retry>,
             Vec::new(),
             limited_replay,
+            Visibility::default(),
+            reportable_session,
         ),
         move |(
             mut shard,
@@ -2505,6 +2599,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut member_list_retry,
             mut activity,
             mut limited_replay,
+            mut visibility,
+            mut reportable_session,
         )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
@@ -2596,6 +2692,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             // Twilight consumes the boot session from config on
                             // construction; the config clone starts a fresh IDENTIFY.
                             restart.interrupted();
+                            // The bot voluntarily abandoned the resumed session for a fresh
+                            // snapshot; a refusal on the new IDENTIFY did not lose the old one.
+                            reportable_session = false;
                             shard = Shard::with_config(shard.id(), shard.config().clone());
                             continue;
                         }
@@ -2641,11 +2740,21 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             transport_disconnected(&state, &generation, &loss).await;
                             voice_disconnected(voice.as_ref());
                             roster_watch.disconnected();
-                            let rejected = matches!(message, Message::Close(Some(ref frame)) if matches!(frame.code, 4007 | 4009));
-                            let clear = rejected || shard.session().is_none();
-                            if rejected { shard = Shard::with_config(shard.id(), shard.config().clone()); }
+                            let refused = match &message {
+                                Message::Close(Some(frame)) if matches!(frame.code, 4007 | 4009) => Some(frame.code),
+                                _ => None,
+                            };
+                            let clear = refused.is_some() || shard.session().is_none();
+                            if let Some(code) = refused {
+                                if reportable_session {
+                                    report_refused_session(received.as_ref(), Some(code));
+                                    reportable_session = false;
+                                }
+                                shard = Shard::with_config(shard.id(), shard.config().clone());
+                            }
                             if clear {
                                 // The session is gone, so an IDENTIFY follows anyway.
+                                reportable_session = false;
                                 bootstrap = None;
                                 return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity))));
                             }
@@ -2691,6 +2800,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             transport_disconnected(&state, &generation, &loss).await;
                             voice_disconnected(voice.as_ref());
                             if invalidates_session(resumable) {
+                                if reportable_session {
+                                    report_refused_session(received.as_ref(), None);
+                                    reportable_session = false;
+                                }
                                 bootstrap = None;
                                 return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity))));
                             }
@@ -2758,6 +2871,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             lose(missed);
                         }
                         let same_session = received.as_ref().is_some_and(|prev| prev.session_id == checkpoint.session_id);
+                        if !same_session {
+                            visibility = Default::default();
+                        }
                         let replayed = shard.state() != twilight_gateway::ShardState::Active;
                         liveness.fact_capture.received(checkpoint.updated_at_ms, missed > 0 || !same_session, replayed);
                         let restart_replay = restart.dispatch(
@@ -2776,18 +2892,22 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             member_list_retry = None;
                         }
                         if let Some(replay) = limited_replay.as_mut().filter(|replay| !replay.takes(&text)) {
+                            // Without this event, a real second one after it looks like a copy.
+                            liveness.fact_capture.gaps().add();
                             roster_watch.mark_dirty();
                             let unrecorded = replay.pass_over(text, &observed_at, automod_enabled)?;
                             received = Some(checkpoint.clone());
+                        reportable_session = true;
                             let unverified = liveness.covered();
                             return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, unrecorded.map(Box::new))));
                         }
                         let was_empty = activity.is_empty();
                         if header.t.as_deref().is_some_and(|kind|
-                            guild_dispatch_capture.collect_activity(kind, &text, &checkpoint, &mut activity)
+                            guild_dispatch_capture.collect_activity(kind, &text, &checkpoint, &mut activity, visibility.channel_since())
                         ) {
                             if was_empty { activity_tick.reset(); }
                             received = Some(checkpoint.clone());
+                        reportable_session = true;
                             if activity.len() == ACTIVITY_BATCH {
                                 let unverified = liveness.covered();
                                 return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, None)));
@@ -2829,19 +2949,33 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             .filter(|_| !duplicate_refused)
                             .and_then(|(guild, kind)| {
                                 crate::gateway_lifecycle_capture::message(guild, kind, &text)
-                                    .map(|row| (guild, row))
+                                    .map(|row| Box::new((guild, row)))
                             });
                         let captured_edit = !duplicate_refused && activity_kind.is_some_and(|kind|
                             lifecycle_message.is_none()
                             && !(lifecycle_guild.is_some() && kind == two_bot::channel_activity::Kind::ThreadMemberUpdate)
-                            && channel_activity.is_some_and(|capture| capture.observe(
-                                kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms,
-                            )));
+                            && channel_activity.is_some_and(|capture| {
+                                let visible_since = if kind == two_bot::channel_activity::Kind::ThreadMemberUpdate {
+                                    visibility.thread_since_dispatch(&text)
+                                } else {
+                                    visibility.channel_since()
+                                };
+                                capture.observe_since(
+                                    kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms, visible_since,
+                                )
+                            }));
                         let lifecycle_edit = lifecycle_message.is_some()
                             && activity_kind == Some(two_bot::channel_activity::Kind::MessageUpdate);
                         let extra_capture = header.t.as_deref().and_then(|kind| {
-                            GuildDispatchCapture::project(guild_dispatch_capture.guild_for(kind)?, kind, &text)
+                            let mut row = GuildDispatchCapture::project(guild_dispatch_capture.guild_for(kind)?, kind, &text)?;
+                            row.limit_ban_history(visibility.bans);
+                            Some(row)
                         });
+                        let identities = if capture.is_some() || capture_guild.is_some() || lifecycle_guild.is_some() {
+                            crate::gateway_lifecycle_capture::Identities::read(header.t.as_deref().unwrap_or_default(), &text)
+                        } else {
+                            Default::default()
+                        };
                         let parsed = if duplicate_refused {
                             None
                         } else {
@@ -2861,6 +2995,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }).await;
                         }
                         received = Some(checkpoint.clone());
+                        reportable_session = true;
                         let parsed = parsed.map(Event::from);
                         if let Some(event) = &parsed {
                             roster_watch.observe(event, refresh_store.guild_id());
@@ -2951,10 +3086,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
-                            Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, capture_guild, lifecycle_guild })
+                            let thread_since = if event.guild_id().is_some_and(|guild| is_home(&refresh_store, guild)) {
+                                visibility.observe(&event, sequence)
+                            } else { 0 };
+                            Box::new(ReceivedDispatch { identities, thread_since, event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, capture_guild, lifecycle_guild })
                         });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
-                            capture.gateway(&dispatch.event, &checkpoint);
+                            capture.gateway(&dispatch.event, &checkpoint, dispatch.identities.single.as_ref());
                         }
                         if let (Some(receipts), Some(dispatch)) = (receipts, &dispatch) {
                             receipts.observe(&dispatch.event, &dispatch.observed_at);
@@ -3152,6 +3290,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     member_list_retry,
                     activity,
                     limited_replay,
+                    visibility,
+                    reportable_session,
                 );
                 match work {
                     Ok(Some(work)) => Some((work, next)),
