@@ -7617,6 +7617,234 @@ async fn moderation_recent_ledger_failure_shows_its_reference_and_a_refusal_does
     assert_eq!(completed["outcome"], "ok");
 }
 
+fn ticket_flow_runtime(pool: PgPool, origin: String) -> Arc<CommandRuntime> {
+    use crate::ticket_runtime::{TicketConfig, TicketRuntime};
+    let executor = executor_at(origin);
+    let config = TicketConfig {
+        guild_id: "100".into(),
+        category_id: "200".into(),
+        panel_channel_id: "700".into(),
+        staff_role_id: "300".into(),
+        cooldown_seconds: two_bot_core::tickets::COOLDOWN_SECONDS,
+    };
+    let tickets = Arc::new(
+        TicketRuntime::new(
+            pool.clone(),
+            executor.clone(),
+            config,
+            std::collections::HashMap::new(),
+        )
+        .expect("ticket runtime"),
+    );
+    tickets.set_bot_id(400);
+    CommandRuntime::with_tickets(pool, executor, tickets)
+}
+
+/// A staff ticket claim in channel 600. Without `member.user`, `execute`
+/// fails with `Failure::InvalidEvidence` before touching the store while
+/// staff-role authorization still passes.
+fn ticket_flow_claim(id: &str, with_user: bool) -> Interaction {
+    let mut member = serde_json::json!({
+        "roles": ["300"],
+        "permissions": "0",
+        "deaf": false,
+        "mute": false,
+        "flags": 0
+    });
+    if with_user {
+        member["user"] = serde_json::json!({
+            "id": "501",
+            "username": "Staff",
+            "discriminator": "0",
+            "avatar": null
+        });
+    }
+    serde_json::from_value(serde_json::json!({
+        "application_id": "400",
+        "attachment_size_limit": 10485760,
+        "authorizing_integration_owners": {"0": "100"},
+        "id": id,
+        "token": "ticket-flow-token",
+        "type": 3,
+        "version": 1,
+        "guild_id": "100",
+        "channel": {"id": "600", "type": 0, "name": "ticket-member", "permissions": "0"},
+        "data": {
+            "custom_id": two_bot_core::tickets::TICKET_CLAIM_ID,
+            "component_type": 2
+        },
+        "member": member
+    }))
+    .expect("wire-format ticket claim")
+}
+
+/// Missing ticket evidence is an operational failure answered with the generic
+/// retry copy: the reply ends with the flow's exact `Ref:` and the flow fails
+/// with `ticket_action`.
+#[tokio::test]
+async fn ticket_evidence_failure_in_a_flow_shows_its_reference_and_fails_the_flow() {
+    use crate::ticket_runtime::Failure;
+    let (mock, origin) = MockRest::start(vec![204, 200]).await;
+    let pool = crate::tuning_test_support::closed_pool().await;
+    let runtime = ticket_flow_runtime(pool, origin);
+    let interaction = ticket_flow_claim("811", false);
+    let reference = two_bot_core::reference::Reference::from_snowflake(811);
+
+    let (reply, completed) =
+        flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+
+    assert_eq!(
+        reply,
+        format!("{}\n-# Ref: {reference}", Failure::InvalidEvidence.reply())
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["error_class"], "ticket_action");
+    assert_eq!(completed["ref"], reference.to_string());
+    mock.shutdown().await;
+}
+
+/// A ticket domain refusal (`NoTicket`) is not an outage: the reply carries no
+/// `Ref:` and the flow completes `ok`.
+#[tokio::test]
+async fn ticket_domain_refusal_in_a_flow_carries_no_reference() {
+    use crate::ticket_runtime::Failure;
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated test database; no credential fallback");
+    let (mock, origin) = MockRest::start(vec![204, 200]).await;
+    let runtime = ticket_flow_runtime(db.pool().clone(), origin);
+    let interaction = ticket_flow_claim("812", true);
+
+    let (reply, completed) =
+        flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+
+    assert_eq!(reply, Failure::NoTicket.reply());
+    assert!(!reply.contains("Ref:"), "refusal must not cite a ref");
+    assert_eq!(completed["outcome"], "ok");
+    assert!(completed.get("error_class").is_none_or(|v| v.is_null()));
+    mock.shutdown().await;
+    db.close().await.expect("drop own disposable database");
+}
+
+const PRIVACY_FLOW_GUILD: u64 = 100000000000000441;
+const PRIVACY_FLOW_MEMBER: u64 = 100000000000000442;
+
+fn privacy_flow_runtime(pool: PgPool, origin: String) -> Arc<CommandRuntime> {
+    let mut privacy_gates = gates(false, false);
+    privacy_gates.configured_guild = Some(PRIVACY_FLOW_GUILD);
+    CommandRuntime::new(
+        pool,
+        executor_at(origin),
+        router_with_commands(privacy_gates),
+        PRIVACY_FLOW_GUILD,
+        false,
+    )
+}
+
+/// A `/privacy` deletion store outage shows the flow's exact `Ref:` and
+/// completes `failed` with `privacy_store` across request, status and receipt.
+#[tokio::test]
+async fn privacy_deletion_store_outage_in_a_flow_shows_its_reference() {
+    let pool = crate::tuning_test_support::closed_pool().await;
+    for (idx, (subcommand, request_id)) in [
+        ("delete", None),
+        ("deletion-status", Some("del-0123")),
+        ("deletion-receipt", Some("del-0123")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let runtime = privacy_flow_runtime(pool.clone(), origin);
+        let mut interaction = privacy_request_interaction_in(
+            PRIVACY_FLOW_GUILD,
+            PRIVACY_FLOW_MEMBER,
+            subcommand,
+            request_id,
+        );
+        let id = 100000000000000450 + idx as u64;
+        interaction.id = Id::new(id);
+        let reference = two_bot_core::reference::Reference::from_snowflake(id);
+
+        let (reply, completed) =
+            flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+
+        assert_eq!(
+            reply,
+            format!(
+                "{}\n-# Ref: {reference}",
+                crate::privacy_command::STORE_FAILURE_REPLY
+            ),
+            "{subcommand}"
+        );
+        assert_eq!(completed["outcome"], "failed", "{subcommand}");
+        assert_eq!(completed["error_class"], "privacy_store", "{subcommand}");
+        assert_eq!(completed["ref"], reference.to_string(), "{subcommand}");
+        mock.shutdown().await;
+    }
+}
+
+/// `/privacy` deletion `InvalidArgument` refusals (pending cap on `delete`,
+/// unknown request id on status and receipt) keep the plain reply with no
+/// `Ref:` and complete `ok`.
+#[tokio::test]
+async fn privacy_deletion_refusals_in_a_flow_carry_no_reference() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated test database; no credential fallback");
+    let guild_s = PRIVACY_FLOW_GUILD.to_string();
+    let member_s = PRIVACY_FLOW_MEMBER.to_string();
+    for i in 0..5 {
+        two_bot_cutover::deletion_intake::request_member_deletion(
+            db.pool(),
+            &guild_s,
+            &member_s,
+            &format!("seed-pending-{i}"),
+        )
+        .await
+        .expect("seed pending deletion request");
+    }
+    for (idx, (subcommand, request_id)) in [
+        ("delete", None),
+        ("deletion-status", Some("del-unknown")),
+        ("deletion-receipt", Some("del-unknown")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let runtime = privacy_flow_runtime(db.pool().clone(), origin);
+        let mut interaction = privacy_request_interaction_in(
+            PRIVACY_FLOW_GUILD,
+            PRIVACY_FLOW_MEMBER,
+            subcommand,
+            request_id,
+        );
+        interaction.id = Id::new(100000000000000460 + idx as u64);
+
+        let (reply, completed) =
+            flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+
+        assert_eq!(
+            reply,
+            crate::privacy_command::STORE_FAILURE_REPLY,
+            "{subcommand}"
+        );
+        assert!(!reply.contains("Ref:"), "{subcommand}: {reply}");
+        assert_eq!(completed["outcome"], "ok", "{subcommand}");
+        assert!(
+            completed.get("error_class").is_none_or(|v| v.is_null()),
+            "{subcommand}: {completed}"
+        );
+        mock.shutdown().await;
+    }
+    db.close().await.expect("drop own disposable database");
+}
+
 /// `/game-price` over the shared TWO examples (test/fixtures/two, consumed unchanged).
 mod game_price_two_examples {
     use super::*;
