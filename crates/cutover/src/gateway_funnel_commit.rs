@@ -15,7 +15,6 @@ use two_bot_core::{
 use super::checkpoint::{
     CheckedSave, CheckpointReply, Held, MismatchTrust, Row, SaveMode, SaveOutcome,
 };
-use super::two_bots::{only_messages, Turn};
 use super::{
     decode_error, insert_event, milestone_event, record_changed, voice_visits, GatewaySessionStore,
 };
@@ -442,7 +441,7 @@ impl GatewaySessionStore {
             sequences.iter().copied().map(applied).collect()
         };
 
-        // Only a dispatch with a milestone or voice half, and a save while another bot
+        // Only a dispatch with a milestone or voice event, and a save while another bot
         // may run, take the extra round trips further down.
         let alone = row.held().is_none_or(|held| held.place() == self.shard_id)
             && !row.begins(&cursor.session_id, self.shard_id);
@@ -452,7 +451,7 @@ impl GatewaySessionStore {
                     .batch
                     .events
                     .iter()
-                    .any(|event| is_message_milestone(event) || voice_visits::is_voice_half(event))
+                    .any(|event| is_message_milestone(event) || voice_visits::is_voice(event))
             })
         {
             // Keep COMMIT as a separate client decision. A writer killed while
@@ -504,10 +503,8 @@ impl GatewaySessionStore {
         let mut tx = self.pool.begin().await?;
         self.lock_funnel_checkpoint(&mut tx, false).await?;
         let (slot, turn) = self.place_for(&row, &mut tx, &cursor).await?;
-        if turn != Turn::Newest {
-            for write in &mut writes {
-                only_messages(&mut write.batch);
-            }
+        for write in &mut writes {
+            turn.keep_own(write.session.updated_at_ms, &mut write.batch);
         }
         let applied = slot.prior_sequence_for(&cursor.session_id);
         // The checkpoint skips dispatches it already applied, so those
@@ -523,7 +520,8 @@ impl GatewaySessionStore {
             .collect();
         let mut voice_batches: Vec<&mut Vec<FunnelEvent>> =
             fresh.iter_mut().map(|batch| &mut batch.events).collect();
-        voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut voice_batches).await?;
+        self.keep_one_row_per_half(&mut tx, &cursor, &mut voice_batches)
+            .await?;
         self.settle_message_milestones(&mut tx, fresh).await?;
         let save = CheckedSave::from_slot(&slot, None, &cursor.session_id, sequence);
         let mode = SaveMode::FunnelGroup {

@@ -133,12 +133,12 @@ If somebody starts a second bot by hand, it depends on Discord what happens:
   repeats after each start. On a successful resume, Discord replays events after the saved position.
 - Discord refuses, and the second bot begins a session of its own. Then both bots go on, and
   Discord can send a message to only one of them. Each saves the messages that it gets, and
-  the bots answer a text command once. The older one also saves joins and leaves until the
-  newer one receives its first server list, plus five seconds for delayed events. The bots
-  compare joins and leaves to avoid duplicate welcomes and goodbyes. If a bot lacks the
-  start of a stay, a rapid return or a replay more than five seconds later can make the
-  leave ambiguous. After that overlap only the newest bot saves joins, leaves
-  and anything else. If that bot ends, the other one goes on for two minutes.
+  the bots answer a text command once. The older one also saves joins, leaves and voice visits
+  until the newer one receives its first server list, plus five seconds for delayed events. The
+  bots compare joins, leaves and voice visits to avoid duplicate welcomes, goodbyes and visits.
+  If a bot lacks the start of a stay, a rapid return or a replay more than five seconds later can
+  make the leave ambiguous. After that overlap only the newest bot saves joins, leaves, voice
+  visits and anything else. If that bot ends, the other one goes on for two minutes.
   Its next message after that makes it exit with code 1. On restart it can take over the stopped bot's
   session and receive missed events if Discord accepts the resume.
 - If the older bot stops before it has saved everything, restart it promptly. It can wait
