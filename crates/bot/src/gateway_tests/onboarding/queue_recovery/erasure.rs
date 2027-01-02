@@ -597,6 +597,31 @@ async fn assert_member_erased(bench: &Bench, member: u64, point: usize) {
     );
 }
 
+async fn step_within<T>(
+    bench: &Bench,
+    lane: &PauseLane,
+    point: usize,
+    step: &str,
+    future: impl Future<Output = T>,
+) -> T {
+    match tokio::time::timeout(DEADLINE, future).await {
+        Ok(value) => value,
+        Err(_) => {
+            let jobs: Vec<(i64, String, i32)> = sqlx::query_as(
+                "SELECT seq, state, attempts FROM gateway_onboarding_jobs ORDER BY seq",
+            )
+            .fetch_all(bench.db.pool())
+            .await
+            .unwrap_or_default();
+            panic!(
+                "point {point}: timed out at {step} (attempts={}, pause_at={}, jobs={jobs:?})",
+                lane.attempts.load(Ordering::SeqCst),
+                lane.pause_at.load(Ordering::SeqCst),
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
     let mut bench = Bench::new().await;
@@ -605,7 +630,14 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
         let lane = PauseLane::new();
         let (ws, runner) = bench.start_with(legacy_runtime(&bench, lane.clone())).await;
         ws.send(resumed(2)).await;
-        wait_sequence(&bench.store(), 2).await;
+        step_within(
+            &bench,
+            &lane,
+            0,
+            "resume seq 2",
+            wait_sequence(&bench.store(), 2),
+        )
+        .await;
 
         let mut seq = 3_u64;
         let mut expected_others = Vec::new();
@@ -625,8 +657,22 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
                 &["shooters"],
             ))
             .await;
-            lane.reached.notified().await;
-            wait_job_started(&bench, first_seq, true).await;
+            step_within(
+                &bench,
+                &lane,
+                point,
+                "lane.reached",
+                lane.reached.notified(),
+            )
+            .await;
+            step_within(
+                &bench,
+                &lane,
+                point,
+                "first_seq started",
+                wait_job_started(&bench, first_seq, true),
+            )
+            .await;
 
             ws.send(game_choice(
                 waiting_seq,
@@ -637,9 +683,16 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
             .await;
             // At point 0 (ack) and point 10 (reply), the first choice does not hold
             // the game_picker lock, so the waiting choice can complete before polling.
-            wait_job_started(&bench, waiting_seq, matches!(point, 1..=9)).await;
+            step_within(
+                &bench,
+                &lane,
+                point,
+                "waiting_seq started",
+                wait_job_started(&bench, waiting_seq, matches!(point, 1..=9)),
+            )
+            .await;
 
-            bench.erase(member).await;
+            step_within(&bench, &lane, point, "bench.erase", bench.erase(member)).await;
             lane.pause_at.store(usize::MAX, Ordering::SeqCst);
             lane.resume.notify_one();
 
@@ -650,8 +703,15 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
                 &["horror"],
             ))
             .await;
-            for done in [first_seq, waiting_seq, other_seq] {
-                assert_eq!(bench.settled(done).await, ("completed".into(), 1));
+            for (label, done) in [
+                ("first_seq settled", first_seq),
+                ("waiting_seq settled", waiting_seq),
+                ("other_seq settled", other_seq),
+            ] {
+                assert_eq!(
+                    step_within(&bench, &lane, point, label, bench.settled(done)).await,
+                    ("completed".into(), 1)
+                );
             }
             assert_member_erased(&bench, member, point).await;
             expected_others.push(other);
@@ -662,7 +722,14 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
         );
         assert_eq!(bench.recorded(EVENT_CHANNEL_ROUTED).await, expected_others);
         assert!(!runner.task.is_finished());
-        runner.stop().await;
+        step_within(
+            &bench,
+            &lane,
+            GAME_CHOICE_REQUESTS,
+            "runner.stop",
+            runner.stop(),
+        )
+        .await;
     })
     .await;
     bench.finish(result).await;
