@@ -14,7 +14,9 @@ use twilight_model::gateway::event::Event;
 use two_bot_core::sticky::store;
 
 /// The bot has posted the old text, and does not have the answer yet when the text changes.
-async fn new_text_during_the_post(deletes: impl IntoIterator<Item = ScriptedResponse>) -> World {
+pub(super) async fn new_text_during_the_post(
+    deletes: impl IntoIterator<Item = ScriptedResponse>,
+) -> World {
     let world = World::with_deletes(deletes).await;
     due_again(world.pool()).await;
     let changed = async {

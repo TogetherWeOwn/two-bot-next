@@ -285,6 +285,8 @@ const SATURATION_LOG_WINDOW_SECS: u64 = 60;
 #[derive(Default)]
 struct DispatchTasks {
     stopped: bool,
+    /// Kept after it ends, because one process does this work once.
+    sticky_start: Option<tokio::task::AbortHandle>,
     sticky_cleanup: Option<tokio::task::AbortHandle>,
     help: help_ingress::HelpTasks,
     lfg_deletes: LfgDeleteQueue,
@@ -481,8 +483,9 @@ impl Drop for CommandDispatchGuard {
             handle.abort();
         }
         tasks.sticky_waits.clear();
-        if let Some(cleanup) = tasks.sticky_cleanup.take() {
-            cleanup.abort();
+        let stickies = [tasks.sticky_start.take(), tasks.sticky_cleanup.take()];
+        for handle in stickies.into_iter().flatten() {
+            handle.abort();
         }
         for handle in tasks.other_guild_replies.drain(..) {
             handle.abort();
@@ -1089,7 +1092,8 @@ impl CommandRuntime {
         observed_at: &str,
     ) -> bool {
         if self.automations && matches!(event, Event::Ready(_) | Event::Resumed) {
-            self.run_sticky_cleanup(true);
+            self.start_stickies();
+            self.run_sticky_cleanup();
         }
         if self.dispatch_help(event, received) {
             return true;
@@ -1217,7 +1221,7 @@ impl CommandRuntime {
     pub(crate) fn dispatch_guard(self: &Arc<Self>) -> CommandDispatchGuard {
         // The scheduled ticker can post before the first READY or RESUMED.
         if self.automations {
-            self.run_sticky_cleanup(true);
+            self.run_sticky_cleanup();
         }
         CommandDispatchGuard(Arc::clone(self))
     }
@@ -1230,7 +1234,19 @@ impl CommandRuntime {
         self.executor.clone()
     }
 
-    fn run_sticky_cleanup(&self, bot_started: bool) {
+    /// Discord can replay messages before it confirms the connection. So the clean-up may run
+    /// already, and that says nothing about this work.
+    fn start_stickies(&self) {
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped || tasks.sticky_start.is_some() {
+            return;
+        }
+        let cleanup = Arc::clone(&self.sticky_cleanup);
+        let task = tokio::spawn(cleanup.start(self.weak_self.clone()));
+        tasks.sticky_start = Some(task.abort_handle());
+    }
+
+    fn run_sticky_cleanup(&self) {
         let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped {
             return;
@@ -1240,7 +1256,7 @@ impl CommandRuntime {
             self.sticky_cleanup.wake();
         } else {
             let cleanup = Arc::clone(&self.sticky_cleanup);
-            let task = tokio::spawn(cleanup.run(self.weak_self.clone(), bot_started));
+            let task = tokio::spawn(cleanup.run(self.weak_self.clone()));
             tasks.sticky_cleanup = Some(task.abort_handle());
         }
     }
@@ -2875,7 +2891,7 @@ impl CommandRuntime {
         }
     }
 
-    fn repost_sticky_later(&self, channel: u64, message: u64, wait: Duration) {
+    pub(crate) fn repost_sticky_later(&self, channel: u64, message: u64, wait: Duration) {
         let mut tasks = self.tasks.lock().expect("command task scope");
         self.repost_sticky_later_locked(&mut tasks, channel, message, wait);
     }
@@ -3465,7 +3481,7 @@ impl CommandRuntime {
                 two_bot_core::interaction_scope::record_failure("sticky_store");
                 warn!(reason = db_class(&err), "sticky delete failed");
                 // If only the answer was lost, the store keeps a message to delete.
-                self.run_sticky_cleanup(false);
+                self.run_sticky_cleanup();
                 self.audit(
                     &guild_id,
                     Some(&actor_id),
@@ -3973,7 +3989,7 @@ impl CommandRuntime {
             .sticky_cleanup
             .delete(channel_id, message_id, reason)
             .await;
-        self.run_sticky_cleanup(false);
+        self.run_sticky_cleanup();
         tried
     }
 
