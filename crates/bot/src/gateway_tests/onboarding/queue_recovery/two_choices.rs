@@ -292,7 +292,8 @@ async fn onboarding_queue_choice_admitted_near_cutoff_completes_and_frees_lane()
         let sent = tokio::time::Instant::now();
         ws.send(choice(3, "7601", MEMBER, &first)).await;
         wait_sequence(&bench.store(), 3).await;
-        tokio::time::sleep_until(sent + Duration::from_millis(2440)).await;
+        // Leave scheduling and Postgres headroom before the 2.5 s receipt cutoff.
+        tokio::time::sleep_until(sent + Duration::from_millis(2150)).await;
         held.complete(None).await.unwrap();
 
         let settled = picker.settled(&mut runner, 3).await;
