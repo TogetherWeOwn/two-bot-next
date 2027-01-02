@@ -49,6 +49,7 @@ impl GuildDispatchCapture {
             user: None,
             channel: d.channel_id,
             metadata: Metadata::default(),
+            identity: None,
         };
         row.metadata = match kind {
             "MESSAGE_CREATE" => {

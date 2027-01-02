@@ -1,8 +1,9 @@
 import { Container } from "@cloudflare/containers";
-import { MUSIC_HOST } from "../music-bridge.ts";
-import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
+import { MUSIC_HOST, permissionUnverified, startRefusal } from "../music-bridge.ts";
+import { AUTOPLAY_TURN_MS, ENDED, FREED, type MusicEnv, type MusicSettings, notListening, notPermitted, SNOWFLAKE, STALE, START_CHECK_MS,
+  UNAVAILABLE } from "./guild.ts";
 import { control, NEEDS_HISTORY, type Press, type PressResult } from "./interactions.ts";
-import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
+import { boundedBody, playerCommand, readBody, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled, readPosition } from "./lyrics.ts";
 import { autoplayCandidates, eligibleVoice, humansPresent, musicCommandId, privateJson, readback } from "./autoplay.ts";
 import { type LiveHint, nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
@@ -10,6 +11,7 @@ import { cardEnv, cardUpdate } from "./card.ts";
 import type { HistorySong } from "./history.ts";
 import { playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
+import { musicRefusal } from "./permissions.ts";
 
 const SESSION = "session";
 const NOTHING_PLAYING = "Nothing is playing.";
@@ -21,6 +23,8 @@ const soakSeconds = (env: MusicEnv) => {
   return Number.isInteger(seconds) && seconds > 0 && seconds <= 900 ? seconds : 0;
 };
 const RESUME_BYTES = 256 * 1024;
+/** The songs that can wait in a player. */
+const MAX_UPCOMING = 100;
 const START_RETRY_RESERVE_MS = 3_000;
 const START_RETRY_MIN_MS = 10_000;
 
@@ -32,9 +36,40 @@ const cardLook = (guild: { settings(): Promise<MusicSettings> }): Promise<CardLo
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true; requested_at_ms?: number;
   live?: LiveHint };
+/** The saved queues still to come back, each as its `opened_ms` and its songs, and for how long they can. */
+export type Awaited = { saves: [number, number][]; ms: number };
+/** What a player tells of its queue. */
+type Told = { current: string | null; upcoming: string[]; opened_ms: number; restored?: number[] };
+export type EnqueueRefusal = "already_queued" | "queue_full";
 type RemoveMine = Extract<PlayerCommand, { action: "remove_mine" }>;
 type Join = { action: "join" };
 type ContainerCommand = Enqueue | Join | Exclude<PlayerCommand, RemoveMine> | (RemoveMine & { requester: string });
+
+/** 403 unless `member` is in `channel` now, 503 when Discord can't say. */
+async function absent(token: string, guild: string, channel: string, member: string, limit: number): Promise<403 | 503 | undefined> {
+  const read = AbortSignal.timeout(Math.min(limit, 3_000));
+  try {
+    const voice = await fetch(`https://discord.com/api/v10/guilds/${guild}/voice-states/${member}`, {
+      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: read,
+    });
+    const data = voice.ok ? await boundedBody(voice, 4096, read) : undefined;
+    if (!voice.ok) void voice.body?.cancel().catch(() => {});
+    if (!data || read.aborted) return voice.status === 404 ? 403 : 503;
+    const state = JSON.parse(new TextDecoder().decode(data));
+    return state?.user_id !== member || state.channel_id !== channel ? 403 : undefined;
+  } catch {
+    return 503;
+  }
+}
+
+/**
+ * Presence and permission, read together after the last wait before a start goes to the player: [presence, permission].
+ * Discord can't check and start in one step, so a move or a lost permission after these answers still starts.
+ */
+const startRefusals = (token: string, guild: string, channel: string, member: string, limit: number) => Promise.all([
+  absent(token, guild, channel, member, limit),
+  musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(limit, START_CHECK_MS))),
+]);
 
 async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
   const raw = request.headers.get("x-music-epoch") ?? "";
@@ -62,6 +97,16 @@ export class MusicBot extends Container<MusicEnv> {
   private admitting = false;
   private commandLaunch: { epoch: number; ready: Promise<void> } | undefined;
   private stopped = 0;
+  /** The session a member's start launched, until the player may have taken a song, a Join or a saved queue. A refused start must not leave it running. */
+  private unused: Session | undefined;
+  /** Starts and saved queues now waiting on this player. */
+  private starts: number | undefined;
+  /** The player that a refused start is freeing, or freed last. */
+  private freeing: { epoch: number; done: Promise<void> } | undefined;
+  /** Settles once a Start Autoplay that is waiting on this player has turned radio on or was refused. */
+  private autoplayStart: { epoch: number; done: Promise<unknown> } | undefined;
+  /** Epoch and reason of the refusal just before this write, so a run of the same one is logged once. Any accepted write clears it. */
+  private refusedSave: string | undefined;
 
   static {
     this.outboundByHost = { [MUSIC_HOST]: containerRequest };
@@ -94,6 +139,7 @@ export class MusicBot extends Container<MusicEnv> {
   async launch(session: Session, deadline?: number): Promise<void> {
     if (this.admitting) throw Error("launch already in progress");
     this.admitting = true;
+    this.unused = undefined;
     try { await MusicBot.#launch(this, session, deadline); }
     finally { this.admitting = false; }
   }
@@ -166,44 +212,109 @@ export class MusicBot extends Container<MusicEnv> {
     await bot.ctx.storage.put(SESSION, { ...launch, phase: "running" });
   }
 
+  /** Runs what may fill the player. If a member's start launched it and it took nothing, the last to give up frees it. */
+  static async #start<T>(bot: MusicBot, epoch: number, run: () => Promise<T>): Promise<T | typeof FREED> {
+    if (bot.freeing?.epoch === epoch) {
+      await bot.freeing.done;
+      return FREED;
+    }
+    bot.starts = (bot.starts ?? 0) + 1;
+    try { return await run(); } finally {
+      bot.starts--;
+      const { unused } = bot;
+      if (unused && !bot.starts) {
+        bot.unused = undefined;
+        if (bot.stopped < unused.epoch) {
+          const done = MusicBot.#retire(bot, unused).catch(() => {});
+          bot.freeing = { epoch: unused.epoch, done };
+          bot.ctx.waitUntil(done);
+        }
+      }
+    }
+  }
+
   async enqueue(room: Session, member: string, recording: string, duration: number, expires: number, playNext = false,
-    requested_at_ms?: number, live?: LiveHint): Promise<number | "already_queued"> {
+    requested_at_ms?: number, live?: LiveHint, awaited?: Awaited): Promise<number | EnqueueRefusal | "permission_unverified" | typeof FREED> {
     const { guild, channel, epoch, identity } = room;
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
       || !Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isSafeInteger(expires)) return 400;
-    if (!await MusicBot.#awake(this, room, expires)) return 409;
-    const response = await MusicBot.#playerCommand(this, room, member,
-      { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member,
-        ...(requested_at_ms === undefined ? {} : { requested_at_ms }),
-        ...(live && { live }),
-        ...(playNext && { play_next: true }) }, expires);
-    void response.body?.cancel().catch(() => {});
-    if (response.status === 200 && response.headers.get("x-music-enqueue-result") === "already_queued") return "already_queued";
-    return [204, 403, 408, 409].includes(response.status) ? response.status : 503;
+    return MusicBot.#start(this, room.epoch, async () => {
+      if (!await MusicBot.#awake(this, room, expires, true)) return 409;
+      if (awaited) {
+        // An older player keeps no places free, so the queue that comes back would push songs out.
+        const told = await MusicBot.#told(this, room, expires);
+        if (!told) return 503;
+        const songs = awaited.saves.reduce((sum, [opened, count]) => sum + (opened === told.opened_ms ? 0 : count), 0);
+        if (!told.restored && told.upcoming.length + (told.current ? 1 : 0) + songs > MAX_UPCOMING) {
+          MusicBot.#needed(this, epoch);
+          return "queue_full";
+        }
+      }
+      const response = await MusicBot.#playerCommand(this, room, member,
+        { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member,
+          ...(requested_at_ms === undefined ? {} : { requested_at_ms }),
+          ...(live && { live }),
+          ...(playNext && { play_next: true }) }, expires, awaited);
+      void response.body?.cancel().catch(() => {});
+      if (permissionUnverified(response)) return "permission_unverified";
+      const refusal = response.headers.get("x-music-enqueue-result");
+      if (response.status === 200 && refusal === "already_queued" || response.status === 409 && refusal === "queue_full") return refusal;
+      return [204, 403, 408, 409].includes(response.status) ? response.status : 503;
+    });
   }
 
-  async join(room: Session, member: string, expires: number): Promise<number> {
-    if (!await MusicBot.#awake(this, room, expires)) return 409;
-    const response = await MusicBot.#playerCommand(this, room, member, { action: "join" }, expires);
-    void response.body?.cancel().catch(() => {});
-    return response.status;
+  /** `autoplay` is the count of staff choices a Start Autoplay read: radio goes on only once the player took the Join. */
+  async join(room: Session, member: string, expires: number, autoplay?: number): Promise<number | typeof FREED> {
+    const joining = MusicBot.#start(this, room.epoch, async () => {
+      if (!await MusicBot.#awake(this, room, expires, true)) return 409;
+      const response = await MusicBot.#playerCommand(this, room, member, { action: "join" }, expires);
+      void response.body?.cancel().catch(() => {});
+      if (response.status === 204 && autoplay !== undefined) {
+        await this.env.GUILD_MUSIC.getByName(room.guild).startAutoplay(room.guild, autoplay).catch(() => {});
+      }
+      return response.status;
+    });
+    if (autoplay !== undefined) this.autoplayStart = { epoch: room.epoch, done: joining.catch(() => {}) };
+    return joining;
   }
 
   async restore(room: Session, state: string, expires: number): Promise<number> {
-    if (!await MusicBot.#awake(this, room, expires)) return 409;
-    const response = await MusicBot.#sendCommand(this, room, state, expires);
-    void response.body?.cancel().catch(() => {});
-    return response.status;
+    const answer = await MusicBot.#start(this, room.epoch, async () => {
+      if (!await MusicBot.#awake(this, room, expires)) return 409;
+      const response = await MusicBot.#sendCommand(this, room, state, expires);
+      void response.body?.cancel().catch(() => {});
+      return response.status;
+    });
+    return answer === FREED ? 409 : answer;
   }
 
-  static async #awake(bot: MusicBot, room: Session, expires: number): Promise<boolean> {
+  /** The player's `opened_ms`, and the saved queues it took. An older player does not tell those: it takes only the first,
+   * answers 204 to every other, and has the first one's `opened_ms` from then on. */
+  async restored(room: Session, expires: number): Promise<Told | undefined> {
+    const told = await MusicBot.#start(this, room.epoch, async () =>
+      await MusicBot.#awake(this, room, expires) ? MusicBot.#told(this, room, expires) : undefined);
+    return told === FREED ? undefined : told;
+  }
+
+  static async #told(bot: MusicBot, room: Session, expires: number): Promise<Told | undefined> {
+    const response = await MusicBot.#sendCommand(bot, room, { action: "status" }, expires);
+    if (response.status !== 200) return void response.body?.cancel().catch(() => {});
+    const body = await boundedBody(response, 8_192, AbortSignal.timeout(2_000));
+    return body && JSON.parse(new TextDecoder().decode(body));
+  }
+
+  static async #awake(bot: MusicBot, room: Session, expires: number, start = false): Promise<boolean> {
     const { epoch } = room;
     const current = await MusicBot.#session(bot);
     if (bot.stopped >= epoch || Date.now() >= expires || current && current.epoch !== epoch) return false;
     if (!current || bot.commandLaunch?.epoch === epoch) {
       if (!bot.commandLaunch) {
-        const ready = bot.launch(room, expires).finally(() => { bot.commandLaunch = undefined; });
+        const ready = bot.launch(room, expires).catch((error) => {
+          bot.unused = undefined; // The failed launch already freed the player.
+          throw error;
+        }).finally(() => { bot.commandLaunch = undefined; });
+        if (start) bot.unused = room;
         bot.commandLaunch = { epoch, ready };
       }
       if (bot.commandLaunch.epoch !== epoch) return false;
@@ -217,22 +328,31 @@ export class MusicBot extends Container<MusicEnv> {
     const session = await MusicBot.#session(this);
     if (session?.epoch !== epoch || session.key !== key || session.phase !== "running" || session.qualification
       || this.stopped >= epoch) return reply(409);
-    const bytes = await boundedBody(request, RESUME_BYTES, AbortSignal.timeout(2_000));
-    if (!bytes) return reply(400);
-    let text: string, save: unknown;
+    const refuse = (reason: "too_large" | "unreadable" | "malformed") => {
+      const refusal = `${epoch}:${reason}`;
+      if (this.refusedSave !== refusal) console.warn(JSON.stringify({ event: "music_save_refused", reason }));
+      this.refusedSave = refusal;
+      return reply(400);
+    };
+    const bytes = await readBody(request, RESUME_BYTES, AbortSignal.timeout(2_000));
+    if (typeof bytes === "string") return refuse(bytes);
+    let text: string, save: unknown, holds: number[] | null;
     try {
       text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
       save = JSON.parse(text);
-    } catch { return reply(400); }
+      holds = JSON.parse(request.headers.get("x-music-holds") ?? "null");
+    } catch { return refuse("malformed"); }
+    if (holds !== null && !(Array.isArray(holds) && holds.every(Number.isSafeInteger))) return refuse("malformed");
     const guild = this.env.GUILD_MUSIC.getByName(session.guild);
     if (save === "ended") await guild.endResume(session.identity, epoch);
     else if (save === "replaced") {
       await guild.interruptResume(session.identity, epoch);
       this.ctx.waitUntil(MusicBot.#retire(this, session));
     }
-    else if (save === null) await guild.saveResume(session.identity, epoch, null);
-    else if (typeof save === "object" && !Array.isArray(save)) await guild.saveResume(session.identity, epoch, text);
-    else return reply(400);
+    else if (save === null) await guild.saveResume(session.identity, epoch, null, holds);
+    else if (typeof save === "object" && !Array.isArray(save)) await guild.saveResume(session.identity, epoch, text, holds);
+    else return refuse("malformed");
+    this.refusedSave = undefined;
     return reply(204);
   }
 
@@ -265,7 +385,8 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#sendCommand(this, room, { action: "status" }, expires);
   }
 
-  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue | Join, expires: number): Promise<Response> {
+  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue | Join, expires: number,
+    awaited?: Awaited): Promise<Response> {
     const { guild, channel, epoch, identity } = room;
     const reject = (status: number) => new Response(null, { status });
     const token = bot.env[`MUSIC_BOT_TOKEN_${identity}`];
@@ -277,21 +398,32 @@ export class MusicBot extends Container<MusicEnv> {
     if (!live(await MusicBot.#session(bot))) return reject(409);
     const left = expires - Date.now();
     if (left <= 0) return reject(408);
-    const read = AbortSignal.timeout(Math.min(left, 3_000));
-    const voice = await fetch(`https://discord.com/api/v10/guilds/${guild}/voice-states/${member}`, {
-      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: read,
-    });
-    const data = voice.ok ? await boundedBody(voice, 4096, read) : undefined;
-    if (!voice.ok) void voice.body?.cancel().catch(() => {});
-    if (!data || read.aborted) return reject(voice.status === 404 ? 403 : 503);
-    const state = JSON.parse(new TextDecoder().decode(data));
-    if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
+    // These start or restart audio. Pause, skip and stop stay open so any member in the room can always quiet it.
+    const starts = ["enqueue", "join", "resume", "previous"].includes(command.action);
+    const away = await absent(token, guild, channel, member, left);
+    if (away) return starts ? startRefusal(away) : reject(away);
     const body = command.action === "remove_mine" ? { ...command, requester: member } : command;
-    return MusicBot.#sendCommand(bot, room, body, expires);
+    if (!starts) return MusicBot.#sendCommand(bot, room, body, expires);
+    const remaining = expires - Date.now();
+    if (remaining <= 0) return reject(408);
+    // Read after voice, so a permission lost during the voice read is caught.
+    const refused = await musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(remaining, START_CHECK_MS)));
+    if (refused) return startRefusal(refused);
+    const session = await MusicBot.#session(bot);
+    const rest = expires - Date.now();
+    if (rest <= 0) return reject(408);
+    const again = (await startRefusals(token, guild, channel, member, rest)).find(Boolean);
+    if (again) return startRefusal(again);
+    return MusicBot.#dispatch(bot, room, body, expires, session, awaited);
   }
 
   static async #sendCommand(bot: MusicBot, room: Session, command: ContainerCommand | string, expires: number): Promise<Response> {
-    const session = await MusicBot.#session(bot);
+    return MusicBot.#dispatch(bot, room, command, expires, await MusicBot.#session(bot));
+  }
+
+  /** Sends without waiting first, so a start goes out on the answers just read. */
+  static async #dispatch(bot: MusicBot, room: Session, command: ContainerCommand | string, expires: number,
+    session: Stored | undefined, awaited?: Awaited): Promise<Response> {
     const remaining = expires - Date.now();
     if (!Number.isSafeInteger(expires) || remaining <= 0) return new Response(null, { status: 408 });
     const container = bot.ctx.container;
@@ -299,14 +431,33 @@ export class MusicBot extends Container<MusicEnv> {
       || session.epoch !== room.epoch || bot.stopped >= room.epoch || session.identity !== room.identity
       || session.guild !== room.guild || session.channel !== room.channel) return new Response(null, { status: 409 });
     const saved = typeof command === "string";
-    return container.getTcpPort(bot.defaultPort).fetch(`http://music/${saved ? "restore" : "control"}`, {
+    const request = container.getTcpPort(bot.defaultPort).fetch(`http://music/${saved ? "restore" : "control"}`, {
       method: "POST", signal: AbortSignal.timeout(remaining),
-      headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
+      headers: { "x-music-session": session.key, "x-music-command-expires": String(expires),
+        // A header, because an older player refuses a body field it does not know.
+        ...(awaited && { "x-music-saved": JSON.stringify(awaited) }) },
       body: saved ? command : JSON.stringify(command),
     });
+    if (!saved && command.action !== "enqueue" && command.action !== "join") return request;
+    // Only these can fill a player, and it stays empty if it refused. Without a clear answer it may have taken them.
+    // A full queue is no such refusal: an empty player gives it when it keeps its places for a saved queue on its way.
+    let refused = false;
+    try {
+      const response = await request;
+      refused = response.status >= 400 && response.status < 500 && response.headers.get("x-music-enqueue-result") !== "queue_full";
+      return response;
+    } finally {
+      if (!refused) MusicBot.#needed(bot, room.epoch);
+    }
+  }
+
+  static #needed(bot: MusicBot, epoch: number) {
+    if (bot.unused?.epoch === epoch) bot.unused = undefined;
   }
 
   static async #retire(bot: MusicBot, session: Session) {
+    // In-flight commands may still hold a running snapshot while destroy waits or fails.
+    bot.stopped = Math.max(bot.stopped, session.epoch);
     await bot.destroy().catch(() => {});
     if (!bot.ctx.container?.running) return MusicBot.#end(bot, session);
     const current = await MusicBot.#session(bot);
@@ -314,6 +465,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   static async #end(bot: MusicBot, session: Session) {
+    if (bot.unused?.epoch === session.epoch) bot.unused = undefined;
     if ((await MusicBot.#session(bot))?.epoch === session.epoch) await bot.ctx.storage.delete(SESSION);
     await bot.env.GUILD_MUSIC.getByName(session.guild).release(session.identity, session.epoch);
   }
@@ -393,8 +545,17 @@ export class MusicBot extends Container<MusicEnv> {
     if (session?.epoch !== epoch || session.phase !== "running" || session.qualification || this.stopped >= epoch
       || !container?.running || remaining <= 0) return ENDED;
     if (!button || button.marker !== session.cardMarker) return STALE;
-    const signal = AbortSignal.timeout(remaining);
     if (button.action === "seek_back" || button.action === "seek_forward") return MusicBot.#seek(this, session, button.action === "seek_forward", deadline);
+    if (button.action === "play" || button.action === "previous") {
+      // The server checked both before calling here; check again after that wait, just before the player starts audio.
+      const token = this.env[`MUSIC_BOT_TOKEN_${session.identity}`];
+      const [away, refused] = token ? await startRefusals(token, session.guild, session.channel, press.user, remaining) : [503, undefined] as const;
+      if (away === 403) return notListening(session.channel);
+      if (refused === 403) return notPermitted(session.channel);
+      if (away || refused) return UNAVAILABLE;
+      if (this.stopped >= epoch || !container.running || deadline <= Date.now()) return ENDED;
+    }
+    const signal = AbortSignal.timeout(deadline - Date.now());
     try {
       // Straight to the running process's port: containerFetch would start a stopped container.
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
@@ -429,6 +590,8 @@ export class MusicBot extends Container<MusicEnv> {
     try {
       if (path === "/autoplay/similar" && similarEnabled) return await MusicBot.#commitSimilar(this, session, request);
       if (path === "/autoplay/candidates") {
+        // The player asks once, as soon as it is up or took the Join, so the answer waits for the switch.
+        if (this.autoplayStart?.epoch === epoch) await this.autoplayStart.done;
         const enabled = await revision();
         if (enabled !== null) {
           return input ? await autoplayCandidates(input, enabled, async () => this.stopped < epoch && await revision() === enabled) : refused();

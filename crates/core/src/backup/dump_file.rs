@@ -158,7 +158,7 @@ pub const DUMP_TABLES: &[&str] = &[
     "member_badges",
     "lobby_beacons",
     "member_beacon_opt_outs",
-    "member_leaderboard_opt_outs",
+    "leaderboard_hides",
     "steam_member_erasure_fences",
     "music_member_erasure_fences",
     "guild_event_tools",
@@ -279,7 +279,7 @@ pub const V18_ADDED_TABLES: &[&str] = &[
     "member_badges",
     "lobby_beacons",
     "member_beacon_opt_outs",
-    "member_leaderboard_opt_outs",
+    "leaderboard_hides",
 ];
 
 pub const V19_ADDED_TABLES: &[&str] = &["steam_member_erasure_fences"];
@@ -311,6 +311,8 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "retention_purge_checks",
     "gateway_onboarding_jobs",
     "sticky_old_messages",
+    "gateway_starts",
+    "leaderboard_hide_revision",
     "automation_command_registry_resync",
     "rollback_journal",
     "rollback_watermarks",
@@ -326,6 +328,14 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "_two_bot_migrations",
 ];
 
+/// Music tokens, playlist commands and rollback deltas refer to these ids
+/// outside the database. Back up the positions without the rows.
+pub const ROWLESS_ALLOCATORS: &[(&str, &str)] = &[
+    ("music_favorites", "id"),
+    ("music_playlists", "id"),
+    ("rollback_journal", "id"),
+];
+
 /// Columns whose value only holds in the destination: never archived, never restored.
 pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     // CAS tokens come from the never-reseeded guild_settings_cas_seq, and
@@ -334,6 +344,13 @@ pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     // issued before it, as legacy copy does; archiving them would only record
     // values that restore cannot and must not reproduce.
     ("guild_settings", "cas_version"),
+    // A restored time would vouch for hides older than the website's, so the
+    // boards withhold until the website sends its list to this database.
+    ("web_contract_meta", "web_hides_synced_at"),
+    // A support hide recorded after the backup is gone, so staff confirm again.
+    ("web_contract_meta", "support_hides_confirmed_at"),
+    // The guild those two were given for goes with them.
+    ("web_contract_meta", "hides_guild_id"),
     // Says that the bot has missed no member event since a join. An archive
     // cannot say that about the time after it was written.
     ("members", "stay_proven"),
@@ -353,8 +370,8 @@ pub fn is_destination_owned(table: &str, column: &str) -> bool {
         .any(|(owned_table, owned_column)| *owned_table == table && *owned_column == column)
 }
 
-/// Write complete v21 coverage and read historical v3–v20 archives.
-pub const DUMP_VERSION: u32 = 21;
+/// Latest format. The reader also accepts v3 through v22.
+pub const DUMP_VERSION: u32 = 23;
 
 /// A table name in the dump, validated against [`DUMP_TABLES`].
 pub type DumpTable = String;
@@ -454,6 +471,25 @@ impl DumpManifest {
         self.sequence_marks
             .iter()
             .find(|mark| mark.table == table && mark.column == column)
+    }
+
+    /// Positions a fresh target cannot recover from this archive.
+    #[must_use]
+    pub fn missing_rowless_allocators(&self) -> Vec<String> {
+        self.missing_positions_for(DUMP_VERSION)
+    }
+
+    fn missing_positions_for(&self, version: u32) -> Vec<String> {
+        ROWLESS_ALLOCATORS
+            .iter()
+            .filter(|&&key| match version {
+                ..=21 => false,
+                22 => matches!(key, ("music_favorites" | "music_playlists", "id")),
+                _ => true,
+            })
+            .filter(|(table, column)| self.sequence_mark(table, column).is_none())
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect()
     }
 
     /// Old v3 archives predate complete table coverage. Restore clears these
@@ -896,6 +932,7 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
             line: line_no,
             message: e.to_string(),
         })?;
+        rename_retired_tables(&mut obj);
         if saw_end {
             return Err(refuse("dump contains data after its end marker"));
         }
@@ -1072,6 +1109,25 @@ fn inspect_with_limits(path: &Path, limits: InspectLimits) -> Result<DumpContent
     inspect_reader(file.take(limits.compressed), limits)
 }
 
+/// Archives written before migration 0511 name the leaderboard hides by their
+/// old table name.
+fn rename_retired_tables(line: &mut Value) {
+    let rename = |name: Option<&mut Value>| {
+        if let Some(name) = name.filter(|name| **name == "member_leaderboard_opt_outs") {
+            *name = "leaderboard_hides".into();
+        }
+    };
+    rename(line.get_mut("table"));
+    for table in line
+        .get_mut("tables")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        rename(table.get_mut("name"));
+    }
+}
+
 fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
     if obj.get("createdAt").and_then(Value::as_str).is_none() {
         return Err(refuse("manifest has no createdAt timestamp"));
@@ -1186,7 +1242,16 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
             missing.join(", ")
         )));
     }
-    serde_json::from_value(obj.clone()).map_err(|e| refuse(format!("manifest is malformed: {e}")))
+    let manifest: DumpManifest = serde_json::from_value(obj.clone())
+        .map_err(|e| refuse(format!("manifest is malformed: {e}")))?;
+    let unmarked = manifest.missing_positions_for(manifest.version);
+    if !unmarked.is_empty() {
+        return Err(refuse(format!(
+            "manifest has no sequence mark for {}",
+            unmarked.join(", ")
+        )));
+    }
+    Ok(manifest)
 }
 
 fn required_manifest_tables(version: Option<u64>) -> Vec<&'static str> {
@@ -1294,13 +1359,20 @@ fn validate_sequence_marks(marks: &Value) -> Result<(), DumpError> {
         let table = mark
             .get("table")
             .and_then(Value::as_str)
-            .filter(|table| is_dump_table(table))
+            .filter(|table| {
+                is_dump_table(table) || ROWLESS_ALLOCATORS.iter().any(|(name, _)| name == table)
+            })
             .ok_or_else(|| refuse("manifest sequence mark names no backup table"))?;
         let column = mark
             .get("column")
             .and_then(Value::as_str)
             .filter(|column| !column.is_empty())
             .ok_or_else(|| refuse(format!("manifest sequence mark on {table} has no column")))?;
+        if !is_dump_table(table) && !ROWLESS_ALLOCATORS.contains(&(table, column)) {
+            return Err(refuse(format!(
+                "manifest sequence mark {table}.{column} is not an allocator this backup format owns"
+            )));
+        }
         if mark.get("lastValue").and_then(Value::as_i64).is_none()
             || mark.get("isCalled").and_then(Value::as_bool).is_none()
             || mark
@@ -1402,7 +1474,15 @@ mod tests {
             "tables": tables,
             "eventsSequence": 1,
             "schemaMigrations": ["001"],
+            "sequenceMarks": rowless_marks(),
         })
+    }
+
+    fn rowless_marks() -> Value {
+        ROWLESS_ALLOCATORS
+            .iter()
+            .map(|(table, column)| serde_json::json!({"table": table, "column": column, "lastValue": 1, "isCalled": false, "increment": 1}))
+            .collect()
     }
 
     fn gzip_lines(objs: &[Value]) -> Vec<u8> {
@@ -1592,19 +1672,87 @@ mod tests {
             {"table": "members", "column": "backup_identity", "lastValue": 17, "isCalled": false, "increment": 3},
             {"table": "guild_settings", "column": "cas_version", "lastValue": -9, "isCalled": true, "increment": -1},
             {"table": "xp_awards", "column": "id", "lastValue": i64::MAX, "isCalled": true, "increment": 1},
+            {"table": "music_favorites", "column": "id", "lastValue": 6, "isCalled": true, "increment": 1},
+            {"table": "music_playlists", "column": "id", "lastValue": 1, "isCalled": false, "increment": 1},
+            {"table": "rollback_journal", "column": "id", "lastValue": 8, "isCalled": true, "increment": 1},
         ]);
         let marks = inspect_bytes(&gzip_lines(&objs))
             .unwrap()
             .manifest
             .sequence_marks;
         let next: Vec<_> = marks.iter().map(SequenceMark::next).collect();
-        assert_eq!(next, vec![Some(42), Some(17), Some(-10), None]);
-        let manifest = inspect_bytes(&gzip_lines(&empty_dump())).unwrap().manifest;
+        assert_eq!(
+            next,
+            vec![
+                Some(42),
+                Some(17),
+                Some(-10),
+                None,
+                Some(7),
+                Some(1),
+                Some(9)
+            ]
+        );
+        let mut unmarked = empty_dump();
+        unmarked[0]["version"] = serde_json::json!(21);
+        unmarked[0]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("sequenceMarks");
+        let manifest = inspect_bytes(&gzip_lines(&unmarked)).unwrap().manifest;
         assert!(manifest.sequence_marks.is_empty());
         assert!(serde_json::to_value(&manifest)
             .unwrap()
             .get("sequenceMarks")
             .is_none());
+    }
+
+    #[test]
+    fn journal_position_is_required_from_v23_and_reported_missing_in_v22() {
+        let mut objs = empty_dump();
+        objs[0]["sequenceMarks"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|mark| mark["table"] != "rollback_journal");
+        let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "manifest has no sequence mark for rollback_journal.id"
+        );
+        objs[0]["version"] = serde_json::json!(22);
+        let old = inspect_bytes(&gzip_lines(&objs)).unwrap().manifest;
+        assert_eq!(old.missing_rowless_allocators(), ["rollback_journal.id"]);
+    }
+
+    #[test]
+    fn music_positions_are_required_from_v22_and_optional_before() {
+        let all = rowless_marks();
+        let marks = all.as_array().unwrap();
+        for (kept, missing) in [
+            (vec![], "music_favorites.id, music_playlists.id"),
+            (vec![marks[0].clone()], "music_playlists.id"),
+            (vec![marks[1].clone()], "music_favorites.id"),
+        ] {
+            let mut objs = empty_dump();
+            objs[0]["version"] = serde_json::json!(22);
+            objs[0]["sequenceMarks"] = kept.into();
+            let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
+            let expected = format!("manifest has no sequence mark for {missing}");
+            assert_eq!(err.to_string(), expected);
+            objs[0]["version"] = serde_json::json!(21);
+            let old = inspect_bytes(&gzip_lines(&objs)).unwrap().manifest;
+            assert_eq!(
+                old.missing_rowless_allocators().join(", "),
+                format!("{missing}, rollback_journal.id")
+            );
+        }
+        let mut row = empty_dump();
+        row.insert(
+            1,
+            serde_json::json!({"kind": "row", "table": "music_favorites", "data": {"id": "1"}}),
+        );
+        let err = inspect_bytes(&gzip_lines(&row)).unwrap_err();
+        assert!(err.to_string().contains("not a table this backup format"));
     }
 
     #[test]
@@ -1622,6 +1770,8 @@ mod tests {
             serde_json::json!([1]),
             serde_json::json!([good.clone(), good.clone()]),
             with("table", serde_json::json!("website_users")),
+            with("table", serde_json::json!("gateway_onboarding_jobs")),
+            serde_json::json!([{"table": "music_favorites", "column": "other", "lastValue": 1, "isCalled": true, "increment": 1}]),
             with("table", Value::Null),
             with("column", serde_json::json!("")),
             with("column", serde_json::json!(1)),
@@ -1637,6 +1787,8 @@ mod tests {
         cases.push(serde_json::json!([missing]));
         for marks in cases {
             let mut objs = empty_dump();
+            // v21, so no case is refused only because it lacks the music marks.
+            objs[0]["version"] = serde_json::json!(21);
             objs[0]["sequenceMarks"] = marks.clone();
             let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
             assert!(err.to_string().contains("sequence"), "{marks}: {err}");
@@ -1802,6 +1954,8 @@ mod tests {
             "xp_cooldowns",
             "discord_send_admission",
             "gateway_onboarding_jobs",
+            "gateway_starts",
+            "leaderboard_hide_revision",
             "rollback_journal",
             "rollback_watermarks",
             "backfill_cursors",

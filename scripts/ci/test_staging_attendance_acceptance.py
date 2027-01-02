@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.response import addinfourl
 

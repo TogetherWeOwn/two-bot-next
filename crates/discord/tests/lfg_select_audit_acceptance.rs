@@ -15,6 +15,9 @@ pub use two_bot_discord::CloseRefreshEdit;
 mod automation_admission;
 #[path = "support/lfg_select_audit_offline.rs"]
 mod offline;
+#[allow(dead_code)]
+#[path = "../src/own_messages.rs"]
+mod own_messages;
 #[path = "support/lfg_select_id_acceptance.rs"]
 mod parser_acceptance;
 pub use offline::postgres;

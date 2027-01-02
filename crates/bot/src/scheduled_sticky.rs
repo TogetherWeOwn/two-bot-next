@@ -4,7 +4,7 @@
 //! in a quiet channel. The scheduled-message ticker compares the message IDs in the
 //! database, and the claim compares them again.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use sqlx::PgPool;
 use tokio::time::Instant;
@@ -33,10 +33,10 @@ const LAST_CLAIM: Duration = Duration::from_secs(90);
 /// The audit reason that stops further tries until the next scheduled message.
 const REFUSED: &str = "scheduled_repost_refused";
 
-struct Ticker<'a> {
-    pool: &'a PgPool,
-    rest: &'a ActionExecutor,
-    guild: &'a str,
+struct Ticker {
+    pool: PgPool,
+    rest: ActionExecutor,
+    guild: String,
     cleanup: StickyCleanup,
     tick_started: Instant,
     started: Instant,
@@ -50,15 +50,15 @@ pub(crate) async fn repost_buried(
     clock: &impl Fn() -> u64,
     tick_started: Instant,
 ) -> Result<(), sqlx::Error> {
-    let ticker = Ticker {
-        pool,
-        rest,
-        guild,
+    let ticker = Arc::new(Ticker {
+        pool: pool.clone(),
+        rest: rest.clone(),
+        guild: guild.to_owned(),
         cleanup: StickyCleanup::new(pool.clone(), rest.clone(), guild.to_owned()),
         tick_started,
         started: Instant::now(),
         started_ms: clock() as i64,
-    };
+    });
     let buried = store::buried_stickies(pool, guild).await?;
     ticker.repost_due(&buried).await?;
     let now = ticker.now_ms();
@@ -75,12 +75,15 @@ pub(crate) async fn repost_buried(
     Ok(())
 }
 
-impl Ticker<'_> {
+impl Ticker {
     fn now_ms(&self) -> i64 {
         self.started_ms + self.started.elapsed().as_millis() as i64
     }
 
-    async fn repost_due(&self, buried: &[store::BuriedSticky]) -> Result<(), sqlx::Error> {
+    async fn repost_due(
+        self: &Arc<Self>,
+        buried: &[store::BuriedSticky],
+    ) -> Result<(), sqlx::Error> {
         for sticky in buried {
             if sticky.due_at_ms > self.now_ms() {
                 continue;
@@ -94,8 +97,8 @@ impl Ticker<'_> {
 
     /// One attempt. As after a member's message, only a [`NotPosted`] proof opens the
     /// sticky for another one.
-    async fn repost(&self, channel: &str, ran_at_ms: i64) -> Result<(), sqlx::Error> {
-        let (pool, guild) = (self.pool, self.guild);
+    async fn repost(self: &Arc<Self>, channel: &str, ran_at_ms: i64) -> Result<(), sqlx::Error> {
+        let (pool, guild) = (&self.pool, self.guild.as_str());
         let claim = hex::encode(rand::random::<[u8; 16]>());
         let now = self.now_ms();
         let mut tx = pool.begin().await?;
@@ -127,17 +130,38 @@ impl Ticker<'_> {
             }
         };
         let posted_at = self.now_ms();
-        let saved = self.cleanup.save_post(channel, &id, &claim, posted_at);
+        // The supervisor can drop the tick at its deadline. Once Discord has answered,
+        // keep the receipt until the database can confirm the save or queue cleanup.
+        let ticker = Arc::clone(self);
+        let channel = channel.to_owned();
+        tokio::spawn(async move {
+            ticker
+                .finish_post(&channel, &id, &claim, posted_at, grant.previous_message_id)
+                .await
+        })
+        .await
+        .map_err(|error| sqlx::Error::Io(std::io::Error::other(error)))?
+    }
+
+    async fn finish_post(
+        &self,
+        channel: &str,
+        id: &str,
+        claim: &str,
+        posted_at: i64,
+        previous: Option<String>,
+    ) -> Result<(), sqlx::Error> {
+        let saved = self.cleanup.save_post(channel, id, claim, posted_at);
         let saved = saved.await;
         if let Ok(true) = saved {
-            if let Some(previous) = grant.previous_message_id {
+            if let Some(previous) = previous {
                 let _ = self.cleanup.delete(channel, &previous, RETIRE_REASON).await;
             }
             self.audit(channel, StickyAuditOutcome::Ok, None).await;
             return Ok(());
         }
         // The store keeps this post for cleanup and locks the sticky until it is gone.
-        if let Err(error) = self.cleanup.delete(channel, &id, ORPHAN_REASON).await {
+        if let Err(error) = self.cleanup.delete(channel, id, ORPHAN_REASON).await {
             self.report_lock(channel, discord_class(&error)).await;
         } else if let Err(error) = saved {
             self.audit(channel, StickyAuditOutcome::PostFailed, Some(REFUSED))
@@ -159,7 +183,7 @@ impl Ticker<'_> {
             self.audit(channel, StickyAuditOutcome::PostFailed, Some(REFUSED))
                 .await;
         }
-        if let Err(error) = release_sticky_post(self.pool, self.guild, channel, proof).await {
+        if let Err(error) = release_sticky_post(&self.pool, &self.guild, channel, proof).await {
             tracing::warn!(
                 reason = db_class(&error),
                 "sticky claim release failed; uncertainty fence retained"
@@ -170,7 +194,7 @@ impl Ticker<'_> {
     /// The post under `claim` may be in the channel, and the bot does not know it.
     async fn lock(&self, channel: &str, claim: &str, cause: &str) {
         let locked =
-            store::mark_sticky_delivery_uncertain(self.pool, self.guild, channel, claim).await;
+            store::mark_sticky_delivery_uncertain(&self.pool, &self.guild, channel, claim).await;
         if let Err(error) = locked {
             tracing::warn!(
                 reason = db_class(&error),
@@ -196,7 +220,7 @@ impl Ticker<'_> {
 
     async fn audit(&self, channel: &str, outcome: StickyAuditOutcome, reason: Option<&str>) {
         let row = StickyAudit {
-            guild_id: self.guild,
+            guild_id: &self.guild,
             actor_id: None,
             action: StickyAuditAction::Run,
             target_key: Some(channel),
@@ -204,7 +228,7 @@ impl Ticker<'_> {
             reason,
             at_ms: self.now_ms(),
         };
-        if let Err(error) = store::audit_sticky(self.pool, &row).await {
+        if let Err(error) = store::audit_sticky(&self.pool, &row).await {
             tracing::warn!(
                 action = "sticky.run",
                 outcome = outcome.as_str(),

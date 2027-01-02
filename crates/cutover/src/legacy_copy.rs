@@ -377,7 +377,9 @@ pub async fn copy(
                     .map_err(error)?;
                 }
                 batch.commit().await.map_err(error)?;
-                cursor = Some(rows.last().unwrap().try_get("cursor").map_err(error)?);
+                if let Some(last) = rows.last() {
+                    cursor = Some(last.try_get("cursor").map_err(error)?);
+                }
                 receipt.scanned += rows.len() as u64;
                 receipt.changed += changed;
                 receipt.batches += 1;

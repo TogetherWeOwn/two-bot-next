@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::{net::SocketAddr, time::Duration};
 
 use chacha20poly1305::{aead::AeadInPlace, KeyInit, XChaCha20Poly1305, XNonce};
@@ -82,7 +84,7 @@ impl VoiceUdp {
             if tokio::time::Instant::now() >= deadline {
                 return Err(Failure::Socket);
             }
-            let datagram = &datagram[..size];
+            let datagram = datagram.get(..size).ok_or(Failure::Socket)?;
             if let Ok(reply) = decode_response(datagram, ssrc) {
                 break reply.source;
             }
@@ -113,7 +115,7 @@ impl VoiceUdp {
     pub async fn ingress(&self) -> Result<Option<u32>, Failure> {
         let mut datagram = [0; INBOUND];
         let size = self.socket.recv(&mut datagram).await?;
-        let datagram = &datagram[..size];
+        let datagram = datagram.get(..size).ok_or(Failure::Socket)?;
         let media = is_media(datagram, self.ssrc);
         if let (true, [first, kind @ 200..=207, ..]) = (media, datagram) {
             CADENCE.add(Metric::IngressRtcp, 1);
@@ -145,7 +147,10 @@ impl VoiceUdp {
         header[8..].copy_from_slice(&self.ssrc.to_be_bytes());
         let mut body = payload.to_vec();
         let mut expanded = XNonce::default();
-        expanded[..4].copy_from_slice(&nonce);
+        expanded
+            .get_mut(..4)
+            .ok_or(Failure::Protocol)?
+            .copy_from_slice(&nonce);
         let tag = key
             .encrypt_in_place_detached(&expanded, &header, &mut body)
             .map_err(|_| Failure::Protocol)?;

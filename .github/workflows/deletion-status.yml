@@ -30,7 +30,10 @@ concurrency:
 
 jobs:
   guard:
-    if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'TogetherWeOwn/two-bot-next' &&
+      (inputs.target == 'production' && startsWith(github.ref, 'refs/tags/production-') ||
+      inputs.target == 'staging' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -43,6 +46,13 @@ jobs:
         run: |
           role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_TRIGGERING_ACTOR/permission" --jq .permission)"
           test "$role" = admin
+      # A tag can point anywhere, and the next job runs the tagged code with the plan login.
+      - name: Only a commit of main may read the counts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main?per_page=1" --jq .status)"
+          [[ $status == ahead || $status == identical ]]
 
   read:
     needs: guard

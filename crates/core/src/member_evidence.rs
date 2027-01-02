@@ -6,9 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::{voice_time_zone::offset_minutes, Snowflake};
+use crate::Snowflake;
 
-const ZONE: &str = "America/Chicago";
 const DAY: i64 = 86_400;
 
 /// The provisional rule: this many minutes on each of [`REQUIRED_DAYS`] dates.
@@ -165,7 +164,7 @@ fn by_chicago_date(intervals: Vec<(i64, i64)>) -> BTreeMap<i64, i64> {
 }
 
 fn chicago_offset(at: i64) -> i64 {
-    i64::from(offset_minutes(ZONE, at).expect("Chicago is a known zone")) * 60
+    i64::from(crate::voice_time_zone::chicago_offset_minutes(at)) * 60
 }
 
 /// Unix seconds at which the local date `day` begins. Clocks never change at midnight.
