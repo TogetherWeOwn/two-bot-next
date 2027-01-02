@@ -67,6 +67,8 @@ test = [
     { name = "lfg_lifecycle_acceptance", path = "tests/lfg_lifecycle_acceptance.rs" },
     { name = "lfg_lifecycle_edges_acceptance", path = "tests/lfg_lifecycle_edges_acceptance.rs" },
     { name = "lfg_nonce_malformed_history_acceptance", path = "tests/lfg_nonce_malformed_history_acceptance.rs" },
+    { name = "lfg_old_message_429", path = "tests/lfg_old_message_429.rs" },
+    { name = "lfg_old_message_429_global", path = "tests/lfg_old_message_429_global.rs", test = true },
     { name = "lfg_roster_recovery", path = "tests/lfg_roster_recovery.rs" },
     { name = "lfg_seat_boundaries_acceptance", path = "tests/lfg_seat_boundaries_acceptance.rs" },
     { name = "lfg_select_audit_acceptance", path = "tests/lfg_select_audit_acceptance.rs" },

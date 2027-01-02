@@ -16,7 +16,7 @@ use two_bot_core::automation_quota::QuotaWriteError;
 use two_bot_core::lfg::{iso_millis_utc, LfgPost, LfgRole, LfgStatus};
 use two_bot_core::{lfg_store, FeatureGates};
 use two_bot_discord::executor::ActionExecutor;
-use two_bot_discord::lfg_interactions::{LfgError, LfgInteractions};
+use two_bot_discord::lfg_interactions::{LfgError, LfgInteractions, LFG_SWEEP_MAX_EDITS};
 use two_bot_testsupport::TestDatabase;
 
 use crate::{
@@ -196,6 +196,29 @@ async fn pilot_sweep_closes_started_games_and_frees_the_open_limit() {
             .await
             .unwrap();
     assert_eq!(open, ["lfg-18", "lfg-19"]);
+    // Tick 1 closes every started post immediately, freeing the open limit,
+    // while spreading its message edits across ticks.
+    let first_writes = mock
+        .requests()
+        .iter()
+        .filter(|request| request.method != "GET")
+        .count();
+    assert_eq!(first_writes, LFG_SWEEP_MAX_EDITS);
+    save(pool, &guild, 20, tomorrow)
+        .await
+        .expect("a new group fits again");
+    let remaining_ticks = 18_usize.div_ceil(LFG_SWEEP_MAX_EDITS) - 1;
+    let mut prev_writes = first_writes;
+    for _ in 0..remaining_ticks {
+        assert_eq!((job.action)().await, Ok(()));
+        let now_writes = mock
+            .requests()
+            .iter()
+            .filter(|request| request.method != "GET")
+            .count();
+        assert!(now_writes - prev_writes <= LFG_SWEEP_MAX_EDITS);
+        prev_writes = now_writes;
+    }
     // The bot edits the messages of the closed posts and writes nothing else.
     let mut writes: Vec<String> = mock
         .requests()
@@ -208,9 +231,6 @@ async fn pilot_sweep_closes_started_games_and_frees_the_open_limit() {
         .map(|id| format!("PATCH /api/v10/channels/{PILOT_CHANNEL}/messages/{id}"))
         .collect();
     assert_eq!(writes, expected);
-    save(pool, &guild, 20, tomorrow)
-        .await
-        .expect("a new group fits again");
     mock.shutdown().await;
     db.close().await.expect("drop only the owned test database");
 }
