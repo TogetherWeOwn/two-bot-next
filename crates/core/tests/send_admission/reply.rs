@@ -47,13 +47,22 @@ async fn a_reply_takes_the_lane_from_a_read_and_keeps_it_until_done() {
     assert!(bot.send_is_blocked().await, "other sends wait for the read");
     let reply = bot.commands.admit_reply().await.unwrap();
     assert!(bot.reply_is_blocked().await, "one reply at a time");
-    read.complete(None).await.unwrap();
+    read.finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     assert!(
         bot.send_is_blocked().await,
         "the read must not free the lane under the reply"
     );
-    reply.complete(None).await.unwrap();
-    bot.read().await.complete(None).await.unwrap();
+    reply
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
+    bot.read()
+        .await
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     bot.db.close().await.unwrap();
 }
 
@@ -69,11 +78,25 @@ async fn a_limit_found_by_the_read_or_the_reply_stops_every_send() {
             let for_read = read_is_limited.then_some(limit);
             let for_reply = (!read_is_limited).then_some(limit);
             if read_ends_first {
-                read.complete(for_read).await.unwrap();
-                reply.complete(for_reply).await.unwrap();
+                read.finish(two_bot_core::send_admission::LaneOutcome::Refused(for_read))
+                    .await
+                    .unwrap();
+                reply
+                    .finish(two_bot_core::send_admission::LaneOutcome::Refused(
+                        for_reply,
+                    ))
+                    .await
+                    .unwrap();
             } else {
-                reply.complete(for_reply).await.unwrap();
-                read.complete(for_read).await.unwrap();
+                reply
+                    .finish(two_bot_core::send_admission::LaneOutcome::Refused(
+                        for_reply,
+                    ))
+                    .await
+                    .unwrap();
+                read.finish(two_bot_core::send_admission::LaneOutcome::Refused(for_read))
+                    .await
+                    .unwrap();
             }
             assert!(
                 bot.send_is_blocked().await && bot.reply_is_blocked().await,
@@ -98,10 +121,15 @@ async fn a_reply_waits_for_everything_but_a_live_read() {
     let bot = Bot::start().await;
     let send = bot.jobs.admit().await.unwrap();
     assert!(bot.reply_is_blocked().await, "an open send");
-    send.complete(None).await.unwrap();
+    send.finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     let strict = bot.jobs.admit_strict().await.unwrap();
     assert!(bot.reply_is_blocked().await, "an open strict send");
-    strict.complete(None).await.unwrap();
+    strict
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     // Nobody can say how a dropped read ended, so the lease frees the lane.
     drop(bot.read().await);
     assert!(bot.reply_is_blocked().await, "a dropped read");

@@ -23,7 +23,11 @@ pub(super) async fn dispatch(
         _ => return Err(USAGE.to_owned()),
     };
     let exec = executor(vars.get("DISCORD_TOKEN").map_or("", String::as_str), vars).await?;
-    let identity = exec.get_json_strict("/users/@me").await.ok().flatten();
+    let identity = exec
+        .get_json_strict("/users/@me", two_bot_discord::LanePolicy::FailFast)
+        .await
+        .ok()
+        .flatten();
     if !identity.is_some_and(|user| user["id"] == app && user["bot"].as_bool() == Some(true)) {
         return Err("Could not verify the bot identity for this guild.".to_owned());
     }

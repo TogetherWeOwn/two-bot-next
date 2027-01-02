@@ -63,6 +63,7 @@ impl Rehearsal {
         let options = guarded_target(
             &format!("postgres://agent_test:@{host}:5432/{}", names[1]),
             false,
+            two_bot_core::database_tls::TlsPolicy::LocalOnly,
         )?
         .ssl_mode(PgSslMode::Disable)
         .options([("timezone", "UTC"), ("statement_timeout", "10000")]);

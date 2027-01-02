@@ -88,7 +88,12 @@ impl Bench {
         let lost = self
             .runtime
             .executor()
-            .answer_interaction(LOBBY_PRESS, "lobby", &callback())
+            .answer_interaction(
+                LOBBY_PRESS,
+                "lobby",
+                &callback(),
+                two_bot_discord::LanePolicy::FailFast,
+            )
             .await;
         assert!(lost.is_err_and(|error| !error.is_admission_blocked()));
     }

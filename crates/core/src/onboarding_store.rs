@@ -392,11 +392,42 @@ pub async fn record_prompted(
     }
 }
 
+/// True when the pair is opted out or was erased in this guild at or after
+/// `occurred_at`. Callers must hold `events` (and `privacy_opt_outs`) in
+/// `ROW EXCLUSIVE MODE`: every erasure path holds `SHARE ROW EXCLUSIVE` on
+/// `events` while deleting rows and advancing `steam_member_erasure_fences`,
+/// so an erasure that commits first is observed here and one that commits
+/// after deletes the row written here.
+async fn choice_write_blocked_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+    occurred_at: &str,
+) -> Result<bool, sqlx::Error> {
+    if crate::privacy::suppressed_in(connection, guild_id, member_id).await? {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM steam_member_erasure_fences
+             WHERE guild_id = $1
+               AND member_key = sha256(convert_to($1 || ':' || $2::text, 'UTF8'))
+               AND erased_at >= $3::timestamptz
+         )",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(occurred_at)
+    .fetch_one(connection)
+    .await
+}
+
 /// Record granted game roles after the executor's role writes succeed.
-/// A suppressed (opted-out) pair records nothing and reports `false`: the
-/// Discord role effect itself is outside this store's scope, but no
-/// per-user row is persisted for it. The gate runs under the shared table
-/// lock so a concurrent opt-out cannot slip between gate and write.
+/// A suppressed (opted-out) pair, or one erased at or after `occurred_at`,
+/// records nothing and reports `false`: the Discord role effect itself is
+/// outside this store's scope, but no per-user row is persisted for it. The
+/// gate runs under the shared table lock so a concurrent opt-out or erasure
+/// cannot slip between gate and write.
 pub async fn record_game_selected(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -408,7 +439,7 @@ pub async fn record_game_selected(
     sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
-    if crate::privacy::suppressed_in(&mut tx, guild_id, member_id).await? {
+    if choice_write_blocked_in(&mut tx, guild_id, member_id, occurred_at).await? {
         tx.rollback().await?;
         return Ok(false);
     }
@@ -422,8 +453,8 @@ pub async fn record_game_selected(
 }
 
 /// Record the destinations re-resolved after successful role writes.
-/// A suppressed (opted-out) pair records nothing and reports `false` (see
-/// [`record_game_selected`]).
+/// A suppressed (opted-out) or concurrently erased pair records nothing and
+/// reports `false` (see [`record_game_selected`]).
 pub async fn record_channel_routed(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -435,7 +466,7 @@ pub async fn record_channel_routed(
     sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
-    if crate::privacy::suppressed_in(&mut tx, guild_id, member_id).await? {
+    if choice_write_blocked_in(&mut tx, guild_id, member_id, occurred_at).await? {
         tx.rollback().await?;
         return Ok(false);
     }
@@ -461,6 +492,8 @@ pub async fn record_channel_routed(
 /// neither row. A reply failure after commit retracts the rows through
 /// [`retract_picker_rows`] before the terminal error edit.
 /// An empty destination list records the granted games but no successful route.
+/// A suppressed or concurrently erased pair stages nothing (see
+/// [`record_game_selected`]).
 pub async fn record_game_selection_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     guild_id: &str,
@@ -472,7 +505,7 @@ pub async fn record_game_selection_in_transaction(
     sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut **transaction)
         .await?;
-    if crate::privacy::suppressed_in(transaction, guild_id, member_id).await? {
+    if choice_write_blocked_in(transaction, guild_id, member_id, occurred_at).await? {
         return Ok(());
     }
     insert_row(
@@ -504,7 +537,7 @@ pub async fn record_game_selection_in_transaction(
 /// submission that converges to full success and records the complete
 /// selection alongside this partial row. An empty grant list stages nothing:
 /// revokes are never funnel events, matching the success path, where a clear
-/// records nothing. Suppressed pairs persist nothing
+/// records nothing. Suppressed or concurrently erased pairs persist nothing
 /// (see [`record_game_selected`]).
 pub async fn record_game_partial_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
@@ -519,7 +552,7 @@ pub async fn record_game_partial_in_transaction(
     sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut **transaction)
         .await?;
-    if crate::privacy::suppressed_in(transaction, guild_id, member_id).await? {
+    if choice_write_blocked_in(transaction, guild_id, member_id, occurred_at).await? {
         return Ok(());
     }
     insert_row(
@@ -576,7 +609,7 @@ pub async fn record_session_routed_in_transaction(
     sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut **transaction)
         .await?;
-    if crate::privacy::suppressed_in(transaction, guild_id, member_id).await? {
+    if choice_write_blocked_in(transaction, guild_id, member_id, occurred_at).await? {
         return Ok(false);
     }
     Ok(insert_row(
@@ -587,8 +620,8 @@ pub async fn record_session_routed_in_transaction(
 }
 
 /// Record roleless session routing; repeated picks at new timestamps count.
-/// A suppressed (opted-out) pair records nothing and reports `false` (see
-/// [`record_game_selected`]).
+/// A suppressed (opted-out) or concurrently erased pair records nothing and
+/// reports `false` (see [`record_game_selected`]).
 pub async fn record_session_routed(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -600,7 +633,7 @@ pub async fn record_session_routed(
     sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
-    if crate::privacy::suppressed_in(&mut tx, guild_id, member_id).await? {
+    if choice_write_blocked_in(&mut tx, guild_id, member_id, occurred_at).await? {
         tx.rollback().await?;
         return Ok(false);
     }

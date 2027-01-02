@@ -122,11 +122,11 @@ impl LobbyBeacons {
             let sent = if tokio::time::Instant::now() < lane_by {
                 service
                     .executor
-                    .answer_interaction_with_blocked_retry_before(
+                    .answer_interaction(
                         interaction.id.get(),
                         &interaction.token,
                         &response,
-                        lane_by,
+                        two_bot_discord::LanePolicy::ReceiptUntil(lane_by),
                     )
                     .await
                     .map_err(|error| error.is_admission_blocked())
@@ -1127,7 +1127,9 @@ mod tests {
         .await
         .expect("the button was answered");
 
-        let next = process().post_message("900", "next", None).await;
+        let next = process()
+            .post_message("900", "next", None, two_bot_discord::LanePolicy::FailFast)
+            .await;
         assert_eq!(next.expect("next call from another process"), "80");
         let mut methods = Vec::new();
         while let Ok((method, _, _)) = requests.try_recv() {

@@ -496,7 +496,10 @@ pub(crate) async fn guild_facts(
     guild_id: &str,
 ) -> Result<GuildFacts, AuthorityCause> {
     let guild = executor
-        .get_json_strict(&format!("/guilds/{guild_id}"))
+        .get_json_strict(
+            &format!("/guilds/{guild_id}"),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .map_err(|error| AuthorityCause::from_read(&error))?
         .ok_or(AuthorityCause::MalformedRoles)?;
@@ -828,7 +831,10 @@ pub(crate) async fn fetched_member(
     target: &str,
 ) -> Result<Option<(Vec<String>, bool)>, AuthorityCause> {
     let member = match executor
-        .get_json_strict(&format!("/guilds/{guild_id}/members/{target}"))
+        .get_json_strict(
+            &format!("/guilds/{guild_id}/members/{target}"),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .map_err(|error| AuthorityCause::from_read(&error))?
     {
@@ -886,7 +892,12 @@ pub(crate) async fn handle_command(
         Err(reply) => reply,
     };
     if let Err(err) = executor
-        .edit_interaction_response(interaction.application_id.get(), &interaction.token, &reply)
+        .edit_interaction_response(
+            interaction.application_id.get(),
+            &interaction.token,
+            &reply,
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
     {
         tracing::warn!(interaction_id = %interaction.id.get(), error = %err, "member command reply edit failed");

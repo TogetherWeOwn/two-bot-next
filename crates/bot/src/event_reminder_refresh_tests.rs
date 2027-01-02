@@ -461,7 +461,10 @@ async fn a_reminder_that_waited_for_the_lane_follows_the_current_list() {
     assert_eq!(server.requests(), Vec::<String>::new());
     assert_eq!(server.attempts().await, []);
 
-    other.complete(None).await.expect("give the lane back");
+    other
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .expect("give the lane back");
     server.discord_now_lists(json!([]));
     server.scheduler_runs().await;
     assert_eq!(server.requests(), [LIST]);
@@ -675,7 +678,10 @@ impl SendCompletion for SlowPermit {
             if lane.stops_with_permit {
                 lane.stop().await;
             }
-            permit.complete(cooldown).await
+            permit
+                .finish(two_bot_core::send_admission::LaneOutcome::Refused(cooldown))
+                .await
+                .map(drop)
         })
     }
 }

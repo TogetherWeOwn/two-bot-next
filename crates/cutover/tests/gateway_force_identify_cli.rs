@@ -90,9 +90,13 @@ impl TestDb {
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        let options = guarded_target(&url, false)?
-            .ssl_mode(PgSslMode::Disable)
-            .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
+        let options = guarded_target(
+            &url,
+            false,
+            two_bot_core::database_tls::TlsPolicy::LocalOnly,
+        )?
+        .ssl_mode(PgSslMode::Disable)
+        .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
         let admin = PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(Duration::from_secs(5))
