@@ -219,3 +219,130 @@ async fn admission_caller_authorization_cannot_bypass_another_tokens_held_lane()
     drop(held_b);
     db.close().await.unwrap();
 }
+
+#[derive(Debug)]
+struct GatedClaim {
+    inner: PgSendAdmission,
+    granted: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl SendAdmission for GatedClaim {
+    fn token_key(&self) -> &two_bot_core::send_admission::TokenKey {
+        self.inner.token_key()
+    }
+
+    fn admit(&self) -> two_bot_core::send_admission::ClaimFuture<'_> {
+        let inner = self.inner.clone();
+        let granted = Arc::clone(&self.granted);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            let permit = inner.admit().await?;
+            granted.notify_one();
+            release.notified().await;
+            Ok(permit)
+        })
+    }
+}
+
+#[tokio::test]
+async fn admission_cancelled_pre_wire_releases_but_cancelled_post_wire_keeps_slot_held() {
+    use tokio::io::AsyncReadExt;
+
+    // Pre-wire cancellation during DB grant releases the exact slot immediately.
+    let db = database().await;
+    let mock = MockDiscord::start(Reply::success()).await;
+    let gate = PgSendAdmission::new(db.pool().clone(), &token()).unwrap();
+    let granted = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gated = Arc::new(GatedClaim {
+        inner: gate.clone(),
+        granted: Arc::clone(&granted),
+        release: Arc::clone(&release),
+    });
+    let transport =
+        crate::executor::HyperTransport::with_admission(token(), Some(mock.origin.clone()), gated)
+            .unwrap();
+    let request =
+        twilight_http::request::Request::builder(&twilight_http::routing::Route::CreateMessage {
+            channel_id: CHANNEL.parse().unwrap(),
+        })
+        .body(br#"{"content":"fixture"}"#.to_vec())
+        .build()
+        .unwrap();
+    {
+        let mut send = std::pin::pin!(
+            transport.send_mutation(&request, None, |_| { crate::LaneVerdict::Sent(()) })
+        );
+        tokio::select! {
+            biased;
+            () = granted.notified() => {}
+            res = &mut send => panic!("send returned before grant gate: {res:?}"),
+        }
+        let occupied: bool =
+            sqlx::query_scalar("SELECT in_flight FROM public.discord_send_admission")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert!(occupied, "DB grant must already hold the slot");
+    }
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while sqlx::query_scalar::<_, bool>("SELECT in_flight FROM public.discord_send_admission")
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("pre-wire cancelled grant must release the slot immediately");
+    assert_eq!(mock.count(), 0, "no request may leave the wire");
+    gate.admit()
+        .await
+        .expect("next send must be admitted immediately")
+        .finish(LaneOutcome::Sent)
+        .await
+        .unwrap();
+
+    // Post-wire cancellation after request bytes leave MUST keep the slot held.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let received = Arc::new(tokio::sync::Notify::new());
+    let received_tx = Arc::clone(&received);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0_u8; 512];
+        let _ = socket.read(&mut buf).await.unwrap();
+        received_tx.notify_one();
+        std::future::pending::<()>().await;
+    });
+    let post_transport = crate::executor::HyperTransport::with_admission(
+        token(),
+        Some(origin),
+        Arc::new(gate.clone()),
+    )
+    .unwrap();
+    {
+        let mut send = std::pin::pin!(
+            post_transport.send_mutation(&request, None, |_| { crate::LaneVerdict::Sent(()) })
+        );
+        tokio::select! {
+            biased;
+            () = received.notified() => {}
+            res = &mut send => panic!("send returned before server read bytes: {res:?}"),
+        }
+    }
+    server.abort();
+    let occupied: bool = sqlx::query_scalar("SELECT in_flight FROM public.discord_send_admission")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(
+        occupied,
+        "post-wire cancelled mutation must keep the slot held"
+    );
+    assert!(matches!(gate.admit().await, Err(AdmissionError::Blocked)));
+    db.close().await.unwrap();
+}

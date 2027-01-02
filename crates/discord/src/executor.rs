@@ -503,18 +503,33 @@ async fn settle_permit(
     }
 }
 
-struct UnsentStrict(Option<(AdmissionPermit, tokio::runtime::Handle)>);
+struct UnsentStrict(Option<(AdmissionPermit, tokio::runtime::Handle, &'static str)>);
 
 impl UnsentStrict {
+    fn empty() -> Self {
+        Self(None)
+    }
+
+    fn new(permit: AdmissionPermit, site: &'static str) -> Self {
+        Self(Some((permit, tokio::runtime::Handle::current(), site)))
+    }
+
+    fn take_permit(&mut self) -> Option<AdmissionPermit> {
+        self.0.take().map(|(permit, _, _)| permit)
+    }
+
     fn release(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        let (permit, runtime) = self.0.take()?;
+        let (permit, runtime, site) = self.0.take()?;
         let cutoff = Instant::now() + Duration::from_millis(STRICT_UNSENT_SETTLEMENT_GRACE_MS);
         Some(runtime.spawn(async move {
-            if poll_until(cutoff, complete_early_release(permit, "strict_unsent"))
+            if poll_until(cutoff, complete_early_release(permit, site))
                 .await
                 .is_none()
             {
-                tracing::warn!("Discord unsent attempt settlement timed out; lane held");
+                tracing::warn!(
+                    site,
+                    "Discord unsent attempt settlement timed out; lane held"
+                );
             }
         }))
     }
@@ -530,6 +545,38 @@ impl Drop for UnsentStrict {
     fn drop(&mut self) {
         drop(self.release());
     }
+}
+
+/// Acquire a non-strict lane claim inside an owned task so cancelling the
+/// caller while the database grants the slot releases that exact generation
+/// immediately instead of leaving it held until lease expiry.
+async fn take_non_strict_permit(
+    admission: Arc<dyn two_bot_core::send_admission::SendAdmission>,
+    reply: bool,
+    deadline: Option<Instant>,
+) -> Result<Result<UnsentStrict, two_bot_core::send_admission::AdmissionError>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = if reply {
+            admission.admit_reply().await
+        } else {
+            admission.admit().await
+        };
+        let result = result.map(|permit| UnsentStrict::new(permit, "unsent_cancelled"));
+        if let Err(Ok(mut unsent)) = tx.send(result) {
+            unsent.settle().await;
+        }
+    });
+    let received = match deadline {
+        None => rx.await,
+        Some(at) => tokio::time::timeout_at(at, rx)
+            .await
+            .map_err(|_| HEADER_TIMEOUT_MESSAGE.to_owned())?,
+    };
+    Ok(match received {
+        Ok(result) => result,
+        Err(_) => Err(two_bot_core::send_admission::AdmissionError::Storage),
+    })
 }
 
 // Tokio's timeout polls work before its timer. Never start another I/O poll
@@ -1020,44 +1067,46 @@ impl HyperTransport {
             }
             _ => None,
         };
-        let mut permit = match (&self.admission, deadline) {
+        let mut permit = None;
+        let mut unsent = UnsentStrict::empty();
+        match (&self.admission, deadline) {
             (None, _) if strict => {
                 return Err(two_bot_core::send_admission::AdmissionError::Configuration.into())
             }
-            (None, _) => None,
+            (None, _) => {}
             (Some(admission), Some(at)) if release_after_attempt && !strict => {
                 use two_bot_core::send_admission::AdmissionError;
                 let admitted = match policy {
                     AttemptPolicy::CheckOnly { .. } => admission.check_until(at),
                     _ => admission.admit_until(at),
                 };
-                Some(match attribute_blocked(request, admitted.await) {
+                permit = Some(match attribute_blocked(request, admitted.await) {
                     Err(AdmissionError::Deadline) => {
                         return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
                     }
                     result => result?,
-                })
+                });
             }
-            (Some(admission), _) => {
-                let take = if strict {
-                    admission.admit_strict()
-                } else if is_interaction_token_request(request) {
-                    admission.admit_reply()
-                } else {
-                    admission.admit()
-                };
-                let take = async { attribute_blocked(request, take.await) };
-                Some(match deadline {
+            (Some(admission), _) if strict => {
+                let take = async { attribute_blocked(request, admission.admit_strict().await) };
+                let taken = match deadline {
                     None => take.await?,
-                    Some(at) if strict => poll_until(at, take)
+                    Some(at) => poll_until(at, take)
                         .await
                         .ok_or(StrictTransportError::PreWireDeadline)??,
-                    Some(at) => tokio::time::timeout_at(at, take)
-                        .await
-                        .map_err(|_| HEADER_TIMEOUT_MESSAGE.to_owned())??,
-                })
+                };
+                unsent = UnsentStrict::new(taken, "strict_unsent");
             }
-        };
+            (Some(admission), _) => {
+                let taken = take_non_strict_permit(
+                    Arc::clone(admission),
+                    is_interaction_token_request(request),
+                    deadline,
+                )
+                .await?;
+                unsent = attribute_blocked(request, taken)?;
+            }
+        }
         let refusal = match &policy {
             AttemptPolicy::StartBy(at) if Instant::now() >= *at => Some((
                 two_bot_core::send_admission::AdmissionError::Blocked,
@@ -1085,19 +1134,12 @@ impl HyperTransport {
             _ => None,
         };
         if let Some((refusal, site)) = refusal {
-            if let Some(permit) = permit {
-                complete_early_release(permit, site).await;
+            if let Some(permit) = unsent.take_permit().or(permit) {
+                UnsentStrict::new(permit, site).settle().await;
             }
             return Err(refusal.into());
         }
         drop(turn);
-        let mut unsent = UnsentStrict(if strict {
-            permit
-                .take()
-                .map(|permit| (permit, tokio::runtime::Handle::current()))
-        } else {
-            None
-        });
         let route_key = bucket_route_key(request);
         let evidence_deadline = evidence.as_ref().map(|(at, _, _)| *at);
         let commit = if let Some((at, check, commit)) = evidence {
@@ -1122,10 +1164,10 @@ impl HyperTransport {
         let captured =
             (read && !strict && deadline.is_some()).then(|| capture_connection(&mut hyper_req));
         let request_fut = async {
-            dispatch();
-            if strict {
-                permit = unsent.0.take().map(|(permit, _)| permit);
+            if let Some(taken) = unsent.take_permit() {
+                permit = Some(taken);
             }
+            dispatch();
             attempt = Some(crate::executor_metrics::Attempt::new(request));
             self.inner.request(hyper_req).await
         };
@@ -1156,6 +1198,9 @@ impl HyperTransport {
                     None => (HEADER_TIMEOUT_MESSAGE.to_owned(), "header_timeout"),
                     Some(Ok(_)) => unreachable!(),
                 };
+                if attempt.is_none() {
+                    unsent.settle().await;
+                }
                 if release_after_attempt || (callback && attempt.is_none()) {
                     if let Some(permit) = permit {
                         let release = complete_early_release(permit, reason);
