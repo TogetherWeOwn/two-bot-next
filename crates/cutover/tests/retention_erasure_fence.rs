@@ -210,18 +210,7 @@ async fn completed_deletion_refuses_pre_deletion_buffered_writes_only() {
 
     let after_ms = completed_ms + 60_000;
     let spanning_voice = FactWrite {
-        guild_id: GUILD.to_owned(),
-        actor_id: Some(MEMBER.to_owned()),
-        target_id: None,
-        channel_id: Some(CHANNEL.to_owned()),
         event_type: "voice_session_ended".to_owned(),
-        occurred_at: format_iso_millis(after_ms),
-        source: "gateway".to_owned(),
-        classification: Classification {
-            classifier_version: "test".to_owned(),
-            classification: "neutral".to_owned(),
-            matched_rule: None,
-        },
         metadata: Some(
             serde_json::json!({
                 "startKnown": true,
@@ -230,7 +219,7 @@ async fn completed_deletion_refuses_pre_deletion_buffered_writes_only() {
             })
             .to_string(),
         ),
-        idempotency_key: "spanning-voice-end".to_owned(),
+        ..message_fact("spanning-voice", after_ms)
     };
     assert!(!record_fact(pool, &spanning_voice).await.unwrap());
     let spanning_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM community_facts")
