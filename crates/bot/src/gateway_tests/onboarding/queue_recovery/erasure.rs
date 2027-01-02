@@ -608,7 +608,7 @@ async fn restart_after_erasure(
     runtime: OnboardingRuntime,
     session: &str,
 ) -> (GatewayFixture, Runner) {
-    let (ws, next) = (gateway(true).await, gateway(true).await);
+    let (mut ws, mut next) = (gateway(true).await, gateway(true).await);
     let runner = run_with(
         bench,
         runtime,
