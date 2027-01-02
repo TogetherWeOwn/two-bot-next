@@ -3922,6 +3922,16 @@ impl CommandRuntime {
     /// Give back the claim of an attempt that posted nothing, however long the database is
     /// away. After that, look at the sticky again for the message that `waits`.
     fn give_back_claim(&self, channel: u64, not_posted: NotPosted, waits: Option<u64>) {
+        self.give_back_claim_with_late(channel, not_posted, waits, LATE_CLAIM);
+    }
+
+    pub(crate) fn give_back_claim_with_late(
+        &self,
+        channel: u64,
+        not_posted: NotPosted,
+        waits: Option<u64>,
+        late_claim: Duration,
+    ) {
         let Some(runtime) = self.weak_self.upgrade() else {
             return;
         };
@@ -3932,22 +3942,28 @@ impl CommandRuntime {
         let task = tokio::spawn(async move {
             let (guild_id, channel_id) = (runtime.guild_id.to_string(), channel.to_string());
             // The claim can still be on its way when its connection breaks.
-            for wait in [SAVE_PAUSE.0, LATE_CLAIM] {
+            for wait in [SAVE_PAUSE.0, late_claim] {
                 tokio::time::sleep(wait).await;
                 let mut pause = SAVE_PAUSE.0;
+                let mut release_errored = false;
                 let was_claimed = loop {
                     let proof = not_posted.clone();
                     match release_sticky_post(&runtime.pool, &guild_id, &channel_id, proof).await {
                         Ok(was_claimed) => break was_claimed,
-                        Err(err) => warn!(
-                            reason = db_class(&err),
-                            "sticky claim not given back; asking the database again"
-                        ),
+                        Err(err) => {
+                            release_errored = true;
+                            warn!(
+                                reason = db_class(&err),
+                                "sticky claim not given back; asking the database again"
+                            );
+                        }
                     }
                     tokio::time::sleep(pause).await;
                     pause = SAVE_PAUSE.1.min(pause * 2);
                 };
-                if let Some(message) = waits.filter(|_| was_claimed || wait < LATE_CLAIM) {
+                if let Some(message) =
+                    waits.filter(|_| was_claimed || release_errored || wait < late_claim)
+                {
                     runtime.repost_sticky_later(channel, message, POST_TIMEOUT);
                 }
             }
