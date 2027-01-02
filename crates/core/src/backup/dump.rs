@@ -57,6 +57,8 @@ const CLEARED_EXCLUDED_TABLES: &[&str] = &[
     "music_play_history",
     "music_playlist_items",
     "music_playlists",
+    "voice_command_roles",
+    "voice_command_role_members",
 ];
 
 /// What an erasure leaves behind, and the time in it: the newer one always wins.
@@ -928,20 +930,20 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     // merge rule (a command already restricted in voice_access_controls
     // keeps its enforced role list; a legacy-only command is added, an empty
     // member list landing as deny-every-non-admin). Unknown legacy command
-    // names are dropped, as in 0469. The legacy tables are then emptied so
-    // the move happens once: a dump of the restored database carries the
-    // restrictions only where the gate reads them. The translation reads the
-    // archive, not the restored target tables (#1934). Targets predating
-    // either store fail the column guards and take no translation.
+    // names are dropped, as in 0469. The translation reads the archive
+    // buffers directly, so it runs even after the legacy tables are dropped
+    // (#1934); targets where those tables still exist are cleared via
+    // CLEARED_EXCLUDED_TABLES above. Targets predating voice_access_controls
+    // fail the column guard and take no translation.
     //
     // Only a source that had not applied 0469 holds authoritative
     // restrictions in the legacy tables. After 0469, /import mirrors its
     // restrictions into both stores but /access updates only the gate's, so
     // a post-0469 archive can carry a legacy row for a restriction an admin
     // has since lifted; replaying it would resurrect that restriction.
-    // Archives proving 0469 was applied therefore restore both voice stores
-    // verbatim. Archives without recorded evidence predate the evidence
-    // field and replay fail-closed; the report names the translated counts.
+    // Archives proving 0469 was applied therefore skip this replay. Archives
+    // without recorded evidence predate the evidence field and replay
+    // fail-closed; the report names the translated counts.
     let archive_pre_voice_authority = !manifest.applied_cutover(469);
     let mut translated_voice_command_roles = 0;
     let mut translated_voice_command_role_members = 0;
@@ -952,14 +954,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             .all(|name| columns.iter().any(|(column, _)| column == name))
     };
     if archive_pre_voice_authority
-        && has_columns(
-            &columns_of(&mut tx, "voice_command_roles").await?,
-            &["guild_id", "command"],
-        )
-        && has_columns(
-            &columns_of(&mut tx, "voice_command_role_members").await?,
-            &["guild_id", "command", "role_id"],
-        )
         && has_columns(
             &columns_of(&mut tx, "voice_access_controls").await?,
             &["guild_id", "command_roles"],
@@ -991,15 +985,8 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             }
             voice_access_controls_added =
                 (count_of(&mut tx, "voice_access_controls").await? - controls_before) as u64;
-            translated_voice_command_role_members =
-                sqlx::query("DELETE FROM voice_command_role_members")
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-            translated_voice_command_roles = sqlx::query("DELETE FROM voice_command_roles")
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+            translated_voice_command_roles = legacy_roles.len() as u64;
+            translated_voice_command_role_members = legacy_members.len() as u64;
         }
     }
 
