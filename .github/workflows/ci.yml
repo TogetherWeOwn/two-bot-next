@@ -170,7 +170,8 @@ jobs:
       # Each half mostly waits for one large crate at a time, so together they use idle cores.
       # Cargo locks its target folder, so the build has its own. The Test job builds every
       # package at once, which can hide a dependency feature that two-bot forgot to declare,
-      # so this also checks two-bot's test code alone.
+      # so this also checks two-bot's test code alone and two-bot-cutover's operator bins
+      # without pulling in db features from other workspace members.
       - name: Start the build beside the lints
         shell: bash
         run: |
@@ -178,6 +179,7 @@ jobs:
             export CARGO_TARGET_DIR=target/build
             cargo build --workspace --locked --all-features
             cargo check --profile test -p two-bot --lib --bins --features two-bot-core/db --locked
+            cargo check -p two-bot-cutover --bins --locked
           '
 
       - name: Check lints
