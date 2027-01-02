@@ -171,6 +171,9 @@ invocation_logs = true
 enabled = true
 head_sampling_rate = 0.1
 
+[env.production.observability.issues]
+enabled = true
+
 [env.staging.observability.logs]
 enabled = true
 head_sampling_rate = 1

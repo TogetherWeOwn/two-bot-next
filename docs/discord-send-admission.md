@@ -163,6 +163,9 @@ until the durable hold allows it.
   the reminder before it gives the lane back. A reply can [take the lane from such a
   read](#replies-and-reads). The reminder then waits until that read has its answer or has
   failed, six seconds at most. It does not keep the lane during that time.
+  Another request can still take the lane between that check and the reminder post. The
+  lane then refuses the post before it reaches Discord, so the scheduler gives the attempt
+  back and a later run tries again as long as the event has not started.
 
   A press on a lobby control tries for the lane until the press is 2.3 seconds old, or 2
   seconds if at least eight others already hold lobby places. If the lane is still busy or

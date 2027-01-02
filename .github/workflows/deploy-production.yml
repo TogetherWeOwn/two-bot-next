@@ -398,6 +398,13 @@ jobs:
           done
           echo "- /health 200, /readyz 200 with gateway ready on build $SHA" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Verify production Worker observability settings
+        id: observability
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 scripts/music-deploy.py observability --worker two-bot-next-production
+
       - name: Record the production deployment
         if: always() && steps.deploy.outcome == 'success'
         continue-on-error: true

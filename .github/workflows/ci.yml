@@ -484,12 +484,61 @@ jobs:
             export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_ci"
             export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-backup-tests"
             publication=cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump
-            tests --exclude two-bot-testsupport --test '*' -- --skip "$publication"
+            tests --exclude two-bot-testsupport --exclude two-bot-discord --test '*' -- --skip "$publication"
+
+            # Run two-bot-discord's compiled integration programs directly so cargo neither
+            # recompiles them nor runs the shared `it` program near its 900-second limit.
+            # Keep the part filters disjoint from each other and from the remainder.
+            mapfile -t discord_programs < <(python3 - "$RUNNER_TEMP/test-programs.jsonl" <<'PY'
+          import json, pathlib, sys
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              msg = json.loads(line)
+              if (msg.get("reason") == "compiler-artifact"
+                      and msg.get("profile", {}).get("test")
+                      and msg.get("executable")
+                      and msg["target"]["kind"] == ["test"]
+                      and pathlib.Path(msg["manifest_path"]).parent.name == "discord"):
+                  print(msg["target"]["name"], msg["executable"])
+          PY
+            )
+            [ "${#discord_programs[@]}" -gt 0 ] || { echo "No two-bot-discord test programs found" >&2; exit 1; }
+            discord_it=""
+            discord_standalone=()
+            for entry in "${discord_programs[@]}"; do
+              name=${entry%% *}
+              exe=${entry#* }
+              if [ "$name" = it ]; then
+                discord_it=$exe
+              else
+                discord_standalone+=("$exe")
+              fi
+            done
+            [ -n "$discord_it" ] || { echo "Missing two-bot-discord it test program" >&2; exit 1; }
+            discord_part1=(suites::lfg_ suites::leveling_ suites::channel_)
+            discord_part2=(suites::internal_ suites::event_store_ suites::custom_command_)
+            discord_skip_all=(--skip "$publication")
+            for pattern in "${discord_part1[@]}" "${discord_part2[@]}"; do
+              discord_skip_all+=(--skip "$pattern")
+            done
+            (
+              cd "$GITHUB_WORKSPACE/crates/discord"
+              # Queue the three `it` parts first so they start alongside the other long programs.
+              CARGO_PKG_NAME=two-bot-discord python3 "$GITHUB_WORKSPACE/scripts/ci/side_by_side.py" \
+                start "$discord_it" "${discord_part1[@]}" --skip "$publication"
+              CARGO_PKG_NAME=two-bot-discord python3 "$GITHUB_WORKSPACE/scripts/ci/side_by_side.py" \
+                start "$discord_it" "${discord_part2[@]}" --skip "$publication"
+              CARGO_PKG_NAME=two-bot-discord python3 "$GITHUB_WORKSPACE/scripts/ci/side_by_side.py" \
+                start "$discord_it" "${discord_skip_all[@]}"
+              for exe in "${discord_standalone[@]}"; do
+                CARGO_PKG_NAME=two-bot-discord python3 "$GITHUB_WORKSPACE/scripts/ci/side_by_side.py" \
+                  start "$exe" --skip "$publication"
+              done
+            )
 
             # This test drops tables that the backup round trip also uses.
             export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_publication_ci"
             export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-publication-tests"
-            tests --exclude two-bot-testsupport --test '*' "$publication"
+            tests --exclude two-bot-testsupport --exclude two-bot-discord --test '*' "$publication"
           )
 
           # Queue these last so the long integration programs get slots early. Give retention

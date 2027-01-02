@@ -195,6 +195,7 @@ impl InteractionHandler for SliceHandler {
 pub type VoiceKickVote =
     Arc<dyn Fn(Interaction) -> Pin<Box<dyn Future<Output = bool> + Send + 'static>> + Send + Sync>;
 pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
+pub(crate) type ForgetMemberMilestones = dyn Fn(u64, u64) + Send + Sync;
 
 /// Separate admission budgets prevent message bursts or registry pacing from
 /// consuming interaction acknowledgement capacity. No queued/spawned waiters, with two
@@ -595,6 +596,7 @@ pub struct CommandRuntime {
     /// occupants the moderation path refused.
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
     voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
+    member_milestones: Mutex<Option<Arc<ForgetMemberMilestones>>>,
     game_price: OnceLock<two_bot::game_price::PriceLookup>,
     /// When the opt-out policy starts; read from the environment on first use.
     pub(crate) opt_out_policy: OnceLock<crate::privacy_opt_out_question::OptOutPolicy>,
@@ -710,6 +712,7 @@ impl CommandRuntime {
             attempts: AtomicU64::new(now_millis_for_test().max(0) as u64),
             voice_kick_vote: Mutex::new(None),
             voice_beacons: Mutex::new(None),
+            member_milestones: Mutex::new(None),
             game_price: OnceLock::new(),
             opt_out_policy: OnceLock::new(),
             live_override: Mutex::new(None),
@@ -1478,6 +1481,13 @@ impl CommandRuntime {
 
     pub fn set_voice_beacon_dismissal(&self, dismiss: Arc<DismissMemberBeacon>) {
         *self.voice_beacons.lock().expect("voice beacon lock") = Some(dismiss);
+    }
+
+    pub fn set_member_milestone_reset(&self, forget: Arc<ForgetMemberMilestones>) {
+        *self
+            .member_milestones
+            .lock()
+            .expect("member milestones lock") = Some(forget);
     }
 
     #[cfg(test)]
@@ -2587,11 +2597,17 @@ impl CommandRuntime {
                     .lock()
                     .expect("voice beacon lock")
                     .clone();
+                let forget_milestones = self
+                    .member_milestones
+                    .lock()
+                    .expect("member milestones lock")
+                    .clone();
                 crate::privacy_command::privacy_command(
                     &self.pool,
                     &self.executor,
                     interaction,
                     voice.as_deref(),
+                    forget_milestones.as_deref(),
                 )
                 .await;
             }

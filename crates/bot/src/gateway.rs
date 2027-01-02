@@ -1860,17 +1860,21 @@ fn apply_dispatch<I: InviteSource>(
                 dispatch.event,
                 Event::ReactionAdd(_) | Event::ReactionRemove(_)
             ) {
-                handle.block_on(checkpoint_io(
-                    worker_state,
-                    generation,
-                    checkpoints,
-                    deadline,
-                    runtime.dispatch_self_role_reaction(
-                        &dispatch.event,
-                        &checkpoint.session_id,
-                        checkpoint.sequence,
-                    ),
-                ))?;
+                handle
+                    .block_on(checkpoint_io(
+                        worker_state,
+                        generation,
+                        checkpoints,
+                        deadline,
+                        runtime.dispatch_self_role_reaction(
+                            &dispatch.event,
+                            &checkpoint.session_id,
+                            checkpoint.sequence,
+                        ),
+                    ))
+                    .inspect_err(|_| {
+                        two_bot_core::metrics::global().checkpoint_failure("pre_commit");
+                    })?;
             }
         }
         music_departure = music_departure_for(&dispatch.event, *MUSIC_LEAVE_FENCE);

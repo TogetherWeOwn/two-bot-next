@@ -220,8 +220,15 @@ async fn check(first: First, statuses: [u16; 2], completions: [&str; 2], counts:
     }
 }
 
+// Tracing callsite interest is process-global, so parallel tests without a
+// subscriber can silence `interaction_completed` for a thread-local capture.
+// Run each test in its own process.
+
 #[tokio::test]
 async fn a_repeat_of_an_answered_help_is_not_logged_as_a_failure() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     check(
         First::Confirmed,
         [204, 400],
@@ -233,6 +240,9 @@ async fn a_repeat_of_an_answered_help_is_not_logged_as_a_failure() {
 
 #[tokio::test]
 async fn a_repeat_shows_that_an_unconfirmed_help_reply_arrived() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     check(
         First::ShownUnconfirmed,
         [500, 400],
@@ -245,6 +255,9 @@ async fn a_repeat_shows_that_an_unconfirmed_help_reply_arrived() {
 /// The reason to try again: here the repeat is the member's only reply.
 #[tokio::test]
 async fn a_repeat_answers_a_help_whose_first_reply_was_lost() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let completions = ["failed/help_delivery", "ok/none"];
     let counts = [[0, 1, 1], [1, 0, 0]];
     check(First::LostUnconfirmed, [500, 204], completions, counts).await;
