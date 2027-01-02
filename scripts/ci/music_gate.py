@@ -3,6 +3,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import cast
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from script_intake import decode_json
 
@@ -167,45 +168,60 @@ def read_listener(file: str) -> str:
         return ""
 
 
-def played_fixture(value: dict | None) -> bool:
-    return (value is not None and value["self_deaf"] and value["opus_frames_sent"] > 0
+def played_fixture(value: dict[str, object] | None) -> bool:
+    if value is None:
+        return False
+    frames = value["opus_frames_sent"]
+    return (value["self_deaf"] is True and isinstance(frames, int) and frames > 0
             and value["close_4017"] == 0 and value["media_datagrams"] == 0)
 
 
-def saturation_receivers(sessions: list, receipts: list, listeners: list[tuple[str, str]]) -> list[dict]:
-    results = []
+def saturation_receivers(
+    sessions: list[dict[str, object]],
+    receipts: list[dict[str, object] | None],
+    listeners: list[tuple[str, str]],
+) -> list[dict[str, object]]:
+    results: list[dict[str, object]] = []
     rooms = [room for room, _ in listeners]
     distinct_rooms = len(set(rooms)) == 2 and all(re.fullmatch(r"[1-9][0-9]{16,19}", room) for room in rooms)
     for slot, ((room, text), session, sent) in enumerate(zip(listeners, sessions, receipts), 1):
-        listener, sources = heard(text, 1)
+        listener, sources = cast(tuple[dict[str, object], set[int] | None], heard(text, 1))
+        media = listener["media_datagrams"]
+        sent_ok = sent is not None and played_fixture(sent) and sources == {sent["ssrc"]}
         matched = (distinct_rooms and session.get("room") == room and session.get("identity") == slot
-                   and played_fixture(sent) and sources == {sent["ssrc"]} and listener["ok"] is True
-                   and listener["close_4017"] == 0 and (listener["media_datagrams"] or 0) > 0)
-        results.append({"room": room, "player_slot": slot, "media_datagrams": listener["media_datagrams"],
+                   and sent_ok and listener["ok"] is True
+                   and listener["close_4017"] == 0 and isinstance(media, int) and media > 0)
+        results.append({"room": room, "player_slot": slot, "media_datagrams": media,
                         "close_4017": listener["close_4017"], "matched": matched})
     return results
 
 
-def saturation(status: str, raw: str, listeners: list[tuple[str, str]] | None = None) -> dict:
-    answer = strict(raw) or {}
-    sessions = answer.get("sessions")
-    if not isinstance(sessions, list) or len(sessions) != 4 or not all(isinstance(s, dict) for s in sessions):
-        sessions = []
-    identities = [s.get("identity") for s in sessions]
-    epochs = [s.get("epoch") for s in sessions]
-    reused = (len(sessions) == 4 and all(count(i) for i in identities) and sorted(identities[:3]) == [1, 2, 3]
-              and identities[3] == identities[0] and all(count(e) and e > 0 for e in epochs) and epochs[3] > epochs[0])
-    receipts = [receipt({"status": "200", "body": json.dumps({"receipt": s.get("receipt"), "stop_confirmed": True})})
-                for s in sessions]
+def saturation(status: str, raw: str, listeners: list[tuple[str, str]] | None = None) -> dict[str, object]:
+    answer = cast(dict[str, object], strict(raw) or {})
+    raw_sessions = answer.get("sessions")
+    sessions: list[dict[str, object]] = []
+    if isinstance(raw_sessions, list):
+        items = cast(list[object], raw_sessions)
+        if len(items) == 4 and all(isinstance(s, dict) for s in items):
+            sessions = [cast(dict[str, object], s) for s in items]
+    identities: list[object] = [s.get("identity") for s in sessions]
+    epochs: list[object] = [s.get("epoch") for s in sessions]
+    reused = (len(sessions) == 4 and all(count(i) for i in identities) and sorted(cast(list[int], identities[:3])) == [1, 2, 3]
+              and identities[3] == identities[0] and all(count(e) and cast(int, e) > 0 for e in epochs)
+              and cast(int, epochs[3]) > cast(int, epochs[0]))
+    receipts: list[dict[str, object] | None] = [
+        cast(dict[str, object] | None, receipt({"status": "200", "body": json.dumps({"receipt": s.get("receipt"), "stop_confirmed": True})}))
+        for s in sessions
+    ]
     played = sum(map(played_fixture, receipts))
     refused = answer.get("fourth_refused") is True
     exited = answer.get("exit_confirmed") is True
     passed = status == "200" and refused and exited and reused
-    result = {"fourth_refused": refused, "exit_confirmed": exited, "slot_reassigned": reused,
-              "sessions_played": played, "pass": passed and played == 4}
+    result: dict[str, object] = {"fourth_refused": refused, "exit_confirmed": exited, "slot_reassigned": reused,
+                                 "sessions_played": played, "pass": passed and played == 4}
     if listeners is not None:
         receivers = saturation_receivers(sessions, receipts, listeners)
-        matched = sum(receiver["matched"] for receiver in receivers)
+        matched = sum(receiver["matched"] is True for receiver in receivers)
         result.update(receive_scope=2, listeners=receivers, listeners_matched=matched)
         result["pass"] = passed and played == 2 and matched == 2
     return result

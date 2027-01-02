@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
+from typing import cast
 import ast
 import json
 import re
@@ -381,7 +382,11 @@ sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[s
         self.assertIn("set -euo pipefail", script)
 
     def test_music_qualification_hears_each_rooms_own_player_and_always_disarms(self):
-        armed, cleanup = self.workflows["deploy-music-staging.yml"]["jobs"]["qualify"]["steps"][3:5]
+        armed, cleanup = cast(list[dict[str, object]], self.workflows["deploy-music-staging.yml"]["jobs"]["qualify"]["steps"][3:5])
+        armed_env = cast(dict[str, str], armed["env"])
+        cleanup_env = cast(dict[str, str], cleanup["env"])
+        armed_run = cast(str, armed["run"])
+        cleanup_run = cast(str, cleanup["run"])
         self.assertEqual(cleanup["if"], "always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')")
         # Synthetic Cloudflare, Discord and Docker: a listener hears only the player it names, and only in its own room.
         stub = f"#!{sys.executable}\n" + """
@@ -456,37 +461,45 @@ path.write_text(json.dumps(world))
                     (temp / name).chmod(0o755)
                 state = temp / "world"
                 state.write_text(json.dumps({"ids": ids, "deaf": None, "in_voice": None, "checks": [], "uploads": [], "listeners": {}, **world}))
-                env = {**dict.fromkeys([*armed["env"], *cleanup["env"]], "synthetic"), "PATH": f"{temp}:/usr/bin:/bin", "TMPDIR": directory,
+                env: dict[str, str] = {**dict.fromkeys([*armed_env, *cleanup_env], "synthetic"), "PATH": f"{temp}:/usr/bin:/bin", "TMPDIR": directory,
                        "WORLD": str(state), "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "1", "GITHUB_OUTPUT": str(temp / "output"),
                        "GITHUB_STEP_SUMMARY": str(temp / "summary"), "WRANGLER_OUTPUT_FILE_PATH": str(temp / "wrangler.jsonl"),
                        "MUSIC_BOT_TOKEN_1": "disarmed" if soak else "S1", "MUSIC_BOT_TOKEN_2": "S2", "MUSIC_BOT_TOKEN_3": "S3",
                        "POOL3_RESERVED01_TOKEN": "" if soak else "Reserved01", "MUSIC_GUILD_ID": "100000000000000001",
                        "MUSIC_SMOKE_CHANNEL_ID": rooms[0], "SATURATION_CHANNELS": "" if soak else ",".join(rooms[1:]),
                        "JOINS": "1", "SOAK_SECONDS": soak or "0", "INSTANCE_TYPE": ""}
-                def step(script):
+                def step(script: str) -> subprocess.CompletedProcess[str]:
                     return subprocess.run(["bash", "-e", "-c", script], cwd=temp / "wrangler", env=env, capture_output=True, text=True, timeout=60)
-                run = step(armed["run"])
+                run = step(armed_run)
                 self.assertEqual(run.returncode, 0 if passed else 1, run.stdout + run.stderr)
-                ran = json.loads(state.read_text())
-                self.assertEqual(ran["checks"][0], ["qualify", "--production-holds", "1" if soak else "0"])
+                ran = cast(dict[str, object], json.loads(state.read_text()))
+                checks = cast(list[list[str]], ran["checks"])
+                uploads = cast(list[dict[str, object]], ran["uploads"])
+                listeners = cast(dict[str, dict[str, object]], ran["listeners"])
+                self.assertEqual(checks[0], ["qualify", "--production-holds", "1" if soak else "0"])
                 self.assertEqual(ran["app_tokens"], ["S2", "S3"] if soak else ["S1", "S2", "S3", "Reserved01"])
                 if world.get("in_voice"):
-                    self.assertEqual((ran["uploads"], (temp / "output").exists()), ([], False), "nothing is armed, so nothing needs disarming")
+                    self.assertEqual((uploads, (temp / "output").exists()), ([], False), "nothing is armed, so nothing needs disarming")
                     continue
                 self.assertEqual((temp / "output").read_text(), "uploaded=true\n")
-                self.assertEqual([ran["uploads"][0]["secrets"][f"MUSIC_BOT_TOKEN_{n}"] for n in (1, 2, 3)],
+                first_secrets = cast(dict[str, str], uploads[0]["secrets"])
+                self.assertEqual([first_secrets[f"MUSIC_BOT_TOKEN_{n}"] for n in (1, 2, 3)],
                                  ["S2", "disarmed", "disarmed"] if soak else ["S1", "S2", "disarmed"], "a listener's token never reaches Cloudflare")
-                self.assertEqual({name: tuple(listener.values())[:3] for name, listener in ran["listeners"].items()},
+                self.assertEqual({name: tuple(listener.values())[:3] for name, listener in listeners.items()},
                                  {"music-listener": ("S3", rooms[0], ids["S2"])} if soak else staffed)
-                summary = json.loads((temp / "summary").read_text().replace("```json", "").replace("```", ""))
+                summary = cast(dict[str, object], json.loads((temp / "summary").read_text().replace("```json", "").replace("```", "")))
                 self.assertIs(summary["pass"], passed)
-                self.assertEqual(summary["soak"]["seconds"] if soak else summary["listeners_matched"], 1 if soak or not passed else 2)
-                disarmed = step(cleanup["run"])
+                soak_summary = cast(dict[str, object], summary["soak"]) if soak else {}
+                self.assertEqual(soak_summary["seconds"] if soak else summary["listeners_matched"], 1 if soak or not passed else 2)
+                disarmed = step(cleanup_run)
                 self.assertEqual(disarmed.returncode, 0, disarmed.stderr)
-                ran = json.loads(state.read_text())
-                self.assertEqual({v for k, v in ran["uploads"][1]["secrets"].items() if k.startswith("MUSIC_BOT_TOKEN_")}, {"disarmed"})
-                self.assertIn("MUSIC_POOL_SIZE:0", ran["uploads"][1]["args"])
-                self.assertEqual((ran["checks"][-1][0], ran["checks"][-1][-2:]), ("live", ["--pool", "0"]))
+                ran = cast(dict[str, object], json.loads(state.read_text()))
+                checks = cast(list[list[str]], ran["checks"])
+                uploads = cast(list[dict[str, object]], ran["uploads"])
+                second_secrets = cast(dict[str, str], uploads[1]["secrets"])
+                self.assertEqual({v for k, v in second_secrets.items() if k.startswith("MUSIC_BOT_TOKEN_")}, {"disarmed"})
+                self.assertIn("MUSIC_POOL_SIZE:0", cast(list[str], uploads[1]["args"]))
+                self.assertEqual((checks[-1][0], checks[-1][-2:]), ("live", ["--pool", "0"]))
 
     def test_release_never_cancels_or_drops_a_queued_release(self):
         concurrency = self.workflows["release.yml"]["concurrency"]

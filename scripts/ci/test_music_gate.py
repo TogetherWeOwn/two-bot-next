@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 import tempfile
+from typing import cast
 import unittest
 from pathlib import Path
 
@@ -75,11 +76,11 @@ class MusicGateTests(unittest.TestCase):
 
     def test_scoped_saturation_requires_two_nonzero_room_and_player_matches(self):
         rooms = [f"20000000000000000{i}" for i in range(1, 5)]
-        sessions = [{"identity": identity, "epoch": epoch, "room": room}
-                    for identity, epoch, room in zip((1, 2, 3, 1), (5, 8, 2, 6), rooms)]
+        sessions: list[dict[str, object]] = [{"identity": identity, "epoch": epoch, "room": room}
+                                              for identity, epoch, room in zip((1, 2, 3, 1), (5, 8, 2, 6), rooms)]
         for i, session in enumerate(sessions[:2], 1):
             session["receipt"] = json.dumps({**DELIVERED, "ssrc": i})
-        answer = {"fourth_refused": True, "exit_confirmed": True, "sessions": sessions}
+        answer: dict[str, object] = {"fourth_refused": True, "exit_confirmed": True, "sessions": sessions}
         reserved = listener_result([1], media_datagrams=55)
         main = listener_result([2], media_datagrams=50)
         with tempfile.TemporaryDirectory() as scratch:
@@ -97,7 +98,7 @@ class MusicGateTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, str(GATE), "saturation", "200", rooms[0],
                                              str(first), room, str(second)], input=json.dumps(answer),
                                             capture_output=True, text=True, timeout=5)
-                    report = json.loads(result.stdout)
+                    report = cast(dict[str, object], json.loads(result.stdout))
                     self.assertEqual(report["listeners_matched"], matches)
                     self.assertEqual(report["receive_scope"], 2)
                     self.assertEqual(result.returncode, 0 if matches == 2 else 1)
