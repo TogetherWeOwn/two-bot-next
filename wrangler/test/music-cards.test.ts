@@ -208,8 +208,12 @@ test("queue replies attach only allowed requesters and hide tags on failure, mis
   assert.deepEqual(await mismatched.json(), { kind: "queue", page: 1, pages: 1, songs: expected });
   assert.equal(requesterCalls, 2, "mismatched requester lengths skip the deletion check");
 
+  const pendingLookups: (() => void)[] = [];
+  t.after(() => pendingLookups.forEach((done) => done()));
   statusRequesters = [memberA, memberB, null];
-  lookup = () => new Promise<Response>(() => {});
+  lookup = () => new Promise<Response>((resolve) => {
+    pendingLookups.push(() => resolve(new Response(null, { status: 503 })));
+  });
   const tightStart = realNow();
   const tight = await queue(650);
   assert.equal(tight.status, 200);
