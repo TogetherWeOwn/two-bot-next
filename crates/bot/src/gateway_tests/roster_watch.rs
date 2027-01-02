@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{gateway::ShardState, roster_watch::RosterWatch};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use two_bot_testsupport::TestDatabase;
 
 /// The retention store behind guild frames refuses the short shared `GUILD`.
@@ -17,6 +17,7 @@ struct Peer {
     frames: mpsc::Sender<Value>,
     auth: mpsc::Receiver<Value>,
     hello: Arc<Semaphore>,
+    close: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -28,6 +29,8 @@ impl Peer {
         let (auth_tx, auth) = mpsc::channel(4);
         let hello = Arc::new(Semaphore::new(1));
         let gate = Arc::clone(&hello);
+        let close = Arc::new(Notify::new());
+        let closing = Arc::clone(&close);
         let task = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -42,6 +45,13 @@ impl Peer {
                                 break;
                             }
                             ws.send(Message::text(frame.to_string())).await.unwrap();
+                        }
+                        _ = closing.notified() => {
+                            drop(listener);
+                            let code = tokio_websockets::CloseCode::try_from(4000).unwrap();
+                            let _ = ws.send(Message::close(Some(code), "")).await;
+                            let _ = tokio::time::timeout(Duration::from_secs(1), ws.next()).await;
+                            return;
                         }
                         message = ws.next() => {
                             let Some(Ok(message)) = message else { break };
@@ -65,8 +75,13 @@ impl Peer {
             frames,
             auth,
             hello,
+            close,
             task,
         }
+    }
+
+    fn close_and_refuse(&self) {
+        self.close.notify_one();
     }
 
     async fn authenticated(&mut self) -> u64 {
@@ -197,6 +212,82 @@ async fn disconnects_and_guild_outages_end_roster_reuse_until_events_flow_again(
     assert_eq!(peer.authenticated().await, 6);
     assert!(!watch.is_live(), "a silent drop shows at the next Hello");
     assert!(changed(), "silent drop");
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), runner)
+        .await
+        .expect("gateway stops")
+        .unwrap()
+        .unwrap();
+    peer.task.abort();
+    db.close().await.unwrap();
+}
+
+/// Covers the Close and failed-reconnect `roster_watch.disconnected()` calls in
+/// `run_shard`: no op 7, 9, or follow-up Hello arrives, so the watch goes offline
+/// only if at least one of those two calls runs.
+#[tokio::test]
+async fn closed_connection_with_refused_reconnects_ends_roster_reuse() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var("GITHUB_ACTIONS").is_err(),
+            "CI must supply the test database"
+        );
+        return;
+    };
+    let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .unwrap();
+    ensure_crypto_provider();
+    let mut peer = Peer::start().await;
+    let store = GatewaySessionStore::new(db.pool().clone(), HOME.to_owned(), 0).with_resume_policy(
+        two_bot_core::gateway_session::ResumePolicy::for_bootstrap(Some(&peer.url)),
+    );
+    let watch: &'static RosterWatch = Box::leak(Box::new(RosterWatch::new()));
+    let state = ShardState {
+        roster_watch: watch,
+        ..Arc::new(RwLock::new(GatewayState::Armed)).into()
+    };
+    let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+    let runner = tokio::spawn(run_shard(
+        transport::test_shard(None, &peer.url, None).unwrap(),
+        Arc::new(build_pipeline(store.milestones().await.unwrap(), None)),
+        state,
+        store.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        async move {
+            let _ = stopping.await;
+        },
+    ));
+
+    assert_eq!(peer.authenticated().await, 2);
+    peer.frames
+        .send(ready(&peer.url, "roster-close-session"))
+        .await
+        .unwrap();
+    wait_sequence(&store, 1).await;
+    peer.frames.send(guild_create(2)).await.unwrap();
+    wait_sequence(&store, 2).await;
+    assert!(watch.is_live(), "guild available");
+    let before = watch.generation();
+
+    peer.close_and_refuse();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while watch.is_live() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a closed connection with refused reconnects is not live");
+    assert_ne!(
+        watch.generation(),
+        before,
+        "close and refused reconnect mark roster stale"
+    );
 
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(15), runner)
