@@ -655,13 +655,34 @@ owner.
 #### Alert: send admission blocked
 
 Discord sends were refused send-admission in three consecutive keepalive
-windows (`two_bot_send_admissions_total{outcome="blocked"}`). Admission is
-the token-wide lane in front of every Discord send: a held lane or an active
-cooldown refuses new sends rather than queueing them. One busy tick with a
-refusal is normal contention and stays silent; only windows with *new*
-refusals extend the streak, so an idle bot or a self-clearing burst never
-pages. Storage failures of the admission SQL itself count in
-`two_bot_db_errors_total`, not here, so one outage pages once via that rule.
+windows (`two_bot_send_admissions_total{outcome="blocked"}`, adjusted by
+`two_bot_send_admission_read_waits_recovered_total`). Admission is the
+token-wide lane in front of every Discord send: a held lane or an active
+cooldown refuses new sends rather than queueing them.
+
+Which refusals count:
+- Any refusal in a window where `two_bot_send_admissions_total{outcome="admitted"}`
+  did not increase (a stalled or held lane counts even if only background reads
+  hit it).
+- Any unrecovered refusal (`blocked` growth minus
+  `two_bot_send_admission_read_waits_recovered_total` growth) — including
+  member-facing writes, interactions, unretried reads such as automod role
+  checks (#3512), and background reads that gave up or failed instead of
+  succeeding.
+- On older containers that do not emit
+  `two_bot_send_admission_read_waits_recovered_total`, every new `blocked`
+  refusal counts.
+
+Which refusals do not count:
+- Refused attempts of a background read (`observed_response`,
+  `get_job_json_once_by`, or boot/server-lookup `GET`) that waited for the lane
+  and then succeeded while admissions progressed in the same window.
+
+One busy tick with a refusal is normal contention and stays silent; only
+windows with qualifying *new* refusals extend the streak, so an idle bot or a
+self-clearing burst never pages. Storage failures of the admission SQL itself
+count in `two_bot_db_errors_total`, not here, so one outage pages once via that
+rule.
 
 First response: read the recent sends from the container logs (rate-limit
 cooldowns, held lanes after failed completions) and confirm no deploy is in

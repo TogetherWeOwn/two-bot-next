@@ -59,6 +59,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_containment_store_errors_total{op}` | Containment-store failures; `op` is `complete_incident` or `other`. A failed completion increments `complete_incident` once and marks the staff alert outcome-unknown because the terminal outcome could not be durably recorded. Fixed two series from process start; no guild, actor, incident or error text labels |
 | `two_bot_send_admissions_total{outcome}` | Send-admission `admit()` decisions; `outcome` is `admitted`, `blocked`, `storage_error` (also counted in `two_bot_db_errors_total{op="admission"}`) or `other` |
 | `two_bot_send_admission_blocked_total{route_class}` | Blocked send admissions by route class of the refused send: `members_read`, `guild_read`, `events_read`, `events_write`, `channel_write`, `member_write`, `interaction` or `other`. Eight fixed series from process start; ids, paths and error text never become labels |
+| `two_bot_send_admission_read_waits_recovered_total` | Blocked send-admission attempts absorbed by a background read that waited for the lane and then succeeded (2xx, or an accepted status for boot/server lookups). Label-free; same unit as `two_bot_send_admissions_total{outcome="blocked"}`. Optional input for `send_admission_blocked` so older containers without it keep the previous rule |
 | `two_bot_gateway_prefix_trigger_refused_total{reason}` | In-scope prefix candidates refused by the automod verdict before any trigger lookup; `reason` is `verdict` (contained, timed-out, uninspected, unrecorded or missing verdict) or `other`. The worker records candidates even when its capture-only gate prevents detached dispatch. Unmatched content (no trigger), scope mismatches, bot/webhook messages and disabled text-command gates never increment this family |
 | `two_bot_job_runs_total{job,outcome}` | Completed attempts; outcome is `success` or `failure` (including returned errors, timeouts and isolated panics) |
 | `two_bot_job_last_success_timestamp_seconds{job}` | Last successful completion time in Unix seconds; zero means no success recorded |
@@ -450,6 +451,12 @@ as dynamic labels.
   `admit()` decision, classified by the refused request's method and path
   shape (`SEND_ADMISSION_BLOCKED_ROUTE_CLASSES`). Recorded by the REST executor
   beside the `blocked` outcome; unknown classes collapse to `other`.
+- `two_bot_send_admission_read_waits_recovered_total` — count of refused
+  admission attempts recorded beside `two_bot_send_admission_blocked_total`
+  during a background read (`observed_response`, `get_job_json_once_by`, or
+  `BootWindow`/`ServerLookup` `GET`) that waited for the lane and then
+  succeeded. Synthetic `bootstrap_pending` waits never increment it; failed or
+  cancelled reads and member-facing calls never increment it.
 - `two_bot_gateway_prefix_trigger_refused_total{reason}` — `reason` is
   `verdict` or `other`. Recorded once on the verdict-refusal arm in
   `crates/discord/src/custom_commands.rs` for prefix candidates only: the arm
@@ -867,7 +874,7 @@ exposition proxy, and ownership and bearer controls are unchanged.
 | `rest_5xx_rate` | 5xx responses > 10% of REST requests between samples, >= 10 requests | [REST 5xx](runbook.md#alert-rest-5xx) |
 | `db_pool_saturated` | pool at max, 0 idle, 3 consecutive samples | [DB pool](runbook.md#alert-db-pool) |
 | `db_errors` | 3+ storage failures between samples (restarts skip the window) | [DB errors](runbook.md#alert-db-errors) |
-| `send_admission_blocked` | new admission refusals in 3 consecutive samples | [send admission blocked](runbook.md#alert-send-admission-blocked) |
+| `send_admission_blocked` | unrecovered admission refusals, or any refusal while admissions are stalled, in 3 consecutive samples (background reads that wait and succeed do not count while admissions progress) | [send admission blocked](runbook.md#alert-send-admission-blocked) |
 | `voice_failures` | room-op failures > 5% of >= 10 ops between samples, any new dead-letter/orphan, or any new vote-kick enforcement failure (`discord_error`/`gave_up`/`permission_missing`; benign refusals and terminal skips never fire; missing/invalid samples hold, restarts skip the window) | [voice failures](runbook.md#alert-voice-failures) |
 | `gateway_missed_events` | any increase of `two_bot_gateway_missed_events_total` between samples (first sample and restarts skip the window) | [gateway missed events](runbook.md#alert-gateway-missed-events) |
 | `gateway_unpaired_disconnect` | `two_bot_gateway_disconnects_total` grew and RESUMED plus fresh READY (`two_bot_gateway_events_total{event="READY"}`) have not grown for 3 consecutive samples; any RESUMED or fresh READY growth clears at once (first sample sets the baseline; counter decreases or validated same-scrape process-identity changes re-baseline and hold a firing alert for one sample; legacy identity adoption never clears by itself; missing identity after attribution and invalid samples hold state) | [gateway unpaired disconnect](runbook.md#alert-gateway-unpaired-disconnect) |
