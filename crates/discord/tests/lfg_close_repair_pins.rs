@@ -430,7 +430,10 @@ async fn a_post_whose_message_was_never_sent_is_not_kept() {
         .unwrap();
     assert_eq!(kept, 0);
 
-    other_job.complete(None).await.expect("release the lane");
+    other_job
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .expect("release the lane");
     create(97_902).await.expect("the next try is posted");
     let saved: Vec<Option<String>> = sqlx::query_scalar("SELECT message_id FROM lfg_posts")
         .fetch_all(f.db.pool())
@@ -461,10 +464,18 @@ async fn a_search_without_an_answer_keeps_no_other_call_waiting() {
         let reservation = lane.admit().await.expect("the lane");
         let worker = async {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            reservation.complete(None).await.expect("still its own");
+            reservation
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .expect("still its own");
         };
         let defer = two_bot_discord::interactions::deferred_response(true);
-        let click = executor.answer_interaction_with_blocked_retry(97_951, "click", &defer);
+        let click = executor.answer_interaction(
+            97_951,
+            "click",
+            &defer,
+            two_bot_discord::LanePolicy::InteractionCallback,
+        );
         let clicked = std::time::Instant::now();
         let (answered, ()) = tokio::join!(click, worker);
         assert!(answered.is_ok(), "the click: {answered:?}");
@@ -510,7 +521,12 @@ async fn a_search_waits_for_a_lookup_that_has_the_lane() {
 
 async fn a_click_goes_out(executor: &ActionExecutor, interaction: u64) -> bool {
     let defer = two_bot_discord::interactions::deferred_response(true);
-    let click = executor.answer_interaction_with_blocked_retry(interaction, "click", &defer);
+    let click = executor.answer_interaction(
+        interaction,
+        "click",
+        &defer,
+        two_bot_discord::LanePolicy::InteractionCallback,
+    );
     click.await.is_ok()
 }
 

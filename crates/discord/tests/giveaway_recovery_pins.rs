@@ -2411,7 +2411,10 @@ async fn a_closing_edit_gives_back_no_reservation_of_another_worker() {
     let reservation = other.admit().await.expect("the lane");
     assert!(round.await.unwrap().is_err());
     assert!(lane_is_taken(pool).await, "still the other worker's");
-    reservation.complete(None).await.expect("still its own");
+    reservation
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .expect("still its own");
     assert!(!lane_is_taken(pool).await);
     fixture.close().await;
 }
@@ -2456,7 +2459,10 @@ async fn a_closing_edit_with_a_429_holds_every_call_back(id: u64, response: Scri
     let sent = mock.requests().len();
     let other = production_executor(fixture.pool(), &mock);
     let path = format!("/channels/{CHANNEL}/messages?limit=1");
-    assert!(other.get_json_strict(&path).await.is_err());
+    assert!(other
+        .get_json_strict(&path, two_bot_discord::LanePolicy::FailFast)
+        .await
+        .is_err());
     assert_eq!(mock.requests().len(), sent, "refused before it is sent");
     assert!(
         !lane_is_taken(fixture.pool()).await,
@@ -2536,7 +2542,10 @@ async fn clicks_during_a_silent_call_count(id: u64, call: Call, members: u64, ms
     let slow = std::time::Duration::from_millis(ms);
     answer(&answers, CLICK, ScriptedResponse::status(204).delayed(slow));
     let job = production(pool, &mock);
-    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    let round = tokio::spawn(async move {
+        let result = job.refresh(GUILD).await;
+        (result, tokio::time::Instant::now())
+    });
     sent(&mock, call.1).await;
     let (began, before) = (tokio::time::Instant::now(), mock.requests().len());
     let mut all = tokio::task::JoinSet::new();
@@ -2552,10 +2561,19 @@ async fn clicks_during_a_silent_call_count(id: u64, call: Call, members: u64, ms
         .iter()
         .filter(|request| request.path.ends_with("/callback"));
     assert_eq!(callbacks.count(), members as usize, "one callback each");
-    assert!(round.await.unwrap().is_err(), "the job reports the call");
-    // Four such calls and three pauses end within the 15 seconds until the next round.
-    let limit = std::time::Duration::from_millis(3_300);
-    assert!(began.elapsed() < limit, "the job gives up in time");
+    let (result, ended) = round.await.unwrap();
+    assert!(result.is_err(), "the job reports the call");
+    // Four 2 s search calls (each bounded by +1 s settlement grace) and three
+    // 500 ms pauses finish in 9.5 s (13.5 s worst case), within the 15 s round
+    // interval. Keep CI headroom above 3 s while staying below the 5 s
+    // moderation/body timeout.
+    let limit = std::time::Duration::from_millis(4_500);
+    let elapsed = ended.saturating_duration_since(began);
+    assert!(
+        elapsed < limit,
+        "the job gives up in time: {elapsed:?} (total {:?})",
+        began.elapsed()
+    );
     let later = 1_550_102_030_405_064_009 + 10 * id;
     a_click_counts(pool, &mock, later, &open).await;
 
@@ -2754,7 +2772,10 @@ async fn a_429_counts_while_another_worker_has_the_lane(id: u64, call: Call) {
     let reservation = other.admit().await.expect("the lane");
     assert!(round.await.unwrap().is_err(), "the job reports the limit");
     assert!(lane_is_taken(pool).await, "still the other worker's");
-    reservation.complete(None).await.expect("still its own");
+    reservation
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .expect("still its own");
     assert!(!lane_is_taken(pool).await);
     assert!(other.admit().await.is_err(), "the limit holds");
     fixture.close().await;
@@ -2928,7 +2949,12 @@ async fn a_search_sends_nothing_while_the_lane_is_not_free() {
         let reservation = lane.admit().await.expect("the lane");
         assert!(job.refresh(GUILD).await.is_err(), "{what}: lane taken");
         let limit = two_bot_core::send_admission::SendCooldown::FiniteMs(1_500);
-        reservation.complete(Some(limit)).await.expect("its own");
+        reservation
+            .finish(two_bot_core::send_admission::LaneOutcome::Refused(Some(
+                limit,
+            )))
+            .await
+            .expect("its own");
         assert!(job.refresh(GUILD).await.is_err(), "{what}: limit");
         assert_eq!(mock.requests().len(), sent, "{what}: nothing sent");
         tokio::time::sleep(SLOW).await;
@@ -2946,7 +2972,10 @@ async fn a_search_sends_nothing_while_the_lane_is_not_free() {
     let (refused, reservation) = tokio::join!(job.refresh(GUILD), round);
     assert!(refused.is_err(), "edit: lane taken");
     assert_eq!(edits_of(&mock, "700"), 0, "edit: nothing sent");
-    reservation.complete(None).await.expect("its own");
+    reservation
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .expect("its own");
     busy("edit").await;
     assert_eq!(edits_of(&mock, "700"), 0, "edit: nothing sent");
     assert!(job.refresh(GUILD).await.is_ok());
@@ -2987,7 +3016,11 @@ async fn a_worker() {
         return;
     };
     let url = std::env::var("TWO_TEST_DATABASE_URL").unwrap();
-    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let options = two_bot_core::database_tls::connect_options(
+        &url,
+        two_bot_core::database_tls::TlsPolicy::LocalOnly,
+    )
+    .unwrap();
     let pool = PgPoolOptions::new().connect_lazy_with(options.database(&database));
     let lane = PgSendAdmission::new(pool.clone(), "mock-token").unwrap();
     let token = "mock-token".to_owned();

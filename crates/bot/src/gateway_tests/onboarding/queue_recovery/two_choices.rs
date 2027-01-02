@@ -235,7 +235,10 @@ async fn onboarding_queue_last_of_two_quick_choices_counts() {
             ws.send(choice(seq + 1, &after, MEMBER, &["survival"]))
                 .await;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            other_request.complete(None).await.unwrap();
+            other_request
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .unwrap();
             for seq in [seq, seq + 1] {
                 let settled = picker.settled(&mut runner, seq).await;
                 assert_eq!(settled, ("completed".into(), 1));
@@ -294,7 +297,9 @@ async fn onboarding_queue_choice_admitted_near_cutoff_completes_and_frees_lane()
         wait_sequence(&bench.store(), 3).await;
         // Leave scheduling and Postgres headroom before the 2.5 s receipt cutoff.
         tokio::time::sleep_until(sent + Duration::from_millis(2150)).await;
-        held.complete(None).await.unwrap();
+        held.finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .unwrap();
 
         let settled = picker.settled(&mut runner, 3).await;
         assert_eq!(settled, ("completed".into(), 1));
@@ -303,7 +308,9 @@ async fn onboarding_queue_choice_admitted_near_cutoff_completes_and_frees_lane()
             .admit()
             .await
             .expect("send lane must be free after late acknowledgement");
-        free.complete(None).await.unwrap();
+        free.finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .unwrap();
 
         ws.send(choice(4, "7602", MEMBER + 1, &second)).await;
         let settled = picker.settled(&mut runner, 4).await;
@@ -538,7 +545,9 @@ async fn onboarding_queue_session_change_keeps_in_flight_first_and_cancels_waiti
             .admit()
             .await
             .expect("send lane must be free after in-flight reply completes");
-        free.complete(None).await.unwrap();
+        free.finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .unwrap();
         runner.stop().await;
     })
     .await;

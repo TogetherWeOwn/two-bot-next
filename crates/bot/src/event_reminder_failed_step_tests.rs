@@ -336,7 +336,10 @@ impl SendCompletion for StoppingPermit {
     ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
         Box::pin(async move {
             let Self(permit, after) = *self;
-            let given_back = permit.complete(cooldown).await;
+            let given_back = permit
+                .finish(two_bot_core::send_admission::LaneOutcome::Refused(cooldown))
+                .await
+                .map(drop);
             after.here().await;
             given_back
         })
@@ -383,7 +386,10 @@ impl Server {
     async fn a_reply_takes_the_lane(&self, poll: &ResponseGate) {
         poll.wait_for_request().await;
         let reply = self.lane.admit_reply().await.expect("take the lane");
-        reply.complete(None).await.expect("give the lane back");
+        reply
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .expect("give the lane back");
     }
 
     /// Let a run go on without the poll's answer for a while. Discord gives the answer then.

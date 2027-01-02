@@ -43,11 +43,11 @@
 //! provider call, no real credential, `DATABASE_URL` never consulted.
 
 use std::collections::HashSet;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres, Row};
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_core::voice_assistant_cap::{CapDecision, MONTHLY_BUILD_LIMIT};
 use two_bot_core::Snowflake;
 use two_bot_store::{migrate, PgAssistantCapLedger, DB_POOL_MAX};
@@ -72,7 +72,8 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL for DB tests");
-        let options = PgConnectOptions::from_str(&url).expect("invalid TEST_DATABASE_URL");
+        let options =
+            connect_options(&url, TlsPolicy::LocalOnly).expect("invalid TEST_DATABASE_URL");
         let ci_container = std::env::var("CI").as_deref() == Ok("true")
             && matches!(options.get_host(), "localhost" | "127.0.0.1" | "postgres");
         assert!(

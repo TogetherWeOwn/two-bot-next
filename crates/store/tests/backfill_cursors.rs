@@ -25,11 +25,11 @@
 //!
 //! Run: `cargo test -p two-bot-store --locked --test backfill_cursors`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres};
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_store::{migrate, DB_POOL_MAX};
 
 /// The nine backfill families from the TOG-22852 plan (CEO decision).
@@ -82,7 +82,8 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL for DB tests");
-        let options = PgConnectOptions::from_str(&url).expect("invalid TEST_DATABASE_URL");
+        let options =
+            connect_options(&url, TlsPolicy::LocalOnly).expect("invalid TEST_DATABASE_URL");
         let ci_container = std::env::var("CI").as_deref() == Ok("true")
             && matches!(options.get_host(), "localhost" | "127.0.0.1" | "postgres");
         assert!(
@@ -116,7 +117,8 @@ impl Fixture {
     }
 
     async fn connect(url: &str, schema: &str) -> Pool<Postgres> {
-        let options = PgConnectOptions::from_str(url).expect("invalid TEST_DATABASE_URL");
+        let options =
+            connect_options(url, TlsPolicy::LocalOnly).expect("invalid TEST_DATABASE_URL");
         PgPoolOptions::new()
             .max_connections(DB_POOL_MAX)
             .connect_with(options.options([

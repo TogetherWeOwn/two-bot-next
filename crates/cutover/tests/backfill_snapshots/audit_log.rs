@@ -99,7 +99,10 @@ async fn audit_log_requests_ride_rate_limit_client_never_direct_rest() {
     // While the shared admission is on hold, nothing may go around it.
     let hold = Some(SendCooldown::Indefinite);
     let permit = backfill.admission.durable.admit().await.unwrap();
-    permit.complete(hold).await.unwrap();
+    permit
+        .finish(two_bot_core::send_admission::LaneOutcome::Refused(hold))
+        .await
+        .unwrap();
     assert!(backfill.snapshot(AUDIT_LOG).await.is_err());
     assert_eq!(backfill.discord.all().len(), 1);
     assert_eq!(stored(&backfill).await.len(), 1);

@@ -234,7 +234,7 @@ impl StickyCleanup {
         let path = format!("/channels/{channel_id}/messages?after={sticky}&limit=100");
         let messages = self
             .executor
-            .get_json_strict_with_blocked_retry(&path)
+            .get_json_strict(&path, two_bot_discord::LanePolicy::Receipt)
             .await?;
         let mut messages = messages.iter().filter_map(Value::as_array).flatten();
         let member = messages.find(|message| message["author"]["bot"] != true);

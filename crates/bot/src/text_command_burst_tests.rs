@@ -291,7 +291,12 @@ async fn slash_commands_are_acknowledged_during_a_burst() {
         let sent = world
             .runtime
             .executor()
-            .answer_interaction_since_receipt(id, "token", &response, Instant::now())
+            .answer_interaction(
+                id,
+                "token",
+                &response,
+                two_bot_discord::LanePolicy::InteractionCallbackSince(Instant::now()),
+            )
             .await;
         assert!(sent.is_ok(), "slash command {id}: {sent:?}");
     }
@@ -313,7 +318,10 @@ async fn a_blocked_lane_drops_no_command_and_no_unrelated_message() {
     assert_eq!(world.sticky_runs(1).await, ["post_failed"]);
     assert_eq!(world.assert_accounted_for(MEMBERS).await, 0);
 
-    other_call.complete(None).await.unwrap();
+    other_call
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     assert!(world.receive(2, CHANNEL, "good evening"));
     assert_eq!(world.sticky_runs(2).await, ["post_failed", "ok"]);
     assert!(world.answers().await.is_empty(), "no answer comes late");
@@ -381,7 +389,10 @@ async fn a_burst_over_the_limit_is_counted_and_leaves_room_for_other_messages() 
     assert!(world.receive(1, CHANNEL, "good morning"));
     assert_eq!(world.sticky_runs(1).await, ["post_failed"]);
     assert_eq!(world.assert_accounted_for(limit as u64).await, 0);
-    other_call.complete(None).await.unwrap();
+    other_call
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     world.close().await;
 }
 

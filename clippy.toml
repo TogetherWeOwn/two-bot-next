@@ -1,3 +1,7 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-dbg-in-tests = true
+
+disallowed-methods = [
+    { path = "sqlx_core::connection::ConnectOptions::from_url", reason = "use two_bot_core::database_tls::connect_options so URL parameters and TLS policy are enforced" },
+]

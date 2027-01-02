@@ -14,15 +14,13 @@ fn admission_options_reject_unsupported_queries_before_dependency_logging() {
             "fixture-query-key=fixture-query-secret&sslmode=invalid",
         ] {
             let url = format!("postgres://fixture:fixture-password@127.0.0.1:1/fixture?{query}");
-            let error = two_bot_core::database_url::connect_options(&url).unwrap_err();
-            assert_eq!(error.to_string(), "unsupported database URL parameter");
-            let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-            while let Some(error) = source {
-                for diagnostic in [format!("{error}"), format!("{error:?}")] {
-                    assert!(!diagnostic.contains("fixture"));
-                }
-                source = error.source();
-            }
+            let error = two_bot_core::database_tls::connect_options(
+                &url,
+                two_bot_core::database_tls::TlsPolicy::LocalOnly,
+            )
+            .unwrap_err();
+            assert_eq!(error, "unsupported database URL parameter");
+            assert!(!error.contains("fixture"));
         }
         tracing::warn!("admission capture remains active");
     });
@@ -39,8 +37,9 @@ fn admission_passfile_and_lazy_pool_probe_child() {
     }
     let capture = tracing_capture::Capture::default();
     tracing::subscriber::with_default(capture.clone(), || {
-        let options = two_bot_core::database_url::connect_options(
+        let options = two_bot_core::database_tls::connect_options(
             "postgres://fixture-user@127.0.0.1:1/fixture?sslmode=disable",
+            two_bot_core::database_tls::TlsPolicy::LocalOnly,
         )
         .unwrap();
         assert!(format!("{options:?}").contains("password: Some(\"fixture-valid-passfile\")"));
