@@ -10136,7 +10136,7 @@ async fn interruption_voice_access_while_five_rooms_open() {
     let mut worker = GuildRoomWorker::load(live.clone(), store, http)
         .await
         .unwrap();
-    let runtime = test_runtime(trace);
+    let runtime = test_runtime(trace.clone());
     let (tx, rx) = mpsc::unbounded_channel();
     let backpressure = ActorInboxBackpressure::default();
     runtime.actors.lock().unwrap().insert(
@@ -10163,13 +10163,19 @@ async fn interruption_voice_access_while_five_rooms_open() {
             &backpressure,
         )
         .await;
+        worker
     });
     // Before the first yield, the access request queues behind the joins but ahead of dispatch.
+    let expected_reply = "That voice channel isn't a temporary room I manage.";
     let started = tokio::time::Instant::now();
     let reply = runtime
         .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
         .await;
-    assert!(reply.is_some(), "room access timed out before creation");
+    assert_eq!(
+        reply.as_deref(),
+        Some(expected_reply),
+        "unexpected room access reply before creation"
+    );
     assert_eq!(started.elapsed(), Duration::ZERO);
 
     // Once a create is in flight, only its remaining time may delay the reply.
@@ -10179,11 +10185,60 @@ async fn interruption_voice_access_while_five_rooms_open() {
     let reply = runtime
         .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
         .await;
-    assert!(reply.is_some(), "room access timed out during creation");
+    assert_eq!(
+        reply.as_deref(),
+        Some(expected_reply),
+        "unexpected room access reply during creation"
+    );
     assert!(started.elapsed() <= create_time - offset);
     for &member in later {
         assert!(runtime.voice_frame(GUILD, member, Some(CREATOR), Some(false), "room".into()));
     }
+    // Let all queued creates and moves finish while staying well below EMPTY_ROOM_GRACE.
+    tokio::time::sleep(Duration::from_secs(10)).await;
     drop(runtime);
-    handle.await.unwrap();
+    let worker = handle.await.unwrap();
+
+    let mut expected_members: Vec<u64> = burst.iter().chain(later).copied().collect();
+    expected_members.sort_unstable();
+    expected_members.dedup();
+    let mut rooms_by_member: Vec<(u64, u64)> = worker
+        .tracked()
+        .iter()
+        .map(|(&channel_id, room)| (room.owner_id, channel_id))
+        .collect();
+    rooms_by_member.sort_unstable();
+    let room_owners: Vec<u64> = rooms_by_member.iter().map(|&(owner, _)| owner).collect();
+    assert_eq!(
+        room_owners, expected_members,
+        "each joined member must get exactly one room, with no extra room for the repeated join"
+    );
+
+    let entries = trace.lock().unwrap();
+    let creates = entries.iter().filter(|entry| *entry == "create").count();
+    assert_eq!(
+        creates,
+        expected_members.len(),
+        "expected one create per joined member, trace: {entries:?}"
+    );
+    let mut moves: Vec<(u64, u64)> = entries
+        .iter()
+        .filter_map(|entry| {
+            let (member, channel) = entry.strip_prefix("move:")?.split_once(':')?;
+            Some((member.parse().ok()?, channel.parse().ok()?))
+        })
+        .collect();
+    moves.sort_unstable();
+    assert_eq!(
+        moves, rooms_by_member,
+        "each joined member must be moved once into their own room, trace: {entries:?}"
+    );
+    for &(_, channel_id) in &rooms_by_member {
+        let persist = format!("persist:{channel_id}");
+        assert!(
+            entries.contains(&persist),
+            "created room {channel_id} was not persisted, trace: {entries:?}"
+        );
+    }
+    assert_eq!(worker.queue.pending_counts(GUILD), (0, 0));
 }
