@@ -291,6 +291,8 @@ fn payload(
 pub enum Delivery {
     Delivered,
     Backoff(Duration),
+    /// A permission refusal (403); retry briefly in case access returns, then stop.
+    Forbidden,
     End,
 }
 
@@ -304,6 +306,7 @@ pub fn delivery(status: StatusCode, retry_after: Option<&HeaderValue>) -> Delive
                 .unwrap_or(5.0);
             Delivery::Backoff(Duration::from_secs_f64(seconds.clamp(1.0, 3600.0)))
         }
+        StatusCode::FORBIDDEN => Delivery::Forbidden,
         status if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT => {
             Delivery::End
         }
@@ -338,12 +341,13 @@ fn only_a_well_formed_inventory_id_becomes_an_icon() {
 fn delivery_stops_on_permanent_refusal_and_bounds_retry_after() {
     for status in [
         StatusCode::UNAUTHORIZED,
-        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
         StatusCode::CONFLICT,
         StatusCode::PAYLOAD_TOO_LARGE,
     ] {
         assert_eq!(delivery(status, None), Delivery::End);
     }
+    assert_eq!(delivery(StatusCode::FORBIDDEN, None), Delivery::Forbidden);
     for (header, expected) in [("0.25", 1), ("3", 3), ("14400", 3600), ("NaN", 5)] {
         assert_eq!(
             delivery(
@@ -364,6 +368,21 @@ const CATALOG_RETRY: Duration = Duration::from_secs(5);
 const QUEUE_EDIT_INTERVAL: Duration = Duration::from_secs(5);
 const VIEW_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MEMBER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Bounded backoff for consecutive 403s (70s total, inside the 120s nonce window).
+const FORBIDDEN_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+];
+
+async fn wait_for_stop(view: &impl Fn() -> Option<View>) {
+    loop {
+        sleep(VIEW_POLL_INTERVAL).await;
+        if view().is_none_or(|latest| latest.terminal) {
+            break;
+        }
+    }
+}
 
 struct PostedCard {
     view: View,
@@ -403,6 +422,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
     let mut first = None;
     let mut revision = 0u64;
     let mut retry_delivery = false;
+    let mut forbidden_retries = 0usize;
     while let Some(mut current) = view() {
         let refused = current.terminal && client.refused().is_some();
         if first.is_none() && current.track.is_none() && !refused {
@@ -489,26 +509,23 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 // A background check must yield the writer to Stop within the shutdown window.
                 let delivery = tokio::select! {
                     result = send(update, revision, current.play) => result,
-                    () = async {
-                        loop {
-                            sleep(VIEW_POLL_INTERVAL).await;
-                            if view().is_none_or(|latest| latest.terminal) {
-                                break;
-                            }
-                        }
-                    }, if !changed => continue,
+                    () = wait_for_stop(&view), if !changed => continue,
                 };
                 if current.terminal {
                     return;
                 }
-                match delivery {
+                let wait = match delivery {
                     Delivery::End => return,
-                    Delivery::Backoff(wait) => {
-                        retry_delivery = changed;
-                        sleep(wait).await;
-                        continue;
+                    Delivery::Forbidden => {
+                        let Some(&wait) = FORBIDDEN_RETRY_DELAYS.get(forbidden_retries) else {
+                            return;
+                        };
+                        forbidden_retries += 1;
+                        Some(wait)
                     }
+                    Delivery::Backoff(wait) => Some(wait),
                     Delivery::Delivered => {
+                        forbidden_retries = 0;
                         let now = Instant::now();
                         posted = Some(PostedCard {
                             member_check_at: current
@@ -520,7 +537,18 @@ pub async fn publish<F: Future<Output = Delivery>>(
                         });
                         metadata_changed = false;
                         retry_delivery = false;
+                        None
                     }
+                };
+                if let Some(wait) = wait {
+                    retry_delivery = changed;
+                    if view().is_some_and(|latest| !latest.terminal) {
+                        tokio::select! {
+                            () = sleep(wait) => {}
+                            () = wait_for_stop(&view) => {}
+                        }
+                    }
+                    continue;
                 }
             }
         }
@@ -1203,5 +1231,173 @@ mod edit_budget_tests {
         assert!(body.contains("Queue gamma"));
         assert!(!body.contains("Queue alpha") && !body.contains("Queue beta"));
         assert!(body.contains(r#""label":"Pause""#));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_forbidden_recovers_and_keeps_the_button_revision() {
+        let (config, client) = fixture();
+        let start = Instant::now();
+        let sent = RefCell::new(Vec::new());
+        publish(
+            config,
+            client,
+            || {
+                let seconds = start.elapsed().as_secs();
+                if seconds >= 180 {
+                    return None;
+                }
+                let mut view = playing(None);
+                view.requester = Some(7);
+                if seconds >= 90 {
+                    view.play = 2;
+                    view.track = Some(track(2));
+                }
+                Some(view)
+            },
+            |body, revision, play| {
+                let seconds = start.elapsed().as_secs();
+                sent.borrow_mut()
+                    .push((seconds, revision, play, body["refresh"] == true));
+                ready(
+                    if (20..50).contains(&seconds) || (110..140).contains(&seconds) {
+                        delivery(StatusCode::FORBIDDEN, None)
+                    } else {
+                        Delivery::Delivered
+                    },
+                )
+            },
+        )
+        .await;
+        assert_eq!(
+            sent.into_inner(),
+            [
+                (0, 1, 1, false),
+                (30, 1, 1, true),
+                (40, 1, 1, true),
+                (60, 1, 1, true),
+                (90, 2, 2, false),
+                (120, 2, 2, true),
+                (130, 2, 2, true),
+                (150, 2, 2, true),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sustained_forbidden_stops_after_bounded_retries() {
+        let run = async |rate_limit_at: Option<usize>| {
+            let (config, client) = fixture();
+            let start = Instant::now();
+            let sent = RefCell::new(Vec::new());
+            publish(
+                config,
+                client,
+                || {
+                    (start.elapsed() < Duration::from_secs(600)).then(|| View {
+                        requester: Some(7),
+                        ..playing(None)
+                    })
+                },
+                |_, _, _| {
+                    let mut sent = sent.borrow_mut();
+                    let attempt = sent.len();
+                    sent.push(start.elapsed().as_secs());
+                    ready(match attempt {
+                        0 => Delivery::Delivered,
+                        n if Some(n) == rate_limit_at => delivery(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Some(&HeaderValue::from_static("2")),
+                        ),
+                        _ => delivery(StatusCode::FORBIDDEN, None),
+                    })
+                },
+            )
+            .await;
+            sent.into_inner()
+        };
+        assert_eq!(run(None).await, [0, 30, 40, 60, 100]);
+        assert_eq!(run(Some(2)).await, [0, 30, 40, 42, 62, 102]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_a_long_backoff_posts_the_ended_card_within_shutdown() {
+        for (member_check, backoff_at, stop_at) in [(true, 30, 31), (false, 5, 6)] {
+            let (config, client) = fixture();
+            let start = Instant::now();
+            let sent = RefCell::new(Vec::new());
+            publish(
+                config,
+                client,
+                || {
+                    let seconds = start.elapsed().as_secs();
+                    let mut view = if member_check {
+                        View {
+                            requester: Some(7),
+                            ..playing(None)
+                        }
+                    } else {
+                        queue_view((seconds >= backoff_at).then_some(2))
+                    };
+                    if seconds >= stop_at {
+                        view.terminal = true;
+                        view.status = Status::Stopped;
+                        view.track = None;
+                        view.upcoming.clear();
+                        view.restore = vec![(track(1).recording_mbid, 1_000)];
+                    }
+                    Some(view)
+                },
+                |body, _, _| {
+                    let mut sent = sent.borrow_mut();
+                    sent.push((start.elapsed().as_secs(), body["restore"].is_array()));
+                    ready(if sent.len() == 2 {
+                        Delivery::Backoff(Duration::from_secs(60))
+                    } else {
+                        Delivery::Delivered
+                    })
+                },
+            )
+            .await;
+            let sent = sent.into_inner();
+            assert_eq!(
+                sent,
+                [(0, false), (backoff_at, false), (stop_at, true)],
+                "member_check={member_check}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(stop_at + 6),
+                "member_check={member_check} exceeded shutdown limit: {:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_a_long_backoff_exits_without_waiting() {
+        let (config, client) = fixture();
+        let start = Instant::now();
+        let attempts = RefCell::new(0usize);
+        publish(
+            config,
+            client,
+            || {
+                (start.elapsed() < Duration::from_secs(31)).then(|| View {
+                    requester: Some(7),
+                    ..playing(None)
+                })
+            },
+            |_, _, _| {
+                let mut attempts = attempts.borrow_mut();
+                *attempts += 1;
+                ready(if *attempts == 2 {
+                    Delivery::Backoff(Duration::from_secs(60))
+                } else {
+                    Delivery::Delivered
+                })
+            },
+        )
+        .await;
+        assert_eq!(*attempts.borrow(), 2);
+        assert!(start.elapsed() < Duration::from_secs(37));
     }
 }
