@@ -16,7 +16,9 @@ use super::checkpoint::{
     CheckedSave, CheckpointReply, Held, MismatchTrust, Row, SaveMode, SaveOutcome,
 };
 use super::two_bots::{only_messages, Turn};
-use super::{decode_error, insert_event, milestone_event, record_changed, GatewaySessionStore};
+use super::{
+    decode_error, insert_event, milestone_event, record_changed, voice_visits, GatewaySessionStore,
+};
 use crate::db::{move_milestone_earlier, FunnelWrite};
 
 pub(super) fn is_message_milestone(event: &FunnelEvent) -> bool {
@@ -440,14 +442,18 @@ impl GatewaySessionStore {
             sequences.iter().copied().map(applied).collect()
         };
 
-        // Only a dispatch with a milestone, and a save while another bot may run, take
-        // the extra round trips further down.
+        // Only a dispatch with a milestone or voice half, and a save while another bot
+        // may run, take the extra round trips further down.
         let alone = row.held().is_none_or(|held| held.place() == self.shard_id)
             && !row.begins(&cursor.session_id, self.shard_id);
         if alone
-            && !writes
-                .iter()
-                .any(|write| write.batch.events.iter().any(is_message_milestone))
+            && !writes.iter().any(|write| {
+                write
+                    .batch
+                    .events
+                    .iter()
+                    .any(|event| is_message_milestone(event) || voice_visits::is_voice_half(event))
+            })
         {
             // Keep COMMIT as a separate client decision. A writer killed while
             // the checkpoint is still blocked must leave the transaction open
@@ -505,14 +511,20 @@ impl GatewaySessionStore {
         }
         let applied = slot.prior_sequence_for(&cursor.session_id);
         // The checkpoint skips dispatches it already applied, so those
-        // must not take a milestone here.
-        let fresh = writes.iter_mut().filter(|write| {
-            applied.is_none_or(|applied| {
-                i64::try_from(write.session.sequence).is_ok_and(|sequence| sequence > applied)
+        // must not take a milestone or voice match here.
+        let mut fresh: Vec<&mut FunnelBatch> = writes
+            .iter_mut()
+            .filter(|write| {
+                applied.is_none_or(|applied| {
+                    i64::try_from(write.session.sequence).is_ok_and(|sequence| sequence > applied)
+                })
             })
-        });
-        self.settle_message_milestones(&mut tx, fresh.map(|write| &mut write.batch))
-            .await?;
+            .map(|write| &mut write.batch)
+            .collect();
+        let mut voice_batches: Vec<&mut Vec<FunnelEvent>> =
+            fresh.iter_mut().map(|batch| &mut batch.events).collect();
+        voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut voice_batches).await?;
+        self.settle_message_milestones(&mut tx, fresh).await?;
         let save = CheckedSave::from_slot(&slot, None, &cursor.session_id, sequence);
         let mode = SaveMode::FunnelGroup {
             resume_url: self.resume_policy.normalize(&cursor.resume_url),

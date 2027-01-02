@@ -5,13 +5,15 @@
 //! only witness to a session start is the gateway event already seen. A
 //! restart loses every open session; the honest end row is then
 //! `start_known: false` with a null duration, never a duration measured from
-//! boot. The adapter clears all starts on `Resumed` and `Ready`, and scoped
-//! starts when guild unavailability/removal or channel deletion breaks continuity.
+//! boot. The adapter clears all starts on `Ready`, and scoped starts when guild
+//! unavailability/removal or channel deletion breaks continuity. A start from
+//! before `Resumed` still measures the visit, but it earns no XP.
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::voice_visits::{LastRows, Seen, SeenLeave, RECEIPT_SKEW_MS};
 use crate::{funnel::parse_iso_millis, Snowflake};
 
 /// One open voice session: the channel the END will be credited to.
@@ -20,6 +22,43 @@ pub struct OpenSession {
     pub channel_id: Snowflake,
     pub started_at: String,
     pub session_key: Option<String>,
+    /// The connection was lost and resumed since the start.
+    pub resumed: bool,
+    /// What was stored before. It holds for the whole visit.
+    pub seen: Seen,
+}
+
+/// What was stored at the checkpoint that a new process goes on from.
+#[derive(Debug, Default)]
+pub struct SavedRooms {
+    /// `(member, room)` by the last row of each member. The process before can have had a list
+    /// that shows them elsewhere, and no row says so.
+    pub rooms: Vec<(Snowflake, Snowflake)>,
+    /// What was stored with that checkpoint, so before each frame that is to come.
+    pub rows: LastRows,
+}
+
+#[derive(Debug)]
+struct Snapshot {
+    /// `None` for [`SavedRooms`], which nobody saw.
+    at_ms: Option<i64>,
+    channels: HashMap<Snowflake, Snowflake>,
+    /// What was stored before the session that sent it.
+    before_session: LastRows,
+    /// No gap came after it.
+    is_current: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Place {
+    channel: Option<Snowflake>,
+    before_session: LastRows,
+    /// See [`Seen::absent_ms`].
+    absent_ms: Option<i64>,
+    /// See [`Seen::moves`].
+    moves: bool,
+    /// No gap came after it.
+    is_current: bool,
 }
 
 /// Who is in voice right now. One entry per member per guild: Discord allows
@@ -27,6 +66,18 @@ pub struct OpenSession {
 #[derive(Debug, Default)]
 pub struct VoiceSessionTracker {
     open: HashMap<(Snowflake, Snowflake), OpenSession>,
+    /// What was stored before this process asked for its present session.
+    before_session: LastRows,
+    ready_ms: Option<i64>,
+    has_gap: bool,
+    /// The last one of each guild. A gap changes nothing about what this process
+    /// saw before it, so none clears this, `leaves` or `places`.
+    snapshots: HashMap<Snowflake, Snapshot>,
+    leaves: HashMap<(Snowflake, Snowflake, Snowflake), SeenLeave>,
+    places: HashMap<(Snowflake, Snowflake), Place>,
+    /// Members whose visit ended because they left the server, until their next voice frame.
+    /// The value is the `voice_generation` of [`Self::left_server`].
+    left_server: HashMap<(Snowflake, Snowflake), u64>,
 }
 
 impl VoiceSessionTracker {
@@ -44,12 +95,21 @@ impl VoiceSessionTracker {
         started_at: String,
         session_key: Option<String>,
     ) {
+        let seen = self.seen_before_join(guild_id, member_id, channel_id);
         self.open.insert(
             (guild_id, member_id),
             OpenSession {
                 channel_id,
                 started_at,
                 session_key,
+                resumed: false,
+                seen: Seen {
+                    leave: seen.leave,
+                    before_session: seen.before_session,
+                    before_start: seen.before_start,
+                    can_be_mute: seen.can_be_mute,
+                    ..Seen::default()
+                },
             },
         );
     }
@@ -66,15 +126,228 @@ impl VoiceSessionTracker {
         self.open.get(&(guild_id, member_id))
     }
 
-    /// Drop everything: gateway reconnected and open state is unproven.
+    /// Drop every start: gateway reconnected and open state is unproven.
     pub fn clear(&mut self) {
         self.open.clear();
+    }
+
+    /// A new session, so open state is unproven. [`SavedRooms`] are only for the
+    /// session that this process tried to resume.
+    pub fn ready(&mut self, at_ms: Option<i64>) {
+        self.clear();
+        self.left_server.clear();
+        self.snapshots.retain(|_, last| last.at_ms.is_some());
+        self.lose_sight();
+        self.ready_ms = at_ms;
+    }
+
+    /// Frames can be missing, so a member can be anywhere until a list or their next
+    /// frame. Say this too for a process that resumes without its [`SavedRooms`].
+    pub fn lose_sight(&mut self) {
+        self.has_gap = true;
+        for last in self.snapshots.values_mut() {
+            last.is_current = false;
+        }
+        for place in self.places.values_mut() {
+            place.is_current = false;
+        }
+    }
+
+    /// The gateway resumed the session: it sent every missed frame, in order.
+    pub fn resume(&mut self) {
+        for session in self.open.values_mut() {
+            session.resumed = true;
+        }
+    }
+
+    /// Forget the starts from before a RESUME. A frame since then is missing.
+    pub fn invalidate_resumed(&mut self, guild_id: Snowflake) {
+        self.open
+            .retain(|(guild, _), session| *guild != guild_id || !session.resumed);
+    }
+
+    pub fn snapshot(
+        &mut self,
+        guild_id: Snowflake,
+        at_ms: i64,
+        channels: HashMap<Snowflake, Snowflake>,
+    ) {
+        self.invalidate_resumed(guild_id);
+        let snapshot = Snapshot {
+            at_ms: Some(at_ms),
+            channels,
+            before_session: self.before_session,
+            is_current: true,
+        };
+        self.snapshots.insert(guild_id, snapshot);
+    }
+
+    /// This process goes on from a checkpoint. It gets only the frames after it, so
+    /// none is a copy of what was stored with it.
+    pub fn restore(&mut self, guild_id: Snowflake, saved: &SavedRooms) {
+        self.session_follows(saved.rows);
+        let snapshot = Snapshot {
+            at_ms: None,
+            channels: saved.rooms.iter().copied().collect(),
+            before_session: saved.rows,
+            is_current: true,
+        };
+        self.snapshots.insert(guild_id, snapshot);
+    }
+
+    /// This process asked for its present session when these rows were stored
+    /// already.
+    pub fn session_follows(&mut self, rows: LastRows) {
+        self.before_session = rows;
+    }
+
+    /// A frame shows the member in `channel`. A join needs the place before it, so say this
+    /// after [`Self::start`]. See [`Seen::absent_ms`] for `absent_ms`.
+    pub fn located(
+        &mut self,
+        guild_id: Snowflake,
+        member_id: Snowflake,
+        channel: Option<Snowflake>,
+        absent_ms: Option<i64>,
+    ) {
+        // This soon after a leave that this process saw, it can be a repeat.
+        let absent_ms = absent_ms.filter(|at_ms| {
+            !self.leaves.iter().any(|((guild, member, _), leave)| {
+                (*guild, *member) == (guild_id, member_id)
+                    && (at_ms - leave.ended_ms).abs() <= RECEIPT_SKEW_MS
+            })
+        });
+        let place = self.places.entry((guild_id, member_id)).or_default();
+        *place = Place {
+            channel,
+            before_session: self.before_session,
+            absent_ms: absent_ms.or(place.absent_ms),
+            moves: false,
+            is_current: true,
+        };
+    }
+
+    /// The next leave of the member is a move. Say this before it, and
+    /// [`Self::located`] after the join.
+    pub fn moves(&mut self, guild_id: Snowflake, member_id: Snowflake) {
+        let place = self.places.entry((guild_id, member_id)).or_default();
+        place.moves = true;
+    }
+
+    /// Discord can send this again for someone who was a member already, or without the time.
+    /// Only a join since READY shows that they were in no channel in this session.
+    pub fn joined_server(
+        &mut self,
+        guild_id: Snowflake,
+        member_id: Snowflake,
+        joined_ms: Option<i64>,
+        at_ms: Option<i64>,
+    ) {
+        let since_ready = self.ready_ms.zip(at_ms).map(|(ready, at)| ready..=at);
+        // A time after `at_ms` is from a clock that is ahead of ours.
+        if (since_ready.zip(joined_ms)).is_some_and(|(since, joined)| since.contains(&joined)) {
+            self.located(guild_id, member_id, None, None);
+        }
+    }
+
+    /// This ends an open visit. Discord sends the empty channel as well. `voice_generation`
+    /// stays the same until a frame is missing.
+    pub fn left_server(
+        &mut self,
+        guild_id: Snowflake,
+        member_id: Snowflake,
+        voice_generation: u64,
+    ) {
+        let key = (guild_id, member_id);
+        if self.open.contains_key(&key) {
+            self.left_server.insert(key, voice_generation);
+        }
+        self.located(guild_id, member_id, None, None);
+    }
+
+    /// Whether the visit before this voice frame has its end already, because the member left
+    /// the server. Ask once for each frame.
+    pub fn ended_by_server_leave(
+        &mut self,
+        guild_id: Snowflake,
+        member_id: Snowflake,
+        voice_generation: u64,
+    ) -> bool {
+        self.left_server.remove(&(guild_id, member_id)) == Some(voice_generation)
+    }
+
+    pub fn left(
+        &mut self,
+        guild_id: Snowflake,
+        member_id: Snowflake,
+        channel_id: Snowflake,
+        leave: SeenLeave,
+    ) {
+        // See `history_from_ms`, which needs none that is older.
+        self.leaves
+            .retain(|_, old| (leave.ended_ms - old.ended_ms).abs() <= 2 * RECEIPT_SKEW_MS);
+        self.leaves.insert((guild_id, member_id, channel_id), leave);
+    }
+
+    /// What this process saw before a leave from the channel.
+    #[must_use]
+    pub fn seen(&self, guild_id: Snowflake, member_id: Snowflake, channel_id: Snowflake) -> Seen {
+        let last = self.snapshots.get(&guild_id);
+        let place = self.places.get(&(guild_id, member_id));
+        Seen {
+            snapshot_ms: last.and_then(|last| last.at_ms),
+            leave: (self.leaves.get(&(guild_id, member_id, channel_id))).copied(),
+            absent_ms: place.and_then(|place| place.absent_ms),
+            moves: place.is_some_and(|place| place.moves),
+            can_be_mute: false,
+            before_session: rows_before(last, place),
+            before_start: LastRows::default(),
+        }
+    }
+
+    /// The member in that channel is no sign that an earlier visit was over, unless a leave
+    /// came after it.
+    #[must_use]
+    pub fn seen_before_join(
+        &self,
+        guild_id: Snowflake,
+        member_id: Snowflake,
+        channel_id: Snowflake,
+    ) -> Seen {
+        let seen = self.seen(guild_id, member_id, channel_id);
+        let last = self.snapshots.get(&guild_id);
+        let place = self.places.get(&(guild_id, member_id));
+        let is_known =
+            last.is_some_and(|last| last.is_current) || place.is_some_and(|place| place.is_current);
+        let last = last.filter(|last| {
+            last.channels.get(&member_id) != Some(&channel_id)
+                || (seen.leave).is_some_and(|leave| last.at_ms <= Some(leave.ended_ms))
+        });
+        let absent = place.filter(|place| place.channel.is_none());
+        let place = place.filter(|place| place.channel != Some(channel_id));
+        Seen {
+            snapshot_ms: last.and_then(|last| last.at_ms),
+            absent_ms: absent.and_then(|place| place.absent_ms),
+            moves: false,
+            can_be_mute: self.has_gap && !is_known,
+            before_session: rows_before(last, place),
+            before_start: self.before_session,
+            ..seen
+        }
     }
 
     /// Forget a guild's measured starts when observation continuity is lost.
     /// This is not a leave: no end or duration can be inferred from the gap.
     pub fn invalidate_guild(&mut self, guild_id: Snowflake) {
         self.open.retain(|(guild, _), _| *guild != guild_id);
+        self.left_server.retain(|(guild, _), _| *guild != guild_id);
+        self.has_gap = true;
+        if let Some(last) = self.snapshots.get_mut(&guild_id) {
+            last.is_current = false;
+        }
+        for ((guild, _), place) in &mut self.places {
+            place.is_current &= *guild != guild_id;
+        }
     }
 
     /// Forget measured starts in a deleted channel, returning their members
@@ -95,11 +368,22 @@ impl VoiceSessionTracker {
         members
     }
 
-    /// How many sessions are held open. Diagnostics and tests.
+    /// How many sessions that can earn XP are held open. Diagnostics and tests.
     #[must_use]
     pub fn open_count(&self) -> usize {
-        self.open.len()
+        self.open
+            .values()
+            .filter(|session| !session.resumed)
+            .count()
     }
+}
+
+fn rows_before(last: Option<&Snapshot>, place: Option<&Place>) -> LastRows {
+    let rows = [
+        last.map(|last| last.before_session),
+        place.map(|place| place.before_session),
+    ];
+    rows.into_iter().flatten().max().unwrap_or_default()
 }
 
 /// Resolved end-of-session measurement (port of `FunnelHandlers.onVoiceLeave`).
@@ -325,11 +609,328 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_start_lasts_until_a_frame_can_be_missing() {
+        let at = "2026-09-20T12:00:00.000Z".to_owned();
+        let mut t = VoiceSessionTracker::new();
+        t.start(1, 2, 10, at.clone(), None);
+        t.snapshot(1, 7, HashMap::new());
+        assert_eq!(t.open_count(), 1);
+        t.resume();
+        t.start(1, 3, 10, at.clone(), None);
+        t.start(4, 2, 10, at, None);
+        t.resume();
+        assert_eq!(t.open_count(), 0);
+        assert!(t.end(1, 2).expect("resumed").resumed);
+        t.snapshot(1, 8, HashMap::new());
+        assert!(t.peek(1, 3).is_none());
+        assert!(t.peek(4, 2).is_some());
+    }
+
+    #[test]
+    fn a_snapshot_counts_after_a_gap_and_for_members_who_were_not_there() {
+        let mut t = VoiceSessionTracker::new();
+        assert_eq!(t.seen_before_join(1, 2, 10), Seen::default());
+        t.snapshot(1, 7, HashMap::from([(2, 10)]));
+        t.invalidate_guild(1);
+        t.clear();
+        let snapshot_ms = |member, channel| {
+            let join = t.seen_before_join(1, member, channel).snapshot_ms;
+            (join, t.seen(1, member, channel).snapshot_ms)
+        };
+        assert_eq!(snapshot_ms(2, 10), (None, Some(7)));
+        assert_eq!(snapshot_ms(2, 11), (Some(7), Some(7)));
+        assert_eq!(snapshot_ms(3, 10), (Some(7), Some(7)));
+        assert_eq!(t.seen(4, 2, 10).snapshot_ms, None);
+        for (ended_ms, snapshot_ms) in [(6, None), (8, Some(7))] {
+            let started_ms = None;
+            t.left(
+                1,
+                2,
+                10,
+                SeenLeave {
+                    started_ms,
+                    ended_ms,
+                },
+            );
+            assert_eq!(t.seen_before_join(1, 2, 10).snapshot_ms, snapshot_ms);
+        }
+    }
+
+    #[test]
+    fn a_snapshot_says_what_was_stored_before_its_session() {
+        let mut t = VoiceSessionTracker::new();
+        t.session_follows(ROWS);
+        assert_eq!(t.seen(1, 2, 10), Seen::default());
+        t.snapshot(1, 7, HashMap::from([(2, 11)]));
+        t.session_follows(LastRows::default());
+        t.invalidate_guild(1);
+        t.clear();
+        assert_eq!(t.seen(1, 2, 10).before_session, ROWS);
+        assert_eq!(t.seen_before_join(1, 2, 10).before_session, ROWS);
+        assert_eq!(t.seen(1, 2, 11).before_session, ROWS);
+        assert_eq!(t.seen_before_join(1, 2, 11), first_frame());
+        assert_eq!(t.seen(4, 2, 10).before_session, LastRows::default());
+        t.snapshot(1, 8, HashMap::new());
+        assert_eq!(t.seen(1, 2, 10).before_session, LastRows::default());
+    }
+
+    const ROWS: LastRows = LastRows {
+        events: 5,
+        community_facts: 6,
+    };
+
+    fn first_frame() -> Seen {
+        Seen {
+            can_be_mute: true,
+            ..Seen::default()
+        }
+    }
+
+    #[test]
+    fn only_the_first_frame_after_a_gap_can_be_a_mute() {
+        type Change = fn(&mut VoiceSessionTracker);
+        let changes: [(&str, Change, bool); 11] = [
+            ("no gap yet", |_| {}, false),
+            ("no saved rooms", VoiceSessionTracker::lose_sight, true),
+            ("a list", |t| t.snapshot(1, 7, HashMap::new()), false),
+            ("READY", |t| t.ready(Some(8)), true),
+            ("someone else", |t| t.located(1, 3, None, None), true),
+            ("a frame", |t| t.located(1, 2, None, None), false),
+            ("RESUMED", VoiceSessionTracker::resume, false),
+            ("another server was away", |t| t.invalidate_guild(4), false),
+            ("the server was away", |t| t.invalidate_guild(1), true),
+            ("a list", |t| t.snapshot(1, 9, HashMap::new()), false),
+            ("the server was away", |t| t.invalidate_guild(1), true),
+        ];
+        let mut t = VoiceSessionTracker::new();
+        for (name, change, expected) in changes {
+            change(&mut t);
+            let found = t.seen_before_join(1, 2, 10).can_be_mute;
+            assert_eq!(found, expected, "{name}");
+        }
+        t.start(1, 2, 10, String::new(), None);
+        t.located(1, 2, Some(10), None);
+        assert!(t.end(1, 2).unwrap().seen.can_be_mute, "until its end");
+        let changes: [(Change, bool); 3] = [
+            (|_| {}, false),
+            (|t| t.ready(None), true),
+            (|t| t.invalidate_guild(1), true),
+        ];
+        for (change, expected) in changes {
+            let mut t = VoiceSessionTracker::new();
+            t.restore(1, &SavedRooms::default());
+            change(&mut t);
+            assert_eq!(t.seen_before_join(1, 2, 10).can_be_mute, expected);
+        }
+    }
+
+    #[test]
+    fn a_frame_shows_that_a_member_was_elsewhere_in_that_session() {
+        let at = "2026-09-20T12:00:00.000Z".to_owned();
+        let mut t = VoiceSessionTracker::new();
+        t.ready(None);
+        t.session_follows(ROWS);
+        let first = Seen {
+            before_start: ROWS,
+            ..first_frame()
+        };
+        t.start(1, 2, 10, at.clone(), None);
+        t.located(1, 2, Some(10), None);
+        let known = Seen {
+            can_be_mute: false,
+            ..first
+        };
+        assert_eq!(t.seen_before_join(1, 2, 10), known);
+        assert_eq!(t.seen_before_join(1, 2, 11).before_session, ROWS);
+        assert_eq!(t.seen_before_join(1, 3, 11), first);
+        assert_eq!(t.seen_before_join(4, 2, 11), first);
+        assert_eq!(t.end(1, 2).unwrap().seen, first);
+
+        let later = LastRows { events: 9, ..ROWS };
+        t.session_follows(later);
+        assert_eq!(t.seen_before_join(1, 2, 11).before_session, ROWS);
+        assert_eq!(t.seen(1, 2, 10).before_session, ROWS);
+        t.located(1, 2, Some(10), None);
+        assert_eq!(t.seen_before_join(1, 2, 11).before_session, later);
+        assert_eq!(
+            t.seen_before_join(1, 2, 10).before_session,
+            LastRows::default()
+        );
+        assert_eq!(t.seen(1, 2, 10).before_session, later);
+        t.located(1, 2, None, Some(7));
+        let seen = t.seen_before_join(1, 2, 10);
+        assert_eq!((seen.absent_ms, seen.before_session), (Some(7), later));
+        t.located(1, 2, Some(11), None);
+        assert_eq!(t.seen_before_join(1, 2, 10).absent_ms, None);
+        assert_eq!(t.seen(1, 2, 11).absent_ms, Some(7));
+        t.start(1, 2, 10, at, None);
+        t.session_follows(LastRows::default());
+        let seen = Seen {
+            before_session: later,
+            before_start: later,
+            ..Seen::default()
+        };
+        assert_eq!(t.end(1, 2).unwrap().seen, seen);
+    }
+
+    #[test]
+    fn a_restart_goes_on_from_the_rows_of_its_checkpoint() {
+        let mut t = VoiceSessionTracker::new();
+        let saved = SavedRooms {
+            rooms: vec![(2, 10)],
+            rows: ROWS,
+        };
+        t.restore(1, &saved);
+        let after = Seen {
+            before_session: ROWS,
+            ..Seen::default()
+        };
+        assert_eq!(t.seen(1, 2, 10), after);
+        let join = Seen {
+            before_start: ROWS,
+            ..after
+        };
+        assert_eq!(t.seen_before_join(1, 2, 11), join);
+        assert_eq!(t.seen_before_join(1, 3, 10), join);
+        let here = t.seen_before_join(1, 2, 10);
+        assert_eq!(here.before_session, LastRows::default());
+        t.ready(None);
+        assert_eq!(t.seen(1, 2, 10), Seen::default());
+    }
+
+    #[test]
+    fn only_the_leave_of_a_move_is_one() {
+        let mut t = VoiceSessionTracker::new();
+        assert!(!t.seen(1, 2, 10).moves);
+        t.moves(1, 2);
+        assert!(t.seen(1, 2, 10).moves);
+        assert!(!t.seen_before_join(1, 2, 11).moves);
+        t.located(1, 2, Some(11), None);
+        assert!(!t.seen(1, 2, 11).moves);
+    }
+
+    #[test]
+    fn a_visit_keeps_the_leave_before_it() {
+        let mut t = VoiceSessionTracker::new();
+        let leave = SeenLeave {
+            started_ms: Some(0),
+            ended_ms: 450,
+        };
+        t.left(1, 2, 10, leave);
+        t.start(1, 2, 10, "x".into(), None);
+        assert_eq!(t.end(1, 2).unwrap().seen.leave, Some(leave));
+    }
+
+    #[test]
+    fn a_server_leave_ends_a_visit_once() {
+        const AT: &str = "2026-09-20T12:00:00.000Z";
+        type Gap = fn(&mut VoiceSessionTracker);
+        let mut t = VoiceSessionTracker::new();
+        t.left_server(1, 2, 0);
+        assert!(!t.ended_by_server_leave(1, 2, 0), "not in voice");
+        let gaps: [(&str, Gap, u64, bool); 5] = [
+            ("none", |_| {}, 0, true),
+            ("RESUMED", VoiceSessionTracker::resume, 0, true),
+            ("a missing frame", |_| {}, 1, false),
+            ("READY", |t| t.ready(None), 0, false),
+            ("the server was away", |t| t.invalidate_guild(1), 0, false),
+        ];
+        for (name, gap, generation, expected) in gaps {
+            for member in [2, 3] {
+                t.start(1, member, 10, AT.to_owned(), None);
+                t.left_server(1, member, 0);
+                t.end(1, member);
+            }
+            gap(&mut t);
+            assert!(!t.ended_by_server_leave(1, 4, generation), "{name}");
+            for member in [2, 3] {
+                let found = t.ended_by_server_leave(1, member, generation);
+                assert_eq!(found, expected, "{name}");
+                assert!(!t.ended_by_server_leave(1, member, generation), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_server_join_since_ready_shows_that_a_member_was_in_no_channel() {
+        let mut t = VoiceSessionTracker::new();
+        t.session_follows(ROWS);
+        let mut member = 0;
+        let mut shows = |t: &mut VoiceSessionTracker, joined_ms, at_ms| {
+            member += 1;
+            t.joined_server(1, member, joined_ms, at_ms);
+            t.seen_before_join(1, member, 10).before_session == ROWS
+        };
+        assert!(!shows(&mut t, Some(100), Some(100)), "before READY");
+        t.ready(Some(100));
+        for (joined_ms, at_ms, expected) in [
+            (None, Some(200), false),
+            (Some(99), Some(200), false),
+            (Some(100), Some(200), true),
+            (Some(200), Some(200), true),
+            (Some(201), Some(200), false),
+            (Some(100), None, false),
+        ] {
+            let found = shows(&mut t, joined_ms, at_ms);
+            assert_eq!(found, expected, "{joined_ms:?} {at_ms:?}");
+        }
+        t.ready(Some(300));
+        assert!(!shows(&mut t, Some(200), Some(400)), "the session before");
+        t.located(1, 50, None, Some(7));
+        t.joined_server(1, 50, Some(1), Some(400));
+        let seen = t.seen_before_join(1, 50, 10);
+        assert_eq!((seen.absent_ms, seen.before_session), (Some(7), ROWS));
+    }
+
+    #[test]
+    fn a_repeated_leave_has_no_time_of_its_own() {
+        let leave = SeenLeave {
+            started_ms: None,
+            ended_ms: 100,
+        };
+        let mut t = VoiceSessionTracker::new();
+        t.left(1, 2, 10, leave);
+        for (member, at_ms, absent_ms) in [
+            (2, 100 + RECEIPT_SKEW_MS, None),
+            (2, 101 + RECEIPT_SKEW_MS, Some(101 + RECEIPT_SKEW_MS)),
+            (3, 100, Some(100)),
+        ] {
+            t.located(1, member, None, Some(at_ms));
+            assert_eq!(t.seen_before_join(1, member, 11).absent_ms, absent_ms);
+        }
+        t.located(1, 3, None, None);
+        assert_eq!(t.seen_before_join(1, 3, 11).absent_ms, Some(100));
+    }
+
+    #[test]
+    fn a_seen_leave_outlasts_a_gap_and_is_dropped_after_some_seconds() {
+        let leave = |ended_ms| SeenLeave {
+            started_ms: None,
+            ended_ms,
+        };
+        let mut t = VoiceSessionTracker::new();
+        t.left(1, 2, 10, leave(1_000));
+        t.left(1, 2, 10, leave(2_000));
+        t.invalidate_guild(1);
+        t.clear();
+        assert_eq!(t.seen(1, 2, 10).leave, Some(leave(2_000)));
+        for other in [(1, 2, 11), (1, 3, 10), (4, 2, 10)] {
+            assert_eq!(t.seen(other.0, other.1, other.2).leave, None);
+        }
+        t.left(1, 3, 10, leave(12_000));
+        assert_eq!(t.seen(1, 2, 10).leave, Some(leave(2_000)));
+        t.left(1, 3, 10, leave(12_001));
+        assert_eq!(t.seen(1, 2, 10).leave, None);
+    }
+
+    #[test]
     fn resolve_measured_and_unknown() {
         let open = OpenSession {
             channel_id: 10,
             started_at: "2026-09-20T12:00:00.000Z".to_owned(),
             session_key: None,
+            resumed: false,
+            seen: Seen::default(),
         };
         let end = resolve_voice_end(
             Some(open),
@@ -356,6 +957,8 @@ mod tests {
             channel_id: 10,
             started_at: "2026-09-20T12:06:00.000Z".to_owned(),
             session_key: None,
+            resumed: false,
+            seen: Seen::default(),
         };
         let end = resolve_voice_end(Some(open), 10, "2026-09-20T12:05:00.000Z", "now");
         assert_eq!(end.duration_seconds, Some(0));
@@ -370,6 +973,8 @@ mod tests {
             channel_id: 10,
             started_at: "2026-09-20T12:00:00.000Z".to_owned(),
             session_key: Some("session-a".to_owned()),
+            resumed: false,
+            seen: Seen::default(),
         };
         let end = resolve_voice_end(Some(open), 99, "garbage", "2026-09-20T12:05:31.000Z");
         assert_eq!(
@@ -392,6 +997,8 @@ mod tests {
             channel_id: 10,
             started_at: "garbage".to_owned(),
             session_key: None,
+            resumed: false,
+            seen: Seen::default(),
         };
         let end = resolve_voice_end(
             Some(open),

@@ -40,6 +40,7 @@ use two_bot_core::gateway_session::{
     boot_decision_with_policy, dispatch_action, invalidates_session, BootAction, BootDecision,
     DispatchAction, GatewaySession, ResumePolicy,
 };
+use two_bot_core::voice_visits::LastRows;
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
     FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
@@ -845,6 +846,7 @@ struct ReceivedDispatch {
     completion: Option<tokio::sync::oneshot::Receiver<bool>>,
     choice: Choice,
     voice_snapshot_generation: Option<u64>,
+    before_session: LastRows,
     capture_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
     lifecycle_guild: Option<Id<GuildMarker>>,
 }
@@ -858,6 +860,7 @@ impl ReceivedDispatch {
             completion: None,
             choice: Choice::None,
             voice_snapshot_generation: None,
+            before_session: LastRows::default(),
             capture_guild: None,
             lifecycle_guild: None,
             thread_since: 0,
@@ -1946,6 +1949,9 @@ fn apply_dispatch<I: InviteSource>(
                 .shared_cache()
                 .confirm_voice_snapshot(guild.get(), generation);
         }
+        if matches!(dispatch.event, Event::Ready(_)) {
+            pipeline.voice_session_follows(dispatch.before_session);
+        }
         // Voice after the cache update, so snapshots are complete.
         if let Some(voice) = worker_voice.as_ref() {
             voice.handle_received(&dispatch.event, pipeline.cache(), dispatch.received);
@@ -2581,6 +2587,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             None::<crate::member_list::Retry>,
             Vec::new(),
             limited_replay,
+            LastRows::default(),
             Visibility::default(),
             reportable_session,
         ),
@@ -2599,6 +2606,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut member_list_retry,
             mut activity,
             mut limited_replay,
+            mut before_session,
             mut visibility,
             mut reportable_session,
         )| {
@@ -2779,6 +2787,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             let hello: HelloPacket = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway hello".into()))?;
                             if hello.d.heartbeat_interval == 0 { return Err(sqlx::Error::InvalidArgument("zero heartbeat interval".into())); }
                             deadline = CHECKPOINT_IO_MAX.min(std::time::Duration::from_millis(hello.d.heartbeat_interval) / 4);
+                            // Without a session, Twilight asks for a new one. It can send
+                            // that IDENTIFY only on a later poll, so after this read.
+                            // A RESUME can bring frames that are stored already.
+                            if shard.session().is_none() {
+                                before_session = last_rows(&refresh_store).await;
+                                if let Some(receipts) = receipts {
+                                    receipts.follow(before_session);
+                                }
+                            }
                         }
                         if header.op == 9 {
                             let resumable = Header::parse_session_resumable(&text).map_err(|error| {
@@ -3089,7 +3106,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             let thread_since = if event.guild_id().is_some_and(|guild| is_home(&refresh_store, guild)) {
                                 visibility.observe(&event, sequence)
                             } else { 0 };
-                            Box::new(ReceivedDispatch { identities, thread_since, event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, capture_guild, lifecycle_guild })
+                            Box::new(ReceivedDispatch { identities, thread_since, event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, before_session, capture_guild, lifecycle_guild })
                         });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint, dispatch.identities.single.as_ref());
@@ -3290,6 +3307,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     member_list_retry,
                     activity,
                     limited_replay,
+                    before_session,
                     visibility,
                     reportable_session,
                 );
@@ -4183,6 +4201,18 @@ pub fn build_pipeline(
     )
 }
 
+/// What is stored before this process asks for a new session. It must not wait
+/// for the database, so without an answer nothing counts as stored.
+async fn last_rows(store: &GatewaySessionStore) -> LastRows {
+    match tokio::time::timeout(CHECKPOINT_TOUCH_IO_MAX, store.last_rows()).await {
+        Ok(Ok(rows)) => rows,
+        _ => {
+            warn!("last stored rows unavailable; a quick return to voice can be missed");
+            LastRows::default()
+        }
+    }
+}
+
 pub async fn build_persistent_pipeline(
     store: &GatewaySessionStore,
     guild_id: Snowflake,
@@ -4210,10 +4240,18 @@ pub async fn build_persistent_pipeline(
     // frames that Discord replays then meet an empty cache: a leave saves nothing, a move
     // saves no end, and a mute saves a false start.
     match store.open_voice_rooms(VOICE_ROOMS_READ_MAX).await {
-        Ok(rooms) => pipeline.restore_voice_rooms(guild_id, rooms),
-        Err(_) => warn!(
-            "saved voice rooms unavailable; voice changes during this restart may be missing or wrong"
-        ),
+        Ok(saved) => {
+            if let Some(receipts) = crate::voice_receipts::of(store.guild_id()) {
+                receipts.resume(&saved);
+            }
+            pipeline.restore_voice_rooms(guild_id, saved);
+        }
+        Err(_) => {
+            pipeline.start_without_voice_rooms();
+            warn!(
+                "saved voice rooms unavailable; voice changes during this restart may be missing or wrong"
+            );
+        }
     }
     Ok(pipeline)
 }
