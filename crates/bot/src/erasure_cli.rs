@@ -7,9 +7,11 @@ use two_bot_cutover::member_erasure::{erase_member, kept_for_unban, ErasureMode}
 pub(crate) const USAGE: &str = "\
   two-bot erase-member --guild <id> --user <id> [--execute]
       Dry run by default: print matching row counts, write nothing.
-      --execute deletes in one transaction; requires TWO_ERASURE_ACTOR.
+      --execute deletes in one transaction; requires nonblank TWO_ERASURE_ACTOR (max 128 UTF-8 bytes, no control characters).
       Env: TWO_DATABASE_URL (required). See docs/privacy.md.
 ";
+
+const ACTOR_ERROR: &str = "erase-member: --execute requires a nonblank TWO_ERASURE_ACTOR (max 128 UTF-8 bytes, no control characters)";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -47,9 +49,11 @@ fn parse(args: &[String]) -> Result<Args, ()> {
 /// Who the receipts say did it.
 pub(crate) fn actor(max_len: usize) -> Option<String> {
     let actor = std::env::var("TWO_ERASURE_ACTOR").ok()?;
-    let is_valid =
-        !actor.trim().is_empty() && actor.len() <= max_len && !actor.chars().any(char::is_control);
-    is_valid.then_some(actor)
+    validate_actor(&actor, max_len).then_some(actor)
+}
+
+pub(crate) fn validate_actor(actor: &str, max_len: usize) -> bool {
+    !actor.trim().is_empty() && actor.len() <= max_len && !actor.chars().any(char::is_control)
 }
 
 pub(crate) async fn dispatch(args: &[String]) -> i32 {
@@ -64,7 +68,7 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
     let actor = actor(128);
     let mode = if args.execute {
         let Some(actor) = actor.as_deref() else {
-            eprintln!("erase-member: --execute requires a nonempty TWO_ERASURE_ACTOR (max 128 characters, no control characters)");
+            eprintln!("{ACTOR_ERROR}");
             return 2;
         };
         ErasureMode::Execute { actor }
@@ -170,5 +174,22 @@ mod tests {
         ] {
             assert!(parse(&args(&bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn erasure_cli_actor_limit_and_messages_use_utf8_bytes() {
+        assert!(USAGE
+            .contains("nonblank TWO_ERASURE_ACTOR (max 128 UTF-8 bytes, no control characters)"));
+        assert!(ACTOR_ERROR
+            .contains("nonblank TWO_ERASURE_ACTOR (max 128 UTF-8 bytes, no control characters)"));
+        assert!(!ACTOR_ERROR.contains("characters,"));
+        let ok = "é".repeat(64);
+        let too_long = "é".repeat(65);
+        assert_eq!(ok.len(), 128);
+        assert_eq!(too_long.len(), 130);
+        assert!(validate_actor(&ok, 128));
+        assert!(!validate_actor(&too_long, 128));
+        assert!(!validate_actor("   ", 128));
+        assert!(!validate_actor("op\nname", 128));
     }
 }
