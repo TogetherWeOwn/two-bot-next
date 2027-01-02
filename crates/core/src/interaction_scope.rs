@@ -167,44 +167,93 @@ pub fn set_completion_hook(hook: fn(&InteractionSummary<'_>)) -> bool {
     COMPLETION_HOOK.set(hook).is_ok()
 }
 
-/// Run `work` as one flow. See the module docs.
-pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
-    let span = flow_span(&meta);
-    let state = Arc::new(State {
-        meta,
-        failure: OnceLock::new(),
-        panicked: AtomicBool::new(false),
-        already_answered: AtomicBool::new(false),
-        ack_metrics: OnceLock::new(),
-        confirmed: OnceLock::new(),
-    });
-    let mut guard = Completion {
-        state: Arc::clone(&state),
-        span: span.clone(),
-        started: Instant::now(),
-        finished: false,
-    };
-    let work = Box::pin(work);
-    let flow = async move {
-        let owned = async move {
-            let mut work = work;
-            let output = (&mut work).await;
-            drop(work);
-            output
-        };
-        match AssertUnwindSafe(owned).catch_unwind().await {
-            Ok(output) => {
-                guard.finish();
+/// A single member flow whose work crosses tasks (for example, an
+/// interaction acknowledged immediately and completed later on an ordered
+/// drain). Each segment runs under [`Self::scope`]; the one
+/// `interaction_completed` summary is emitted on [`Self::finish_with`] or drop.
+pub struct Flow {
+    guard: Completion,
+}
+
+impl Flow {
+    /// Start a new flow. Call [`Self::finish_with`] once the final segment runs.
+    #[must_use]
+    pub fn new(meta: FlowMeta) -> Self {
+        let span = flow_span(&meta);
+        let state = Arc::new(State {
+            meta,
+            failure: OnceLock::new(),
+            panicked: AtomicBool::new(false),
+            already_answered: AtomicBool::new(false),
+            ack_metrics: OnceLock::new(),
+            confirmed: OnceLock::new(),
+        });
+        Self {
+            guard: Completion {
+                state,
+                span,
+                started: Instant::now(),
+                finished: false,
+            },
+        }
+    }
+
+    /// Run one non-final segment of the flow inside its span and task-local scope.
+    pub async fn scope<F: Future>(&mut self, work: F) -> F::Output {
+        let state = Arc::clone(&self.guard.state);
+        let span = self.guard.span.clone();
+        let work = Box::pin(work);
+        let flow = async move {
+            let owned = async move {
+                let mut work = work;
+                let output = (&mut work).await;
+                drop(work);
                 output
-            }
+            };
+            AssertUnwindSafe(owned).catch_unwind().await
+        };
+        match SCOPE.scope(state, flow).instrument(span).await {
+            Ok(output) => output,
             Err(payload) => {
-                guard.state.panicked.store(true, Ordering::Relaxed);
-                drop(guard);
+                self.guard.state.panicked.store(true, Ordering::Relaxed);
                 std::panic::resume_unwind(payload)
             }
         }
-    };
-    SCOPE.scope(state, flow).instrument(span).await
+    }
+
+    /// Run the final segment of the flow and emit `interaction_completed`
+    /// inside the flow's span and task-local scope.
+    pub async fn finish_with<F: Future>(self, work: F) -> F::Output {
+        let mut guard = self.guard;
+        let state = Arc::clone(&guard.state);
+        let span = guard.span.clone();
+        let work = Box::pin(work);
+        let flow = async move {
+            let owned = async move {
+                let mut work = work;
+                let output = (&mut work).await;
+                drop(work);
+                output
+            };
+            match AssertUnwindSafe(owned).catch_unwind().await {
+                Ok(output) => {
+                    guard.finish();
+                    output
+                }
+                Err(payload) => {
+                    guard.state.panicked.store(true, Ordering::Relaxed);
+                    drop(guard);
+                    std::panic::resume_unwind(payload)
+                }
+            }
+        };
+        SCOPE.scope(state, flow).instrument(span).await
+    }
+}
+
+/// Run `work` as one flow. See the module docs.
+pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
+    Flow::new(meta).finish_with(work).await
 }
 
 /// Bot release version (one workspace version) on every flow line.
@@ -608,5 +657,39 @@ mod tests {
         )
         .await;
         assert_eq!(outcomes("inner-ref"), [(Outcome::Ok, None)]);
+    }
+
+    #[tokio::test]
+    async fn split_flow_shares_failure_and_reports_one_completion() {
+        outcomes("");
+        let mut flow = Flow::new(FlowMeta {
+            source_id: 42,
+            ..named("split-failed")
+        });
+        flow.scope(async {
+            record_failure("first");
+            record_failure("second");
+        })
+        .await;
+        let seen = flow.finish_with(async { failed_reference() }).await;
+        assert_eq!(seen, Some(Reference::from_snowflake(42)));
+        assert_eq!(outcomes("split-failed"), [(Outcome::Failed, Some("first"))]);
+
+        let mut cancelled = Flow::new(named("split-cancelled"));
+        cancelled.scope(async {}).await;
+        drop(cancelled);
+        assert_eq!(outcomes("split-cancelled"), [(Outcome::Cancelled, None)]);
+
+        let panicked = tokio::spawn(async {
+            let mut flow = Flow::new(named("split-panicked"));
+            flow.scope(async { std::panic::panic_any("bug") }).await;
+            flow.finish_with(async {}).await;
+        })
+        .await;
+        assert!(panicked.is_err());
+        assert_eq!(
+            outcomes("split-panicked"),
+            [(Outcome::Panicked, Some("panic"))]
+        );
     }
 }
