@@ -412,6 +412,133 @@ class CacheTests(unittest.TestCase):
                 self.assertIs(sigmod.getsignal(sigmod.SIGTERM), before)
                 self.assert_slots_reusable()
 
+    def test_scratch_wrapper_script_completes_and_slot_reuses(self):
+        target_bin = self.root / 'echo-bin'
+        target_bin.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        target_bin.chmod(0o755)
+        quoted = str(target_bin).replace("'", "'\\''")
+        self.fake.write_text(
+            '#!' + sys.executable + '\n'
+            'import os, pathlib, shutil, subprocess\n'
+            'scratch = pathlib.Path(os.environ["TMPDIR"])\n'
+            'bin_dir = scratch / "restore-guide-fixture" / "bin"\n'
+            'bin_dir.mkdir(parents=True, exist_ok=True)\n'
+            'try:\n'
+            '    for name in ("rollback-delta", "two-bot"):\n'
+            '        wrapper = bin_dir / name\n'
+            f'        wrapper.write_text("#!/bin/sh\\nexec \'{quoted}\' \\"$@\\"\\n")\n'
+            '        wrapper.chmod(0o755)\n'
+            '    out = subprocess.check_output([str(bin_dir / "two-bot"), "ok", "it\'s"], text=True)\n'
+            '    assert out == "ok\\nit\'s\\n", out\n'
+            'finally:\n'
+            '    shutil.rmtree(bin_dir.parent, ignore_errors=True)\n'
+        )
+        self.fake.chmod(0o700)
+        for _ in range(2):
+            self.assertEqual(
+                cache.run_cargo(self.pool, ['check'], cargo=str(self.fake), interval=.02),
+                0,
+            )
+            self.assert_slots_reusable()
+
+    def test_scratch_wrapper_script_interruption_retains_lease_then_slot_reuses(self):
+        self.fake.write_text(
+            '#!' + sys.executable + '\n'
+            'import os, pathlib, time\n'
+            'scratch = pathlib.Path(os.environ["TMPDIR"])\n'
+            'target = pathlib.Path(os.environ["CARGO_TARGET_DIR"])\n'
+            'bin_dir = scratch / "restore-guide-fixture" / "bin"\n'
+            'bin_dir.mkdir(parents=True, exist_ok=True)\n'
+            'wrapper = bin_dir / "two-bot"\n'
+            'wrapper.write_text("#!/bin/sh\\nexit 0\\n")\n'
+            'wrapper.chmod(0o755)\n'
+            '(target / "debug").mkdir(parents=True, exist_ok=True)\n'
+            '(target / "debug" / "ready").write_text("ready")\n'
+            'time.sleep(30)\n'
+        )
+        self.fake.chmod(0o700)
+        clean_fake = self.root / 'clean-cargo'
+        clean_fake.write_text('#!/bin/sh\nexit 0\n')
+        clean_fake.chmod(0o700)
+        env = os.environ.copy()
+        env['PYTHONPATH'] = str(SCRIPT.parent)
+        driver = (
+            'import sys; from pathlib import Path; import cargo_cache as c\n'
+            'try:\n'
+            '    sys.exit(c.run_cargo(Path(sys.argv[1]), ["check"], cargo=sys.argv[2], interval=.02))\n'
+            'except c.Refusal as error:\n'
+            '    print(error, file=sys.stderr)\n'
+            '    sys.exit(75)\n'
+        )
+        child = subprocess.Popen(
+            [sys.executable, '-c', driver, str(self.pool), str(self.fake)],
+            env=env, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        )
+        def finish():
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=5)
+        self.addCleanup(finish)
+        slot = self.pool / 'slot-0'
+        lease_path = slot / 'lease.json'
+        deadline = time.monotonic() + 5
+        lease = None
+        while time.monotonic() < deadline:
+            if lease_path.exists() and list(slot.glob('target/*/debug/ready')):
+                data = json.loads(lease_path.read_text())
+                if 'cargo_pgid' in data:
+                    lease = data
+                    break
+            if child.poll() is not None:
+                self.fail(f'wrapper exited early: {child.communicate()}')
+            time.sleep(.01)
+        self.assertIsNotNone(lease, 'fixture child did not record cargo_pgid and become ready')
+        child.send_signal(signal.SIGTERM)
+        _out, err = child.communicate(timeout=5)
+        self.assertEqual(child.returncode, 75, err)
+        self.assertIn('interrupted by signal', err)
+        self.assertTrue(lease_path.exists())
+        self.assertFalse(cache.group_alive(lease['cargo_pgid']))
+        recovery_err = io.StringIO()
+        with contextlib.redirect_stderr(recovery_err):
+            self.assertEqual(
+                cache.run_cargo(self.pool, ['check'], cargo=str(clean_fake), interval=.02),
+                0,
+            )
+        self.assertIn('stale_lease_recovered', recovery_err.getvalue())
+        self.assert_slots_reusable()
+
+    def test_scratch_symlink_is_refused_and_keeps_lease_blocking_reuse(self):
+        target_bin = self.root / 'target-bin'
+        target_bin.write_text('#!/bin/sh\nexit 0\n')
+        target_bin.chmod(0o755)
+        self.fake.write_text(
+            '#!' + sys.executable + '\n'
+            'import os, pathlib, time\n'
+            'scratch = pathlib.Path(os.environ["TMPDIR"])\n'
+            'bin_dir = scratch / "restore-guide-fixture" / "bin"\n'
+            'bin_dir.mkdir(parents=True, exist_ok=True)\n'
+            f'(bin_dir / "two-bot").symlink_to({str(target_bin)!r})\n'
+            'time.sleep(5)\n'
+        )
+        self.fake.chmod(0o700)
+        clean_fake = self.root / 'clean-cargo'
+        clean_fake.write_text('#!/bin/sh\nexit 0\n')
+        clean_fake.chmod(0o700)
+        with self.assertRaisesRegex(cache.Refusal, 'symlink in cache'):
+            cache.run_cargo(self.pool, ['check'], cargo=str(self.fake), interval=.02)
+        lease_path = self.pool / 'slot-0' / 'lease.json'
+        self.assertTrue(lease_path.exists())
+        links = [
+            path for path in (self.pool / 'slot-0' / 'scratch').rglob('*')
+            if path.is_symlink()
+        ]
+        self.assertEqual(len(links), 1)
+        with self.assertRaisesRegex(cache.Refusal, 'symlink in cache'):
+            cache.run_cargo(self.pool, ['check'], cargo=str(clean_fake), interval=.02)
+        self.assertTrue(lease_path.exists())
+
     def test_budget_escape_arguments_refused(self):
         for args in (['clean'], ['run'], ['check', '--target-dir=/tmp/other'],
                      ['check', '--config', 'build.target-dir="/tmp/other"'],

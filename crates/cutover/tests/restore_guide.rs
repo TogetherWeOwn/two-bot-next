@@ -2,8 +2,10 @@
 //! programs. A copy of the whole source may start. An older backup may not.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use two_bot_core::backup::dump::dump;
@@ -51,6 +53,32 @@ impl Guide {
     }
 }
 
+fn shell_quote(value: &OsStr) -> Vec<u8> {
+    let mut quoted = Vec::with_capacity(value.len() + 2);
+    quoted.push(b'\'');
+    for &byte in value.as_bytes() {
+        if byte == b'\'' {
+            quoted.extend_from_slice(br"'\''");
+        } else {
+            quoted.push(byte);
+        }
+    }
+    quoted.push(b'\'');
+    quoted
+}
+
+fn write_executable(path: &Path, contents: &[u8]) {
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn wrapper_script(program: &Path) -> Vec<u8> {
+    let mut script = b"#!/bin/sh\nexec ".to_vec();
+    script.extend_from_slice(&shell_quote(program.as_os_str()));
+    script.extend_from_slice(b" \"$@\"\n");
+    script
+}
+
 /// Works in a folder of their own, with the two databases in the variables of the guide.
 struct Operator {
     dir: PathBuf,
@@ -63,28 +91,29 @@ impl Operator {
         let any = std::env::var("TWO_TEST_DATABASE_URL").unwrap();
         let (server, _) = any.rsplit_once('/').unwrap();
         let name = restored.test_db.name();
-        let dir = std::env::temp_dir().join(format!("restore-guide-{name}"));
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
         let rollback_delta = PathBuf::from(env!("CARGO_BIN_EXE_rollback-delta"));
         let bot = std::env::var_os("TWO_BOT_TEST_BACKUP_BIN")
             .map_or_else(|| rollback_delta.with_file_name("two-bot"), PathBuf::from);
         assert!(bot.is_file(), "build it first: cargo build -p two-bot");
+        let bot = std::path::absolute(&bot).unwrap();
+        let dir = std::env::temp_dir().join(format!("restore-guide-{name}"));
+        let operator = Self {
+            dir,
+            source: format!("{server}/{}", source.test_db.name()),
+            restored: format!("{server}/{name}"),
+        };
+        let bin = operator.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
         for (name, program) in [("rollback-delta", &rollback_delta), ("two-bot", &bot)] {
-            std::os::unix::fs::symlink(program, dir.join("bin").join(name)).unwrap();
+            write_executable(&bin.join(name), &wrapper_script(program));
         }
         // An operator checkout builds the same program.
-        let cargo = dir.join("bin/cargo");
         let built = "run -p two-bot-cutover --bin rollback-delta --locked --";
         let script = format!(
             "#!/bin/sh\n[ \"$1 $2 $3 $4 $5 $6 $7\" = '{built}' ] || exit 99\nshift 7\nexec rollback-delta \"$@\"\n"
         );
-        std::fs::write(&cargo, script).unwrap();
-        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Self {
-            dir,
-            source: format!("{server}/{}", source.test_db.name()),
-            restored: format!("{server}/{name}"),
-        }
+        write_executable(&bin.join("cargo"), script.as_bytes());
+        operator
     }
 
     fn try_run(&self, commands: &str, variables: &[(&str, &str)]) -> Output {
@@ -162,6 +191,49 @@ const UNBAN: &str = "SELECT state, retry_generation FROM moderation_scheduled_un
 
 async fn run_sql(database: &Database, sql: &'static str) {
     sqlx::raw_sql(sql).execute(database.pool()).await.unwrap();
+}
+
+#[test]
+fn wrapper_scripts_are_regular_files_and_preserve_special_paths() {
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp = TempDir(std::env::temp_dir().join(format!(
+        "restore-guide-wrapper-{}-{nanos}",
+        std::process::id()
+    )));
+    let target_dir = temp.0.join("dir with 'quotes' $DOLLAR");
+    let bin = temp.0.join("bin");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let target = target_dir.join("two-bot");
+    write_executable(&target, b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+    let wrapper = bin.join("two-bot");
+    write_executable(&wrapper, &wrapper_script(&target));
+
+    let metadata = std::fs::symlink_metadata(&wrapper).unwrap();
+    assert!(!metadata.file_type().is_symlink());
+    assert!(metadata.file_type().is_file());
+    assert_eq!(metadata.permissions().mode() & 0o111, 0o111);
+
+    let output = Command::new(&wrapper)
+        .args(["one two", "it's", "$HOME"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "one two\nit's\n$HOME\n"
+    );
 }
 
 /// A command that settles one row fits some tables and harms others. Only the programs,
