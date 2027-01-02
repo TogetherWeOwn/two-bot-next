@@ -307,6 +307,11 @@ async fn stalled_settings_poll_leaves_rank_and_readiness_working() {
     use two_bot_core::send_admission::PgSendAdmission;
 
     let db = TestDb::with_pool_max(two_bot_store::DB_POOL_MAX).await;
+    sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .bind(GUILD)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let rest = MockRest::start(
         bootstrap_responses(),
         ScriptedResponse::json(200, json!({"id": "9001"})),

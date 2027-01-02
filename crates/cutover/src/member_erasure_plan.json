@@ -141,7 +141,7 @@
       "predicate": "guild_id = $1 AND member_id = $2"
     },
     {
-      "table": "member_leaderboard_opt_outs",
+      "table": "leaderboard_hides",
       "columns": ["member_id"],
       "predicate": "guild_id = $1 AND member_id = $2"
     },
@@ -367,6 +367,11 @@
     }
   ],
   "allowlist": [
+    {
+      "table": "member_leaderboard_opt_outs",
+      "column": "member_id",
+      "reason": "View of the Discord rows in leaderboard_hides, which erasure deletes. Only releases before migration 0511 use it."
+    },
     {
       "table": "music_member_erasure_fences",
       "column": "member_key",

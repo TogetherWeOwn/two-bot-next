@@ -42,7 +42,9 @@ merge during a deploy does not stop it.
    refuses unless the downloaded manifest and runner match the digest the plan
    job reported as a job output, then takes the host, database and branch from
    that manifest. So it applies only to the database the plan verified, and the
-   migrator login must point there.
+   migrator login must point there. When migration 0511 is pending it first
+   requires the website's leaderboard gate to answer on the public site
+   ([why](runbook.md#first-rollout)).
 5. **`deploy`** (environment `production`, 15-minute timeout) — renders the
    Wrangler config with `scripts/production_deploy.py render`, runs
    `wrangler deploy --env production`, takes over the gateway with
@@ -327,7 +329,13 @@ must still run against the new schema. `scripts/check_migration_rollback_safe.py
 runs in the `Check` workflow on every PR and fails a PR whose migration drops
 or renames a column or table, or adds a `NOT NULL` column with no `DEFAULT`.
 Ship a contract (drop) migration only in a later release, after no code path
-still reads the dropped column. A deploy can ship several merges, so
+still reads the dropped column. Migration 0511 is a deliberate exception: it
+[blocks older builds](runbook.md#roll-back-past-migration-0511) from the
+leaderboards because they would show hidden members. Their member erasure, server
+purges and backups refuse too. This also holds for the live build between the
+migration and the end of the deploy.
+
+A deploy can ship several merges, so
 `live_check` runs the same check again before anything migrates. There it asks
 Cloudflare which commit serves, takes the applied and pending migrations from the
 plan of this run, and runs them in a throwaway PostgreSQL

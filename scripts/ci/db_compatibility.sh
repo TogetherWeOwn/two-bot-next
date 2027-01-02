@@ -141,7 +141,7 @@ SELECT CASE WHEN NOT EXISTS (SELECT FROM prior)
     OR EXISTS (SELECT FROM added GROUP BY schema_name, name HAVING count(*) > 1)
     OR EXISTS (SELECT FROM added WHERE schema_name IS NULL OR name IS NULL OR kind IS NULL
         OR schema_name NOT IN ('public', 'web_v1')
-        OR kind NOT IN ('table', 'admission', 'ledger', 'migrator', 'retained_aggregate', 'view', 'sequence', 'function')
+        OR kind NOT IN ('table', 'admission', 'ledger', 'migrator', 'retained_aggregate', 'view', 'legacy_view', 'sequence', 'function')
         OR CASE WHEN kind = 'function' THEN to_regprocedure(format('%I.%s', schema_name, name)) IS NOT NULL
                 ELSE to_regclass(format('%I.%I', schema_name, name)) IS NOT NULL END)
   THEN 'REFUSE'
