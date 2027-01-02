@@ -663,7 +663,7 @@ async fn retry_of_started_unconfirmed_claim_warns_and_counts_while_delivered_sta
         claim_live(&pool, &claim(&key_unconfirmed)).await.unwrap(),
         ClaimOutcome::Duplicate
     );
-    assert!(suppressed_count() >= before + 1);
+    assert!(suppressed_count() > before);
     let text = String::from_utf8_lossy(&capture.0.lock().expect("capture")).into_owned();
     let warn_line = text
         .lines()
