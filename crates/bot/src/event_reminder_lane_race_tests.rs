@@ -125,6 +125,16 @@ struct TakeLaneBeforePost {
     held: Arc<Mutex<Option<AdmissionPermit>>>,
 }
 
+impl std::fmt::Debug for TakeLaneBeforePost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TakeLaneBeforePost")
+            .field("lane", &self.lane)
+            .field("calls", &self.calls)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TakeLaneBeforePost {
     async fn release_held(&self) {
         let permit = self.held.lock().expect("held permit").take();
