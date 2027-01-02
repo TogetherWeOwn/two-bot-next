@@ -547,6 +547,20 @@ Before the gateway starts on the restored database:
    ```
 
    It prints five totals and `DRY RUN: no changes`, but no IDs.
+
+   Do not use a login that belongs only to `two_bot_migrator_ro` for
+   `TWO_PREVIOUS_DATABASE_URL`. Although migration `0519_gateway_starts.sql` notes its
+   `SELECT` grant on `gateway_starts`, `repeat-privacy` reads `member_erasure_audit` in
+   both databases (migrator-only in `sql/database_role_matrix.sql`), so a
+   `two_bot_migrator_ro`-only login fails with `database error (details redacted)`. With
+   `--execute`, it also reads `retention_purge_checks` in the previous database
+   (`runtime_only`, withheld from `two_bot_migrator_ro`) when replacing an earlier queued
+   purge for a server that left, returned, and left again. Use a separate reviewed
+   read-only login for `TWO_PREVIOUS_DATABASE_URL` that can read every table and write
+   none (the same read-only login can cover `rollback-delta compare` in step 7 if it can
+   also read sequences in `public`). For `TWO_DATABASE_URL`, use a separate reviewed
+   operator login that can read `member_erasure_audit` and, for `--execute`, perform the
+   command's writes. See [Database roles](database-roles.md).
 4. Set `TWO_ERASURE_ACTOR` to a nonblank name of at most 120 UTF-8 bytes with no
    control characters. `repeat-privacy` adds the eight-byte prefix `restore:`
    before storing the name. Then run the command below.
