@@ -880,7 +880,19 @@ impl LfgInteractions {
             time::Duration::try_from(batch_started.elapsed()).unwrap_or(time::Duration::ZERO);
         let row_now = now.saturating_add(elapsed);
         if starts_at <= row_now.saturating_sub(LFG_EXPIRY_GRACE) {
-            store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(row_now)).await?;
+            let closed_unposted = post.status == LfgStatus::Open && post.message_id.is_none();
+            let closed =
+                store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(row_now)).await?;
+            if closed && closed_unposted {
+                self.record_unposted_close(
+                    guild_id,
+                    id,
+                    &post.channel_id,
+                    row_now,
+                    "message_unconfirmed_at_expiry",
+                )
+                .await;
+            }
         }
         guard.commit().await?;
         Ok(())
@@ -1016,8 +1028,14 @@ impl LfgInteractions {
                 store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(row_now)).await?;
             post.status = LfgStatus::Closed;
             if closed && closed_unposted {
-                self.record_unposted_close(guild_id, id, &post.channel_id, row_now)
-                    .await;
+                self.record_unposted_close(
+                    guild_id,
+                    id,
+                    &post.channel_id,
+                    row_now,
+                    "message_missing_after_orphan_age",
+                )
+                .await;
             }
         } else if post.status == LfgStatus::Open {
             let freed = store::free_departed_lfg_seats(&self.pool, guild_id, id, row_now).await?;
@@ -1281,19 +1299,20 @@ impl LfgInteractions {
     }
 
     /// Record an explicit warning, metric, and idempotent audit row when an
-    /// open LFG post whose Discord message was never confirmed is closed after
-    /// orphan recovery (#3499). Audit failure is logged and never rolls back
-    /// the close.
+    /// open LFG post whose Discord message was never confirmed is closed
+    /// (#3499). Audit failure is logged and never rolls back the close.
     async fn record_unposted_close(
         &self,
         guild_id: &str,
         id: &str,
         channel_id: &str,
         at: time::OffsetDateTime,
+        reason: &str,
     ) {
         two_bot_core::metrics::global().unconfirmed_post_suppressed("lfg_create");
         tracing::warn!(
             outcome = "closed_unposted",
+            reason = reason,
             post_id = %id,
             channel_id = %channel_id,
             "lfg post closed without a confirmed Discord message; not re-posted"
@@ -1305,7 +1324,7 @@ impl LfgInteractions {
             action: "lfg.close_unposted".into(),
             target_key: Some(id.into()),
             outcome: "unposted".into(),
-            reason: Some("message_missing_after_orphan_age".into()),
+            reason: Some(reason.into()),
             created_at: lfg::iso_millis_utc(at),
         };
         if let Err(error) = rsvp_store::write_audit(&self.pool, &audit).await {
