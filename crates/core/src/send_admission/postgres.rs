@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::*;
@@ -121,32 +121,63 @@ enum Claim {
 /// Each read that this process has on the wire. Every part of the bot builds
 /// its own gate, so all gates share the list.
 static LIVE_READS: Mutex<Vec<ReadClaim>> = Mutex::new(Vec::new());
+static NEXT_READ_ID: AtomicU64 = AtomicU64::new(1);
 
 fn live_reads() -> MutexGuard<'static, Vec<ReadClaim>> {
     LIVE_READS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The generation and start name one claim, also between two databases.
-#[derive(Clone, PartialEq)]
-struct ReadClaim {
+/// The lane identity keeps parallel databases in one process from matching
+/// each other's `(key, generation, since_ms)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReadLane {
     key: TokenKey,
+    host: String,
+    port: u16,
+    database: Option<String>,
+}
+
+impl ReadLane {
+    fn of(gate: &PgSendAdmission) -> Self {
+        let options = gate.pool.connect_options();
+        Self {
+            key: gate.key.clone(),
+            host: options.get_host().to_owned(),
+            port: options.get_port(),
+            database: options.get_database().map(str::to_owned),
+        }
+    }
+}
+
+/// One live read on the wire. `id` keeps `Drop` from deleting another read
+/// even if its `(lane, generation, since_ms)` ever match.
+#[derive(Clone)]
+struct ReadClaim {
+    id: u64,
+    lane: ReadLane,
     generation: i64,
     since_ms: i64,
 }
 
 /// Lists a read for as long as its permit exists.
-struct LiveRead(ReadClaim);
+struct LiveRead(u64);
 
 impl LiveRead {
-    fn start(claim: ReadClaim) -> Self {
-        live_reads().push(claim.clone());
-        Self(claim)
+    fn start(lane: ReadLane, generation: i64, since_ms: i64) -> Self {
+        let id = NEXT_READ_ID.fetch_add(1, Ordering::Relaxed);
+        live_reads().push(ReadClaim {
+            id,
+            lane,
+            generation,
+            since_ms,
+        });
+        Self(id)
     }
 }
 
 impl Drop for LiveRead {
     fn drop(&mut self) {
-        live_reads().retain(|claim| *claim != self.0);
+        live_reads().retain(|claim| claim.id != self.0);
     }
 }
 
@@ -226,29 +257,40 @@ impl PgSendAdmission {
             // A read changes nothing at Discord, so a reply can take its place
             // the way any claim takes the place of a dead holder.
             let (generations, starts): (Vec<i64>, Vec<i64>) = match claim {
-                Claim::Reply => live_reads()
-                    .iter()
-                    .filter(|read| read.key == self.key)
-                    .map(|read| (read.generation, read.since_ms))
-                    .unzip(),
+                Claim::Reply => {
+                    let lane = ReadLane::of(self);
+                    live_reads()
+                        .iter()
+                        .filter(|read| read.lane == lane)
+                        .map(|read| (read.generation, read.since_ms))
+                        .unzip()
+                }
                 Claim::Send | Claim::Read => Default::default(),
             };
             let query = sqlx::query(
-                "UPDATE public.discord_send_admission SET \
+                "WITH prior AS ( \
+                   SELECT token_key, in_flight AS was_in_flight \
+                   FROM public.discord_send_admission \
+                   WHERE token_key = $1 \
+                   FOR UPDATE \
+                 ) \
+                 UPDATE public.discord_send_admission AS lane SET \
                    in_flight = TRUE, \
-                   generation = generation + 1, \
+                   generation = lane.generation + 1, \
                    in_flight_since_ms = \
                      (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
-                 WHERE token_key = $1 AND in_flight \
-                   AND to_jsonb(discord_send_admission)->>'pending_settlement_generation' IS NULL \
-                   AND NOT indefinite \
-                   AND hold_until_ms <= \
+                 FROM prior \
+                 WHERE lane.token_key = prior.token_key \
+                   AND to_jsonb(lane)->>'pending_settlement_generation' IS NULL \
+                   AND NOT lane.indefinite \
+                   AND lane.hold_until_ms <= \
                      (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
-                   AND (in_flight_since_ms <= \
+                   AND (NOT lane.in_flight \
+                     OR lane.in_flight_since_ms <= \
                        (extract(epoch FROM clock_timestamp()) * 1000)::bigint - $2 \
-                     OR (generation, in_flight_since_ms) IN \
+                     OR (lane.generation, lane.in_flight_since_ms) IN \
                        (SELECT * FROM unnest($3::bigint[], $4::bigint[]))) \
-                 RETURNING generation, in_flight_since_ms",
+                 RETURNING lane.generation, lane.in_flight_since_ms, prior.was_in_flight",
             )
             .bind(&self.key.0)
             .bind(IN_FLIGHT_LEASE_MS)
@@ -263,14 +305,17 @@ impl PgSendAdmission {
                 metrics::global().send_admission("blocked");
                 return Err(AdmissionError::Blocked);
             };
+            let was_in_flight: bool = row.try_get("was_in_flight").unwrap_or(true);
             let (permit, generation) = self.permit(claim, &row)?;
-            if generations.contains(&(generation - 1)) {
-                tracing::debug!(generation, "a Discord reply took the send lane from a read");
-            } else {
-                tracing::warn!(
-                    generation,
-                    "Discord send admission reclaimed a stale in-flight lane"
-                );
+            if was_in_flight {
+                if generations.contains(&(generation - 1)) {
+                    tracing::debug!(generation, "a Discord reply took the send lane from a read");
+                } else {
+                    tracing::warn!(
+                        generation,
+                        "Discord send admission reclaimed a stale in-flight lane"
+                    );
+                }
             }
             Ok(permit)
         })
@@ -287,13 +332,8 @@ impl PgSendAdmission {
             AdmissionError::Storage
         })?;
         metrics::global().send_admission("admitted");
-        let read = (claim == Claim::Read).then(|| {
-            LiveRead::start(ReadClaim {
-                key: self.key.clone(),
-                generation,
-                since_ms,
-            })
-        });
+        let read = (claim == Claim::Read)
+            .then(|| LiveRead::start(ReadLane::of(self), generation, since_ms));
         let completion = PgCompletion {
             gate: self.clone(),
             generation,
@@ -405,5 +445,36 @@ mod tests {
             assert_eq!(finite_delay(Some(SendCooldown::FiniteMs(ms))), None);
         }
         assert_eq!(finite_delay(Some(SendCooldown::Indefinite)), None);
+    }
+
+    #[test]
+    fn dropping_one_live_read_keeps_another_with_the_same_lane_generation_and_time() {
+        let key = TokenKey::for_bot_token("live-read-collision-unit-test").unwrap();
+        let lane = ReadLane {
+            key: key.clone(),
+            host: "127.0.0.1".to_owned(),
+            port: 5432,
+            database: Some("db_collision".to_owned()),
+        };
+        let other_db = ReadLane {
+            database: Some("db_other".to_owned()),
+            ..lane.clone()
+        };
+        let count = |target: &ReadLane| live_reads().iter().filter(|r| r.lane == *target).count();
+
+        let first = LiveRead::start(lane.clone(), 7, 1_790_000_000_000);
+        let second = LiveRead::start(lane.clone(), 7, 1_790_000_000_000);
+        let other = LiveRead::start(other_db.clone(), 7, 1_790_000_000_000);
+        assert_eq!((count(&lane), count(&other_db)), (2, 1));
+
+        drop(first);
+        assert_eq!(
+            (count(&lane), count(&other_db)),
+            (1, 1),
+            "dropping one live read must not remove another matching claim"
+        );
+        drop(second);
+        drop(other);
+        assert_eq!((count(&lane), count(&other_db)), (0, 0));
     }
 }
