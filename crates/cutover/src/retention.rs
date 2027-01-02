@@ -656,13 +656,27 @@ struct PendingSelection {
     truncated: bool,
 }
 
+/// Match `member_erasure::record_lock` so user deletions serialize with
+/// `GatewaySessionStore::hold_record` without editing `member_erasure.rs`.
+async fn lock_erasure_record(tx: &mut PgConnection, guild: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("member_erasure:{guild}"))
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 /// Select at most 25 eligible requests without an unbounded queue Vec. The
 /// keyset advances past guarded rows; otherwise 25 permanently guarded head
 /// rows would prevent every later deletion from ever reaching the drain.
 /// Dry-run, execute and raw-expiry projection share this exact selection.
+/// When `locked_guilds` is provided (sorted ascending), requests whose guild
+/// arrived after the run acquired its per-guild erasure locks are left for the
+/// next run and mark the selection truncated.
 async fn select_pending(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schema_gap: bool,
+    locked_guilds: Option<&[String]>,
 ) -> Result<PendingSelection, sqlx::Error> {
     let total: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM retention_deletion_requests WHERE status = 'pending'",
@@ -692,6 +706,9 @@ async fn select_pending(
         let more = rows.len() > 25;
         for (request_id, guild_id, user_id) in rows.into_iter().take(25) {
             after = Some(request_id.clone());
+            if locked_guilds.is_some_and(|guilds| guilds.binary_search(&guild_id).is_err()) {
+                continue;
+            }
             probed += 1;
             if crate::member_erasure::has_unresolved_guards(tx, &guild_id, &user_id).await? {
                 selection.deferred += 1;
@@ -722,6 +739,18 @@ async fn run_retention_core(
 ) -> Result<RetentionReport, sqlx::Error> {
     let started = std::time::Instant::now();
     let effective = effective.map(windows::pg_cutoff);
+    let locked_guilds = match mode {
+        RetentionMode::DryRun => None,
+        RetentionMode::Execute => {
+            let guilds: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT guild_id FROM retention_deletion_requests
+                 WHERE status = 'pending' ORDER BY guild_id",
+            )
+            .fetch_all(&mut *conn)
+            .await?;
+            Some(guilds)
+        }
+    };
     let mut tx = conn.begin().await?;
     let report = match mode {
         RetentionMode::DryRun => {
@@ -752,7 +781,7 @@ async fn run_retention_core(
             let purges_due = PurgeDeadlines::read(&mut tx).await?;
             let gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gap = !gaps.is_empty();
-            let selected = select_pending(&mut tx, schema_gap).await?;
+            let selected = select_pending(&mut tx, schema_gap, None).await?;
             let deferred = selected.deferred;
             let (guild_failed, purges) = if schema_gap {
                 let queued: i64 = sqlx::query_scalar(
@@ -812,6 +841,15 @@ async fn run_retention_core(
             sqlx::query("SET LOCAL statement_timeout = '15s'")
                 .execute(&mut *tx)
                 .await?;
+            // Match `member_erasure::erase_member`: take per-guild erasure locks
+            // in sorted order before `web_contract_meta` or any table lock so
+            // open `GatewaySessionStore::hold_record` transactions finish their
+            // buffered writes before deletion runs (#3880).
+            if let Some(guilds) = &locked_guilds {
+                for guild_id in guilds {
+                    lock_erasure_record(&mut tx, guild_id).await?;
+                }
+            }
             let erasure_plan = crate::member_erasure::plan();
             let mut lock_tables: Vec<&str> = erasure_plan
                 .tables
@@ -890,7 +928,7 @@ async fn run_retention_core(
             *active_step = RetentionStep::DeletionIntake;
             let schema_gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gapped = !schema_gaps.is_empty();
-            let selected = select_pending(&mut tx, schema_gapped).await?;
+            let selected = select_pending(&mut tx, schema_gapped, locked_guilds.as_deref()).await?;
             let pendings = selected.eligible;
             let mut completed: Vec<&str> = Vec::new();
             let mut deferred = selected.deferred;
@@ -1298,7 +1336,7 @@ async fn count_raw_expiry_candidates(
     let mut eligible_pairs: Vec<(String, String)> = Vec::new();
     let mut queued_unguarded: Vec<String> = Vec::new();
     if !schema_gapped {
-        eligible_pairs = select_pending(tx, false)
+        eligible_pairs = select_pending(tx, false, None)
             .await?
             .eligible
             .into_iter()
@@ -1767,6 +1805,17 @@ pub async fn fulfill_user_deletion(
             "invalid deletion request id".into(),
         ));
     }
+    let Some(locked_guild): Option<String> = sqlx::query_scalar(
+        "SELECT guild_id FROM retention_deletion_requests WHERE request_id = $1 AND status = 'pending'",
+    )
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Err(sqlx::Error::InvalidArgument(
+            "unknown or settled deletion request".into(),
+        ));
+    };
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL lock_timeout = '5s'")
         .execute(&mut *tx)
@@ -1774,6 +1823,10 @@ pub async fn fulfill_user_deletion(
     sqlx::query("SET LOCAL statement_timeout = '15s'")
         .execute(&mut *tx)
         .await?;
+    // Match `member_erasure::erase_member`: take the per-guild erasure lock
+    // before any table lock so an open `GatewaySessionStore::hold_record`
+    // finishes its buffered writes before deletion runs (#3880).
+    lock_erasure_record(&mut tx, &locked_guild).await?;
     let erasure_plan = crate::member_erasure::plan();
     let mut tables: Vec<&str> = erasure_plan
         .tables
@@ -1796,7 +1849,7 @@ pub async fn fulfill_user_deletion(
     .bind(request_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((guild_id, user_id)) = row else {
+    let Some((guild_id, user_id)) = row.filter(|(guild_id, _)| guild_id == &locked_guild) else {
         return Err(sqlx::Error::InvalidArgument(
             "unknown or settled deletion request".into(),
         ));

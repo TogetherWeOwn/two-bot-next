@@ -470,6 +470,11 @@ async fn insert(
          SELECT event_type, $2, channel_id, message_id, thread_id, parent_id, member,
                 event_time, dedup_key, archived, locked, invitable
          FROM attributed WHERE member IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM retention_deletion_requests d WHERE d.guild_id = $2
+                 AND d.user_id = attributed.member AND d.status = 'completed'
+                 AND d.completed_at >= attributed.event_time
+           )
          ON CONFLICT (dedup_key) DO NOTHING",
     )
     .bind(Json(rows))

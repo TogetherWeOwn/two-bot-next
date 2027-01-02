@@ -99,6 +99,22 @@ pub async fn record_fact(
             tx.rollback().await?;
             return Ok(false);
         }
+        if let Some(occurred_at_ms) = crate::parse_iso_millis(&fact.occurred_at) {
+            let began_at_ms = match voice_half {
+                Some((
+                    VoiceHalf::End {
+                        started_ms: Some(started_ms),
+                    },
+                    _,
+                )) => occurred_at_ms.min(started_ms),
+                _ => occurred_at_ms,
+            };
+            if crate::privacy::deleted_since_in(&mut tx, &fact.guild_id, actor, began_at_ms).await?
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
         if let Some(category) = crate::privacy::community_category(&fact.event_type) {
             if crate::privacy::category_off_in(&mut tx, &fact.guild_id, category).await? {
                 tx.rollback().await?;
