@@ -18,6 +18,11 @@ use super::onboarding::{
     EVENT_GAME_ROLES_SELECTED, EVENT_ONBOARDING_PROMPTED,
 };
 
+/// Opens the payload of a `gateway_onboarding_jobs` row whose message is on its
+/// way to Discord. Every version treats a payload with this key as interrupted
+/// and never runs it.
+pub const ONBOARDING_SENDING_PREFIX: &str = r#"{"interrupted_interaction":"send","#;
+
 #[derive(Debug, thiserror::Error)]
 pub enum OnboardingStoreError {
     #[error("onboarding store: {0}")]

@@ -19,9 +19,7 @@ use two_bot_core::settings::SettingsCache;
 use two_bot_core::{
     ComponentHandler, ComponentOutcome, HandlerId, InteractionRouter, RouterGates, SlashOutcome,
 };
-use two_bot_cutover::gateway_session::{
-    mark_onboarding_send, queued_member, unmark_onboarding_send, ClaimedGatewayJob, QueuedMember,
-};
+use two_bot_cutover::gateway_session::{queued_member, ClaimedGatewayJob, QueuedMember};
 use two_bot_cutover::settings::SettingsStore;
 use two_bot_discord::interactions::text_response;
 use two_bot_discord::onboarding_config::OnboardingConfig;
@@ -29,6 +27,7 @@ use two_bot_discord::onboarding_messages::{
     defer_ephemeral, picker_components, picker_components_with_apply_id,
 };
 use two_bot_discord::onboarding_permissions::MemberAccess;
+use two_bot_discord::repost::{self, FailedPost, OnboardingSendClaim};
 use two_bot_discord::{route_interaction, ActionExecutor, DiscordError, RoutedInteraction};
 
 use crate::gateway::{DrainBegan, GatewayPipeline, DRAIN_SEND_MAX};
@@ -98,6 +97,13 @@ pub(crate) struct CommittedPickerRows {
     guild_id: String,
     member_id: String,
     occurred_at: String,
+}
+
+enum SendPermit {
+    /// Queued job was marked in `gateway_onboarding_jobs`; releasing it requires `NotPosted`.
+    Marked(OnboardingSendClaim),
+    /// Direct unqueued dispatch with no durable mark to release.
+    Unmarked,
 }
 
 /// Starts the wait clock on the first send-lane refusal instead of before reads.
@@ -973,17 +979,18 @@ impl OnboardingRuntime {
                         if !self
                             .may_say_goodbye(row.as_ref(), member_id, live.as_ref())
                             .await?
-                            || !self.may_send(row.as_ref()).await?
                         {
                             break;
                         }
+                        let Some(permit) = self.may_send(row.as_ref()).await? else {
+                            break;
+                        };
                         let sent = self
-                            .executor
-                            .post_channel_message(&channel_id, &content, &[], mentions)
+                            .post_with_permit(&channel_id, &content, &[], mentions, permit)
                             .await;
                         drop(hold);
-                        let Err(error) = sent else { break };
-                        self.after_failed_send(row.as_ref(), &error, &mut lane_wait)
+                        let Err(failed) = sent else { break };
+                        self.after_failed_send(row.as_ref(), failed, &mut lane_wait)
                             .await?;
                     }
                 }
@@ -1115,37 +1122,65 @@ impl OnboardingRuntime {
             .map_err(|_| RuntimeError::Store)
     }
 
-    /// Mark the queue row before its message leaves. False when the row was
+    /// Mark the queue row before its message leaves. `None` when the row was
     /// deleted with its member. The caller holds off deletions, so the row
     /// cannot go between this and the message.
-    async fn may_send(&self, row: Option<&QueueRow>) -> Result<bool, RuntimeError> {
-        let Some(row) = row else { return Ok(true) };
-        let marked = mark_onboarding_send(&self.pool, row.id)
+    async fn may_send(&self, row: Option<&QueueRow>) -> Result<Option<SendPermit>, RuntimeError> {
+        let Some(row) = row else {
+            return Ok(Some(SendPermit::Unmarked));
+        };
+        let Some(claim) = repost::mark_onboarding_send(&self.pool, row.id)
             .await
-            .map_err(|_| RuntimeError::Store)?;
+            .map_err(|_| RuntimeError::Store)?
+        else {
+            return Ok(None);
+        };
         // Last, because the mark may have waited for the database.
         if row.drain_over() {
-            unmark_onboarding_send(&self.pool, row.id)
+            repost::unmark_onboarding_send(&self.pool, row.id, claim.never_sent())
                 .await
                 .map_err(|_| RuntimeError::Store)?;
             return Err(RuntimeError::DrainOver);
         }
-        Ok(marked)
+        Ok(Some(SendPermit::Marked(claim)))
+    }
+
+    async fn post_with_permit(
+        &self,
+        channel_id: &str,
+        content: &str,
+        components: &[twilight_model::channel::message::Component],
+        policy: MentionPolicy,
+        permit: SendPermit,
+    ) -> Result<String, FailedPost> {
+        match permit {
+            SendPermit::Marked(claim) => {
+                self.executor
+                    .post_onboarding_message(channel_id, content, components, policy, claim)
+                    .await
+            }
+            SendPermit::Unmarked => self
+                .executor
+                .post_channel_message(channel_id, content, components, policy)
+                .await
+                .map_err(|error| FailedPost {
+                    error,
+                    not_posted: None,
+                }),
+        }
     }
 
     /// `Ok` once a busy lane may be tried again. The mark of [`Self::may_send`]
-    /// stays unless the error proves that Discord did not act on the message.
+    /// stays unless `repost` proved that Discord did not act on the message.
     async fn after_failed_send(
         &self,
         row: Option<&QueueRow>,
-        error: &DiscordError,
+        failed: FailedPost,
         lane_wait: &mut LaneWait,
     ) -> Result<(), RuntimeError> {
-        let busy = error.is_admission_blocked();
-        if let Some(row) =
-            row.filter(|_| busy || error.is_admission_storage() || error.proves_no_effect())
-        {
-            unmark_onboarding_send(&self.pool, row.id)
+        let busy = failed.error.is_admission_blocked();
+        if let (Some(row), Some(not_posted)) = (row, failed.not_posted) {
+            repost::unmark_onboarding_send(&self.pool, row.id, not_posted)
                 .await
                 .map_err(|_| RuntimeError::Store)?;
         }
@@ -1234,23 +1269,23 @@ impl OnboardingRuntime {
                     return Ok(());
                 }
             }
-            if !self.may_send(row).await? {
+            let Some(permit) = self.may_send(row).await? else {
                 return Ok(());
-            }
+            };
             let role_refs: Vec<_> = roles.iter().map(String::as_str).collect();
             let components = picker_components(picker, &role_refs, &config.session_picks);
             let sent = self
-                .executor
-                .post_channel_message(
+                .post_with_permit(
                     &channel_id,
                     &content,
                     &components,
                     MentionPolicy::Member(mention_user_id),
+                    permit,
                 )
                 .await;
-            if let Err(error) = sent {
+            if let Err(failed) = sent {
                 drop(guard);
-                self.after_failed_send(row, &error, &mut lane_wait).await?;
+                self.after_failed_send(row, failed, &mut lane_wait).await?;
                 continue;
             }
             return if config.gates.mode == OnboardingMode::Anchor {

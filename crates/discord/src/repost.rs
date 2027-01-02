@@ -1,9 +1,10 @@
-//! Posting a sticky or a scheduled message again after its first post failed.
+//! Posting a fenced channel message again after its first post failed.
 //!
-//! Both are fenced before they are posted. Lifting the fence lets the message be
-//! posted again, so it takes proof that the first post left nothing in the channel.
-//! Without that proof the message can appear twice (#1572, #1584). Only this module
-//! can make the proof.
+//! Stickies, scheduled messages, onboarding welcomes and goodbyes, giveaway winners
+//! posts, and event reminders are fenced before they are posted. Lifting the fence lets
+//! the message be posted again, so it takes proof that the first post left nothing in
+//! the channel. Without that proof the message can appear twice (#1572, #1584, #3915).
+//! Only this module can make the proof.
 //!
 //! An administrator's change lifts the fence of a sticky too. So a post of that sticky must
 //! not start between the first answer to the command and the write. That answer had the send
@@ -17,7 +18,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sqlx::{Pool, Postgres, Transaction};
+use time::OffsetDateTime;
 use tokio::time::Instant;
+use twilight_model::channel::message::Component;
+use two_bot_core::event_reminder_store::{lock_guild as lock_reminder_guild, EventReminder};
+use two_bot_core::giveaway_store::{announcement as winners_announcement, GiveawayDrawRow};
+use two_bot_core::onboarding::MentionPolicy;
+use two_bot_core::onboarding_store::ONBOARDING_SENDING_PREFIX;
 use two_bot_core::send_admission::AdmissionError;
 use two_bot_core::sticky::{store, ClaimGrant};
 
@@ -76,6 +83,14 @@ async fn begin_change(
     Ok(change)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProofKind {
+    Claim,
+    Onboarding,
+    GiveawayWinners,
+    EventReminder,
+}
+
 /// Proof that the post made under one claim is not in the channel.
 ///
 /// It lifts the fence of that claim only. No other post is made under the claim, so the
@@ -87,15 +102,58 @@ async fn begin_change(
 /// ```
 #[derive(Clone)]
 pub struct NotPosted {
+    kind: ProofKind,
     claim_token: String,
 }
 
 impl NotPosted {
     fn under(claim_token: &str) -> Self {
+        Self::typed(ProofKind::Claim, claim_token)
+    }
+
+    fn typed(kind: ProofKind, claim_token: &str) -> Self {
         Self {
+            kind,
             claim_token: claim_token.to_owned(),
         }
     }
+
+    fn matches(&self, kind: ProofKind, claim_token: &str) -> bool {
+        self.kind == kind && self.claim_token == claim_token
+    }
+}
+
+/// A marked `gateway_onboarding_jobs` row ready for one post attempt.
+/// Consume it by posting via [`ActionExecutor::post_onboarding_message`] or
+/// aborting before send via [`Self::never_sent`].
+pub struct OnboardingSendClaim {
+    job_id: i64,
+}
+
+impl OnboardingSendClaim {
+    /// Proof that nothing was sent when the caller aborts before touching Discord.
+    #[must_use]
+    pub fn never_sent(self) -> NotPosted {
+        NotPosted::typed(ProofKind::Onboarding, &onboarding_claim_key(self.job_id))
+    }
+}
+
+fn onboarding_claim_key(job_id: i64) -> String {
+    format!("onboarding:{job_id}")
+}
+
+fn winners_claim_key(draw: &GiveawayDrawRow, post: usize, claimed_at: OffsetDateTime) -> String {
+    format!(
+        "giveaway:{}:{}:{}:{}",
+        draw.guild_id,
+        draw.giveaway_id,
+        winners_announcement(draw.draw_no, post),
+        claimed_at.unix_timestamp_nanos()
+    )
+}
+
+fn event_reminder_claim_key(guild_id: &str, event_id: &str, starts_at: &str) -> String {
+    format!("event_reminder:{guild_id}:{event_id}:{starts_at}")
 }
 
 /// Proof that a message of a sticky is not in its channel any more. Such an id never comes
@@ -246,6 +304,79 @@ impl ActionExecutor {
             })
     }
 
+    /// Post a marked onboarding welcome or goodbye message, consuming its claim.
+    pub async fn post_onboarding_message(
+        &self,
+        channel_id: &str,
+        content: &str,
+        components: &[Component],
+        policy: MentionPolicy,
+        claim: OnboardingSendClaim,
+    ) -> Result<String, FailedPost> {
+        let key = onboarding_claim_key(claim.job_id);
+        self.post_channel_message(channel_id, content, components, policy)
+            .await
+            .map_err(|error| {
+                let unsent = error.is_admission_blocked()
+                    || error.is_admission_storage()
+                    || error.proves_no_effect();
+                FailedPost {
+                    not_posted: unsent.then(|| NotPosted::typed(ProofKind::Onboarding, &key)),
+                    error,
+                }
+            })
+    }
+
+    /// Post one giveaway winners message under its claim. A busy or failing send
+    /// lane never reaches Discord, so its proof allows releasing the claim.
+    pub async fn post_giveaway_winners(
+        &self,
+        channel_id: &str,
+        content: &str,
+        nonce: &str,
+        draw: &GiveawayDrawRow,
+        post: usize,
+        claimed_at: OffsetDateTime,
+    ) -> Result<String, FailedPost> {
+        let key = winners_claim_key(draw, post, claimed_at);
+        self.post_message_with_nonce(channel_id, content, nonce)
+            .await
+            .map_err(|error| {
+                let unsent = error.proves_no_effect()
+                    || error.is_admission_blocked()
+                    || error.is_admission_storage();
+                FailedPost {
+                    not_posted: unsent.then(|| NotPosted::typed(ProofKind::GiveawayWinners, &key)),
+                    error,
+                }
+            })
+    }
+
+    /// Post one event reminder under its claimed `(guild, event_id, starts_at)` start.
+    /// Unlike stickies or scheduled posts, only a send-lane refusal
+    /// ([`DiscordError::is_admission_blocked`]) yields a [`NotPosted`] proof, because a
+    /// definitive Discord refusal still consumes the event start's single attempt.
+    pub async fn post_event_reminder(
+        &self,
+        channel_id: &str,
+        content: &str,
+        nonce: &str,
+        guild_id: &str,
+        event_id: &str,
+        starts_at: &str,
+    ) -> Result<String, FailedPost> {
+        let key = event_reminder_claim_key(guild_id, event_id, starts_at);
+        self.post_message_confirmed(channel_id, content, nonce)
+            .await
+            .map_err(|error| {
+                let unsent = error.is_admission_blocked();
+                FailedPost {
+                    not_posted: unsent.then(|| NotPosted::typed(ProofKind::EventReminder, &key)),
+                    error,
+                }
+            })
+    }
+
     /// Delete a sticky that is no longer wanted. A message that is already gone counts as
     /// deleted. It waits for a busy send lane.
     pub async fn delete_old_sticky(
@@ -334,6 +465,9 @@ pub async fn release_sticky_post(
     channel_id: &str,
     not_posted: NotPosted,
 ) -> Result<bool, sqlx::Error> {
+    if not_posted.kind != ProofKind::Claim {
+        return Ok(false);
+    }
     let released = sqlx::query(
         "UPDATE sticky_messages SET claim_token = NULL, claimed_at = NULL,
            delivery_uncertain = claimed_at IS NULL
@@ -428,6 +562,9 @@ pub async fn retry_scheduled(
     next_run_at_iso: &str,
     not_posted: NotPosted,
 ) -> Result<bool, sqlx::Error> {
+    if not_posted.kind != ProofKind::Claim {
+        return Ok(false);
+    }
     let claim_token = &not_posted.claim_token;
     end_claim(pool, guild_id, id, claim_token, next_run_at_iso, false).await
 }
@@ -468,4 +605,121 @@ async fn end_claim(
     .execute(pool)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Record that the message of a running `gateway_onboarding_jobs` row is about to
+/// leave. `None` when the job was deleted with its member: send nothing.
+pub async fn mark_onboarding_send(
+    pool: &Pool<Postgres>,
+    id: i64,
+) -> Result<Option<OnboardingSendClaim>, sqlx::Error> {
+    let marked = sqlx::query(
+        "UPDATE gateway_onboarding_jobs SET payload = $2 || substr(payload, 2)
+         WHERE id = $1 AND state = 'running'",
+    )
+    .bind(id)
+    .bind(ONBOARDING_SENDING_PREFIX)
+    .execute(pool)
+    .await?;
+    Ok((marked.rows_affected() == 1).then_some(OnboardingSendClaim { job_id: id }))
+}
+
+/// Take the onboarding send mark back with proof that nothing was sent for `id`.
+/// Returns `false` when the proof does not match or the row is no longer marked.
+pub async fn unmark_onboarding_send(
+    pool: &Pool<Postgres>,
+    id: i64,
+    not_posted: NotPosted,
+) -> Result<bool, sqlx::Error> {
+    if !not_posted.matches(ProofKind::Onboarding, &onboarding_claim_key(id)) {
+        return Ok(false);
+    }
+    let unmarked = sqlx::query(
+        "UPDATE gateway_onboarding_jobs SET payload = '{' || substr(payload, length($2) + 1)
+         WHERE id = $1 AND state = 'running' AND starts_with(payload, $2)",
+    )
+    .bind(id)
+    .bind(ONBOARDING_SENDING_PREFIX)
+    .execute(pool)
+    .await?;
+    Ok(unmarked.rows_affected() == 1)
+}
+
+/// Release a giveaway winners post claim with proof that Discord did not take
+/// `post` from the claim made at `claimed_at`. An earlier attempt that got no
+/// answer still counts, and so does a later one by another process, so this
+/// only clears a claim that is both the first and the latest.
+pub async fn release_winners_post(
+    pool: &Pool<Postgres>,
+    draw: &GiveawayDrawRow,
+    post: usize,
+    claimed_at: OffsetDateTime,
+    not_posted: NotPosted,
+) -> Result<bool, sqlx::Error> {
+    if !not_posted.matches(
+        ProofKind::GiveawayWinners,
+        &winners_claim_key(draw, post, claimed_at),
+    ) {
+        return Ok(false);
+    }
+    let released = sqlx::query(
+        "UPDATE giveaways SET claimed_at = NULL
+          WHERE guild_id = $1 AND id = $2 AND claim_token = $3
+            AND claimed_at = $4 AND updated_at = $4",
+    )
+    .bind(&draw.guild_id)
+    .bind(&draw.giveaway_id)
+    .bind(winners_announcement(draw.draw_no, post))
+    .bind(claimed_at)
+    .execute(pool)
+    .await?;
+    Ok(released.rows_affected() > 0)
+}
+
+/// Give back the claim of an event reminder start with proof that the send lane
+/// refused the POST before it reached Discord. The retained fact goes too if this
+/// claim wrote it, and stays if an earlier start did.
+pub async fn give_back_event_reminder(
+    pool: &Pool<Postgres>,
+    guild: &str,
+    event: &EventReminder,
+    not_posted: NotPosted,
+) -> Result<bool, sqlx::Error> {
+    if !not_posted.matches(
+        ProofKind::EventReminder,
+        &event_reminder_claim_key(guild, &event.event_id, &event.starts_at),
+    ) {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await?;
+    lock_reminder_guild(&mut tx, guild).await?;
+    let released: bool = sqlx::query_scalar(
+        "WITH given_back AS (
+             DELETE FROM automation_audit_log
+              WHERE id = 'event:reminder:' || $1 || ':' || $2 || ':' || $3
+                AND action = 'rsvp.reminder_start'
+             RETURNING id, guild_id, target_key, created_at
+         ),
+         dropped_attempt AS (
+             DELETE FROM automation_audit_log d USING given_back g
+              WHERE d.id = 'event:reminder:' || $1 || ':' || $2
+                AND d.action = 'rsvp.reminder_attempt'
+                AND d.created_at = g.created_at
+                AND NOT EXISTS (
+                    SELECT 1 FROM automation_audit_log s
+                     WHERE s.guild_id = g.guild_id AND s.target_key = g.target_key
+                       AND s.action = 'rsvp.reminder_start'
+                       AND s.created_at = g.created_at
+                       AND s.id <> g.id
+                )
+         )
+         SELECT EXISTS (SELECT 1 FROM given_back)",
+    )
+    .bind(guild)
+    .bind(&event.event_id)
+    .bind(&event.starts_at)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(released)
 }

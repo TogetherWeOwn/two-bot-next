@@ -788,7 +788,7 @@ pub async fn list_unannounced(
 }
 
 /// The `claim_token` of a drawn giveaway whose winners post `post` comes next.
-fn announcement(draw_no: i32, post: usize) -> String {
+pub fn announcement(draw_no: i32, post: usize) -> String {
     format!("announce:{draw_no}:{post}")
 }
 
@@ -949,30 +949,6 @@ pub async fn finish_winners_post(
     .await?
     .rows_affected();
     Ok(finished == 1)
-}
-
-/// Discord certainly did not take winners post `post` from the claim made at
-/// `claimed_at`, so it may be sent at any later time. An earlier attempt that
-/// got no answer still counts, and so does a later one by another process, so
-/// this only clears a claim that is both the first and the latest.
-pub async fn release_winners_post(
-    pool: &Pool<Postgres>,
-    draw: &GiveawayDrawRow,
-    post: usize,
-    claimed_at: OffsetDateTime,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE giveaways SET claimed_at = NULL
-          WHERE guild_id = $1 AND id = $2 AND claim_token = $3
-            AND claimed_at = $4 AND updated_at = $4",
-    )
-    .bind(&draw.guild_id)
-    .bind(&draw.giveaway_id)
-    .bind(announcement(draw.draw_no, post))
-    .bind(claimed_at)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Bound active definitions and every list/ticker batch for one guild.
