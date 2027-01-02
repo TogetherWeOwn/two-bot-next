@@ -54,7 +54,10 @@ of every row. So use the source, or a copy of all of it.
    other one lacks.
 3. If you can only read the source, copy all of it into a new, empty database. Make a
    native PostgreSQL copy after the bot has stopped, for example with `pg_dump` and
-   `pg_restore`, or with a tool of your provider. Do not use `two-bot backup` for
+   `pg_restore`, or with a tool of your provider. Both `pg_dump` and `pg_restore`
+   must end with exit **0**; stop on any error even after rows load, because a partial
+   restore can omit triggers (such as the one that keeps opted-out members out of
+   `event_store`), foreign keys, or indexes. Do not use `two-bot backup` for
    this. Its archives leave out some tables. If the new server lacks the
    [roles](database-roles.md) of the source, create them there first. Delete the dump
    file afterwards.
@@ -128,7 +131,9 @@ to neither.
 - It takes the tables and sequences of the `public` schema from both databases.
   There is no list to maintain, so it also compares a table that no other part
   of this guide names.
-- It compares every column of every row by SHA-256. A sequence may be ahead of
+- It checks each table's columns, primary key, triggers (including enabled state),
+  constraints (such as foreign keys), and indexes (including validity), and
+  compares every column of every row by SHA-256. A sequence may be ahead of
   the source, but not behind.
 - stdout names rows by key only, or by all columns in a table without a key. IDs,
   numbers and dates are shown. Other values appear as the first 16 digits of their

@@ -219,6 +219,72 @@ async fn compare_needs_no_list_of_tables_and_sequences() -> TestResult {
     Ok(())
 }
 
+/// A copy missing a trigger, foreign key, or index must fail, and a descending
+/// sequence must be compared in the direction it runs.
+#[tokio::test]
+async fn compare_checks_triggers_constraints_indexes_and_descending_sequences() -> TestResult {
+    let (source, restored) = (guide_database().await, guide_database().await);
+    let setup = "CREATE FUNCTION touch_noop() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RETURN NEW; END; $$;
+                 CREATE TABLE trig_drop (id int PRIMARY KEY);
+                 CREATE TRIGGER trg_drop AFTER INSERT ON trig_drop
+                     FOR EACH ROW EXECUTE FUNCTION touch_noop();
+                 CREATE TABLE trig_disable (id int PRIMARY KEY);
+                 CREATE TRIGGER trg_disable AFTER INSERT ON trig_disable
+                     FOR EACH ROW EXECUTE FUNCTION touch_noop();
+                 CREATE TABLE fk_parent (id int PRIMARY KEY);
+                 CREATE TABLE fk_child (
+                     id int PRIMARY KEY,
+                     parent_id int,
+                     CONSTRAINT fk_child_parent FOREIGN KEY (parent_id) REFERENCES fk_parent(id)
+                 );
+                 CREATE TABLE idx_check (id int PRIMARY KEY, val int);
+                 CREATE INDEX idx_check_val ON idx_check (val);
+                 CREATE SEQUENCE desc_behind_seq AS bigint
+                     INCREMENT BY -1 MINVALUE -100 MAXVALUE -1 START -1;
+                 CREATE SEQUENCE desc_ahead_seq AS bigint
+                     INCREMENT BY -1 MINVALUE -100 MAXVALUE -1 START -1;";
+    for db in [&source, &restored] {
+        sqlx::raw_sql(setup).execute(db.pool()).await?;
+    }
+    assert_eq!(compare_command(&source, &restored).0, Some(0));
+
+    sqlx::raw_sql(
+        "SELECT setval('desc_behind_seq', -42);
+         SELECT setval('desc_ahead_seq', -10);",
+    )
+    .execute(source.pool())
+    .await?;
+    sqlx::raw_sql(
+        "DROP TRIGGER trg_drop ON trig_drop;
+         ALTER TABLE trig_disable DISABLE TRIGGER trg_disable;
+         ALTER TABLE fk_child DROP CONSTRAINT fk_child_parent;
+         DROP INDEX idx_check_val;
+         SELECT setval('desc_behind_seq', -10);
+         SELECT setval('desc_ahead_seq', -42);",
+    )
+    .execute(restored.pool())
+    .await?;
+
+    let (code, lines, _) = compare_command(&source, &restored);
+    let expected = [
+        "other constraints on table fk_child",
+        "other indexes on table idx_check",
+        "other triggers on table trig_disable",
+        "other triggers on table trig_drop",
+        "behind sequence desc_behind_seq: the source is at -42",
+    ];
+    let found: Vec<&str> = lines.lines().collect();
+    assert_eq!(
+        (code, found.as_slice()),
+        (Some(3), expected.as_slice()),
+        "{lines}"
+    );
+    source.close().await?;
+    restored.close().await?;
+    Ok(())
+}
+
 /// The restored database has no mark that the gateway ran on it. One that has it is named.
 #[tokio::test]
 async fn compare_expects_no_gateway_start_after_a_restore() -> TestResult {

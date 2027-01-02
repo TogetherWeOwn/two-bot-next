@@ -527,7 +527,8 @@ Before the gateway starts on the restored database:
      the roles following [Database roles](database-roles.md) and the logins following
      [Runbook](runbook.md).
 
-   After a native PostgreSQL restore, import an empty rollback file. Such a restore
+   After a native PostgreSQL restore (both `pg_dump` and `pg_restore` must end with
+   exit 0), import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
    import adds no rows, but it ends the proofs and the trust. Without it,
    `repeat-privacy` refuses to run. After `two-bot restore` you do not need it. Run it
