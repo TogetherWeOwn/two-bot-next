@@ -598,9 +598,11 @@ impl GatewaySessionStore {
 
     /// Moves the same session's committed sequence (and stamp) forward past
     /// dispatches the ordered writer applied without a commit. Records the
-    /// gateway start and keeps the saved resume URL without taking a funnel
-    /// table or privacy lock. Returns whether the row moved; an older or equal
-    /// sequence, another session or a cleared checkpoint writes nothing.
+    /// gateway start and keeps the saved resume URL (restoring it from
+    /// `session.resume_url` when valid under the resume policy) without taking
+    /// a funnel table or privacy lock. Returns whether the row moved; an older
+    /// or equal sequence, another session or a cleared checkpoint writes
+    /// nothing.
     pub async fn advance(&self, session: &GatewaySession) -> Result<bool, sqlx::Error> {
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
@@ -626,6 +628,7 @@ impl GatewaySessionStore {
             return Ok(false);
         }
         let mode = || SaveMode::Advance {
+            resume_url: self.resume_policy.normalize(&session.resume_url),
             updated_at_ms: session.updated_at_ms,
         };
         let save = CheckedSave::from_held(&held, &session.session_id, sequence);
