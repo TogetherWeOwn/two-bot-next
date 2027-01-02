@@ -174,11 +174,9 @@ fn open_to_members(guild: u64, bot: Option<&BotAccess>, channel: &Channel) -> bo
         .is_some_and(|p| p.contains(access))
 }
 
-fn lone_guest(room: &ObservedRoom, card: &Beacon) -> Option<u64> {
-    match room.occupants[..] {
-        [guest] if !room.unknown && guest != card.starter => Some(guest),
-        _ => None,
-    }
+fn guests_without_starter<'a>(room: &'a ObservedRoom, card: &Beacon) -> Option<&'a [u64]> {
+    (!room.unknown && !room.occupants.is_empty() && !room.occupants.contains(&card.starter))
+        .then_some(room.occupants.as_slice())
 }
 
 #[derive(Default)]
@@ -241,21 +239,27 @@ impl BeaconState {
             if !room.unknown || !room.occupants.is_empty() {
                 open.card.observe(&room.occupants, game, now);
             }
-            if lone_guest(room, &open.card).is_some_and(|guest| self.quiet.contains_key(&guest)) {
+            if guests_without_starter(room, &open.card)
+                .is_some_and(|guests| guests.iter().all(|guest| self.quiet.contains_key(guest)))
+            {
                 open.card.close(now);
             }
         }
     }
 
-    /// Members left alone under an open card that somebody else started.
+    /// Members left under an open card after its starter has left.
     pub fn lone_guests(&self) -> Vec<u64> {
         let open = self
             .cards
             .iter()
             .filter(|(_, open)| open.card.closed.is_none());
-        open.filter_map(|(channel, open)| lone_guest(self.rooms.get(channel)?, &open.card))
-            .filter(|guest| !self.quiet.contains_key(guest))
-            .collect()
+        open.filter_map(|(channel, open)| {
+            guests_without_starter(self.rooms.get(channel)?, &open.card)
+        })
+        .flatten()
+        .copied()
+        .filter(|guest| !self.quiet.contains_key(guest))
+        .collect()
     }
 
     pub fn candidate(&self, now: Duration, timing: Timing) -> Option<(u64, u64, Dwell)> {
@@ -482,5 +486,82 @@ mod tests {
         assert_eq!(state.game(3, &aliases).as_deref(), Some("Minecraft"));
         live.set_presence(3, MemberPresence::default());
         assert_eq!(state.game(3, &aliases), None);
+    }
+
+    #[test]
+    fn guests_without_starter_closes_only_when_every_remaining_guest_is_quiet() {
+        let time = Duration::from_secs;
+        let aliases = AliasTable::default();
+        let make_state = |occupants: Vec<u64>, unknown: bool, quiet: &[u64]| {
+            let mut state = BeaconState {
+                may_send: true,
+                live: Some(LiveGuild::new(1)),
+                ..BeaconState::default()
+            };
+            state.cards.insert(
+                2,
+                OpenCard {
+                    id: 4,
+                    message: MessageRef {
+                        channel_id: 5,
+                        message_id: 6,
+                    },
+                    card: Beacon::new(2, 3, "Starter".into(), time(0), 1),
+                    reconcile_after: time(30),
+                },
+            );
+            state.rooms.insert(
+                2,
+                ObservedRoom {
+                    occupants,
+                    starter: None,
+                    public: true,
+                    unknown,
+                    user_limit: None,
+                },
+            );
+            for &member in quiet {
+                state.quiet.insert(member, 2);
+            }
+            state
+        };
+
+        // Starter alone or with a quiet guest is ignored even if marked quiet directly.
+        let mut starter_only = make_state(vec![3], false, &[3]);
+        assert!(starter_only.lone_guests().is_empty());
+        starter_only.refresh(&aliases, time(1));
+        assert!(starter_only.cards[&2].card.closed.is_none());
+
+        let mut starter_and_quiet_guest = make_state(vec![3, 4], false, &[3, 4]);
+        assert!(starter_and_quiet_guest.lone_guests().is_empty());
+        starter_and_quiet_guest.refresh(&aliases, time(1));
+        assert!(starter_and_quiet_guest.cards[&2].card.closed.is_none());
+
+        // Incomplete room observation leaves the card open and skips lookup.
+        let mut unknown_one = make_state(vec![4], true, &[4]);
+        assert!(unknown_one.lone_guests().is_empty());
+        unknown_one.refresh(&aliases, time(1));
+        assert!(unknown_one.cards[&2].card.closed.is_none());
+
+        let mut unknown_two = make_state(vec![4, 5], true, &[4, 5]);
+        assert!(unknown_two.lone_guests().is_empty());
+        unknown_two.refresh(&aliases, time(1));
+        assert!(unknown_two.cards[&2].card.closed.is_none());
+
+        // Multiple remaining guests without the starter close only when all are quiet.
+        let mut mixed = make_state(vec![4, 5], false, &[4]);
+        assert_eq!(mixed.lone_guests(), [5]);
+        mixed.refresh(&aliases, time(1));
+        assert!(mixed.cards[&2].card.closed.is_none());
+
+        let mut none_quiet = make_state(vec![4, 5], false, &[]);
+        assert_eq!(none_quiet.lone_guests(), [4, 5]);
+        none_quiet.refresh(&aliases, time(1));
+        assert!(none_quiet.cards[&2].card.closed.is_none());
+
+        let mut all_quiet = make_state(vec![4, 5], false, &[4, 5]);
+        assert!(all_quiet.lone_guests().is_empty());
+        all_quiet.refresh(&aliases, time(1));
+        assert!(all_quiet.cards[&2].card.closed.is_some());
     }
 }
