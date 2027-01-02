@@ -1623,6 +1623,39 @@ fn bucket_route_key(request: &Request) -> String {
     format!("{} {path}", request.method().name())
 }
 
+tokio::task_local! {
+    static RECOVERED_READ_BLOCKS: std::cell::Cell<u64>;
+}
+
+async fn track_recovered_read_on<T, F>(
+    metrics: &two_bot_core::metrics::Metrics,
+    work: F,
+    recovered: impl FnOnce(&T) -> bool,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    RECOVERED_READ_BLOCKS
+        .scope(std::cell::Cell::new(0), async move {
+            let result = work.await;
+            if recovered(&result) {
+                let count = RECOVERED_READ_BLOCKS.with(std::cell::Cell::get);
+                if count > 0 {
+                    metrics.send_admission_read_waits_recovered(count);
+                }
+            }
+            result
+        })
+        .await
+}
+
+async fn track_recovered_read<T, F>(work: F, recovered: impl FnOnce(&T) -> bool) -> T
+where
+    F: Future<Output = T>,
+{
+    track_recovered_read_on(two_bot_core::metrics::global(), work, recovered).await
+}
+
 /// Count a refused claim under its route class. The result passes through
 /// unchanged: admission stays fail-closed and every retry path sees `Blocked`.
 fn attribute_blocked<T>(
@@ -1635,6 +1668,9 @@ fn attribute_blocked<T>(
     ) {
         two_bot_core::metrics::global()
             .send_admission_blocked(crate::executor_metrics::blocked_route_class(request));
+        let _ = RECOVERED_READ_BLOCKS.try_with(|blocked| {
+            blocked.set(blocked.get().saturating_add(1));
+        });
     }
     result
 }
@@ -2544,10 +2580,17 @@ impl ActionExecutor {
         lane: Option<bool>,
         policy: LanePolicy,
     ) -> Result<RawResponse, DiscordError> {
-        accept(
-            self.send_get_with_policy(request, lane, policy).await?,
-            accepted,
-        )
+        let fetch = async {
+            accept(
+                self.send_get_with_policy(request, lane, policy).await?,
+                accepted,
+            )
+        };
+        if matches!(policy, LanePolicy::BootWindow | LanePolicy::ServerLookup) {
+            track_recovered_read(fetch, Result::is_ok).await
+        } else {
+            fetch.await
+        }
     }
 
     pub(crate) async fn call_mutation_with_policy<T: Send>(
@@ -3327,53 +3370,59 @@ impl ActionExecutor {
         backfill_wait: bool,
         lane_deadline: Option<Instant>,
     ) -> Result<(RawResponse, String), DiscordError> {
-        let mut attempt: u32 = 0;
-        let mut admitted_retry = false;
-        loop {
-            let request = Request::from_route(&route);
-            if admitted_retry {
-                self.admit_retry(&request, Some(false)).await?;
-            } else {
-                self.admit(&request, Some(false)).await?;
-            }
-            admitted_retry = false;
-            let observed_at = two_bot_core::now_iso();
-            let deadline = lane_deadline.filter(|_| attempt == 0);
-            let (res, info) = match self.send_read_by(&request, deadline).await {
-                Ok(r) => r,
-                Err(detail) => {
-                    if attempt >= MAX_HTTP_TRIES - 1
-                        || deadline.is_some_and(|end| {
-                            Instant::now() >= end || detail.is_admission_blocked()
-                        })
-                    {
-                        return Err(detail);
+        track_recovered_read(
+            async move {
+                let mut attempt: u32 = 0;
+                let mut admitted_retry = false;
+                loop {
+                    let request = Request::from_route(&route);
+                    if admitted_retry {
+                        self.admit_retry(&request, Some(false)).await?;
+                    } else {
+                        self.admit(&request, Some(false)).await?;
                     }
-                    tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
-                    attempt += 1;
-                    continue;
-                }
-            };
-            match res.status {
-                429 if attempt < MAX_HTTP_TRIES - 1 => {
-                    if !info.global {
-                        let wait_ms = if backfill_wait {
-                            res.retry_after_wait_ms_unclamped()
-                        } else {
-                            res.retry_after_wait_ms()
-                        };
-                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    admitted_retry = false;
+                    let observed_at = two_bot_core::now_iso();
+                    let deadline = lane_deadline.filter(|_| attempt == 0);
+                    let (res, info) = match self.send_read_by(&request, deadline).await {
+                        Ok(r) => r,
+                        Err(detail) => {
+                            if attempt >= MAX_HTTP_TRIES - 1
+                                || deadline.is_some_and(|end| {
+                                    Instant::now() >= end || detail.is_admission_blocked()
+                                })
+                            {
+                                return Err(detail);
+                            }
+                            tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
+                            attempt += 1;
+                            continue;
+                        }
+                    };
+                    match res.status {
+                        429 if attempt < MAX_HTTP_TRIES - 1 => {
+                            if !info.global {
+                                let wait_ms = if backfill_wait {
+                                    res.retry_after_wait_ms_unclamped()
+                                } else {
+                                    res.retry_after_wait_ms()
+                                };
+                                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                            }
+                            admitted_retry = true;
+                            attempt += 1;
+                        }
+                        500..=599 if attempt < MAX_HTTP_TRIES - 1 => {
+                            tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
+                            attempt += 1;
+                        }
+                        _ => return Ok((res, observed_at)),
                     }
-                    admitted_retry = true;
-                    attempt += 1;
                 }
-                500..=599 if attempt < MAX_HTTP_TRIES - 1 => {
-                    tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
-                    attempt += 1;
-                }
-                _ => return Ok((res, observed_at)),
-            }
-        }
+            },
+            |result| matches!(result, Ok((res, _)) if (200..=299).contains(&res.status)),
+        )
+        .await
     }
 
     /// Announcement RSVP's single paced lookup: only 404 means absent. Unlike
@@ -3613,7 +3662,11 @@ impl ActionExecutor {
         let route = raw_get_route(path).map_err(DiscordError::Rejected)?;
         let request = Request::from_route(&route);
         self.admit(&request, Some(false)).await?;
-        let (res, info) = self.send_read_by(&request, lane_deadline).await?;
+        let (res, info) = track_recovered_read(
+            self.send_read_by(&request, lane_deadline),
+            |result| matches!(result, Ok((res, _)) if (200..=299).contains(&res.status)),
+        )
+        .await?;
         Ok(job_json(&res)?.map(|data| (data, info.started_at)))
     }
 
@@ -6227,6 +6280,50 @@ mod tests {
         let _ = two_bot_testsupport::rustls_provider().install_default();
         let token = "fixture-boot-wait-token";
         ActionExecutor::with_admission(token.to_owned(), None, never_send_admission(token)).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_read_tracks_only_actual_blocked_attempts_that_succeed() {
+        let metrics = two_bot_core::metrics::Metrics::default();
+        let request = Request::from_route(&raw_get_route("/guilds/2222/scheduled-events").unwrap());
+        let read_total = || {
+            metrics
+                .render(None)
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("two_bot_send_admission_read_waits_recovered_total ")
+                })
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+
+        // Two real Blocked refusals followed by a 2xx response count as 2 recovered waits.
+        let ok: Result<(), AdmissionError> = track_recovered_read_on(
+            &metrics,
+            async {
+                let _ = attribute_blocked::<()>(&request, Err(AdmissionError::Blocked));
+                let _ = attribute_blocked::<()>(&request, Err(AdmissionError::Blocked));
+                Ok(())
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert!(ok.is_ok());
+        assert_eq!(read_total(), 2);
+
+        // A read that ends in error does not credit its blocked attempts.
+        let err: Result<(), AdmissionError> = track_recovered_read_on(
+            &metrics,
+            async {
+                let _ = attribute_blocked::<()>(&request, Err(AdmissionError::Blocked));
+                Err(AdmissionError::Blocked)
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(read_total(), 2);
     }
 
     #[tokio::test(start_paused = true)]

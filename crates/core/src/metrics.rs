@@ -959,6 +959,7 @@ struct Values {
     containment_store_errors: [u64; CONTAINMENT_STORE_OPS.len()],
     send_admissions: [u64; SEND_ADMISSION_OUTCOMES.len()],
     send_admission_blocked: [u64; SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()],
+    send_admission_read_waits_recovered: u64,
     prefix_trigger_refused: [u64; PREFIX_TRIGGER_REFUSED_REASONS.len()],
     dispatch_drops: [u64; DISPATCH_LANES.len()],
     raid_dropped_joins: [u64; JOIN_QUEUE_DROP_REASONS.len()],
@@ -2020,6 +2021,19 @@ impl Metrics {
         *counter = counter.saturating_add(1);
     }
 
+    /// Refused send-admission attempts absorbed by a background read that
+    /// waited for the lane and then succeeded. Label-free; same unit as
+    /// `two_bot_send_admissions_total{outcome="blocked"}`.
+    pub fn send_admission_read_waits_recovered(&self, count: u64) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.send_admission_read_waits_recovered = values
+            .send_admission_read_waits_recovered
+            .saturating_add(count);
+    }
+
     /// One verdict-refused prefix trigger (TOG-19932). Call once on the
     /// refusal arm only: the automod verdict refused the create before any
     /// trigger lookup. Unmatched content (no trigger) never calls this.
@@ -3014,6 +3028,18 @@ impl Metrics {
             )
             .unwrap();
         }
+        header(
+            &mut out,
+            "two_bot_send_admission_read_waits_recovered_total",
+            "counter",
+            "Blocked admission attempts absorbed by background reads that waited and succeeded.",
+        );
+        writeln!(
+            out,
+            "two_bot_send_admission_read_waits_recovered_total {}",
+            values.send_admission_read_waits_recovered
+        )
+        .unwrap();
         header(
             &mut out,
             "two_bot_gateway_prefix_trigger_refused_total",
@@ -4128,6 +4154,26 @@ mod tests {
                 .count(),
             SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()
         );
+    }
+
+    #[test]
+    fn read_waits_recovered_counter_is_label_free_and_saturates() {
+        let metrics = Metrics::default();
+        let empty = metrics.render(None);
+        assert!(
+            empty.contains("# TYPE two_bot_send_admission_read_waits_recovered_total counter\n")
+        );
+        assert!(empty.contains("two_bot_send_admission_read_waits_recovered_total 0\n"));
+        metrics.send_admission_read_waits_recovered(2);
+        metrics.send_admission_read_waits_recovered(3);
+        let text = metrics.render(None);
+        assert!(text.contains("two_bot_send_admission_read_waits_recovered_total 5\n"));
+        assert!(!text.contains("two_bot_send_admission_read_waits_recovered_total{"));
+        metrics.send_admission_read_waits_recovered(u64::MAX);
+        assert!(metrics.render(None).contains(&format!(
+            "two_bot_send_admission_read_waits_recovered_total {}\n",
+            u64::MAX
+        )));
     }
 
     #[test]

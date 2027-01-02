@@ -263,6 +263,56 @@ test("send admission blocked needs three consecutive windows with new refusals",
   assert.equal(ev([`two_bot_send_admissions_total{outcome="blocked"} 0`], state).state.sendBlockedStreak, 0);
 });
 
+test("send admission blocked ignores waited background reads that succeed while admissions progress", () => {
+  const sample = (admitted: number, blocked: number, recovered: number) => [
+    `two_bot_send_admissions_total{outcome="admitted"} ${admitted}`,
+    `two_bot_send_admissions_total{outcome="blocked"} ${blocked}`,
+    `two_bot_send_admission_read_waits_recovered_total ${recovered}`,
+  ];
+  let state = ev(sample(10, 0, 0)).state;
+  for (const [admitted, blocked, recovered] of [
+    [11, 2, 2],
+    [12, 5, 5],
+    [13, 6, 6],
+  ] as const) {
+    const r = ev(sample(admitted, blocked, recovered), state);
+    assert.deepEqual(r.firing, []);
+    assert.equal(r.state.sendBlockedStreak, 0);
+    state = r.state;
+  }
+});
+
+test("send admission blocked still fires for a held lane or unrecovered member-facing refusals", () => {
+  const sample = (admitted: number, blocked: number, recovered: number) => [
+    `two_bot_send_admissions_total{outcome="admitted"} ${admitted}`,
+    `two_bot_send_admissions_total{outcome="blocked"} ${blocked}`,
+    `two_bot_send_admission_read_waits_recovered_total ${recovered}`,
+  ];
+  // Lane stays held: only reads hit it (recovered stays 0) and admitted stays flat.
+  let held = ev(sample(10, 0, 0)).state;
+  for (const [blocked, expected] of [[2, []], [4, []], [6, ["send_admission_blocked"]]] as const) {
+    const r = ev(sample(10, blocked, 0), held);
+    assert.deepEqual(r.firing, expected);
+    held = r.state;
+  }
+  // Member-facing or unretried refusal (#3512): admissions and recovered reads grow,
+  // yet one refusal per window is not accounted for by recovered background reads.
+  let unrecovered = ev(sample(10, 0, 0)).state;
+  for (const [admitted, blocked, recovered, expected] of [
+    [12, 3, 2, []],
+    [14, 6, 4, []],
+    [16, 9, 6, ["send_admission_blocked"]],
+  ] as const) {
+    const r = ev(sample(admitted, blocked, recovered), unrecovered);
+    assert.deepEqual(r.firing, expected);
+    unrecovered = r.state;
+  }
+  // Process restart resets the streak cleanly.
+  const reset = ev(sample(1, 0, 0), unrecovered);
+  assert.deepEqual(reset.firing, []);
+  assert.equal(reset.state.sendBlockedStreak, 0);
+});
+
 test("voice failures fire on the lifecycle-drill failure exposition, silent on healthy", () => {
   const failing = [
     `two_bot_voice_operations_total{op="create",outcome="success"} 42`,
