@@ -708,8 +708,8 @@ async fn a_reply_keeps_its_place_among_the_calls_that_wait_for_a_lookup() {
         wait_for(&mock, LIST).await;
         tokio::join!(
             answer_button(&rest),
-            rest.fetch_ticket_channel("4444"),
-            rest.fetch_ticket_channel("4444"),
+            rest.fetch_ticket_channel("4444", two_bot_discord::LanePolicy::FailFast),
+            rest.fetch_ticket_channel("4444", two_bot_discord::LanePolicy::FailFast),
         )
     };
     let (_, (answered, first, second)) = tokio::join!(membership.servers(), calls);
