@@ -892,3 +892,80 @@ async fn foreign_guild_rows_are_dropped_without_displacing_local_ones() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn foreign_guild_activity_touches_are_refused_without_leaking() {
+    with_fixture(|pool| async move {
+        use two_bot_core::analytics_family::AnalyticsCategory;
+        use two_bot_core::gateway_funnel::ActivityTouch;
+
+        let foreign = GUILD_NUMBER + 1;
+        let member = MEMBER.parse().unwrap();
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let touch = |guild_id, at_ms| ActivityTouch {
+            guild_id,
+            member_id: member,
+            at: two_bot_core::format_iso_millis(at_ms),
+            family: AnalyticsCategory::Activity,
+        };
+        let mixed = |at_ms| FunnelBatch {
+            activity: vec![touch(foreign, at_ms), touch(GUILD_NUMBER, at_ms)],
+            ..Default::default()
+        };
+        let members = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM members")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        // Grouped funnel-commit path (SQL trigger enforces guild boundary).
+        let at_ms = now_ms();
+        let grouped = store
+            .commit_dispatch(&session("sentinel-foreign-touch", 1, at_ms), mixed(at_ms))
+            .await;
+        assert!(
+            matches!(
+                grouped,
+                Err(sqlx::Error::Database(ref err)) if err.code().as_deref() == Some("22023")
+            ),
+            "grouped foreign activity touch must fail with 22023: {grouped:?}"
+        );
+        assert_eq!(members().await, 0);
+        assert!(store.load().await.unwrap().is_none());
+
+        // Direct capture-transaction path refuses foreign activity touches too.
+        let direct = store
+            .commit_dispatch_with_capture(
+                &session("sentinel-foreign-touch", 2, at_ms),
+                mixed(at_ms),
+                None,
+                Some(GatewayCapture::default()),
+            )
+            .await;
+        assert!(
+            matches!(direct, Err(sqlx::Error::InvalidArgument(_))),
+            "direct foreign activity touch must fail with InvalidArgument: {direct:?}"
+        );
+        assert_eq!(members().await, 0);
+        assert!(store.load().await.unwrap().is_none());
+
+        // A clean home-guild batch still commits afterwards.
+        let local = FunnelBatch {
+            activity: vec![touch(GUILD_NUMBER, at_ms)],
+            ..Default::default()
+        };
+        store
+            .commit_dispatch(&session("sentinel-foreign-touch", 3, at_ms), local)
+            .await
+            .unwrap();
+        let saved: Vec<(String, String)> =
+            sqlx::query_as("SELECT guild_id, member_id FROM members")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(saved, vec![(GUILD.to_owned(), MEMBER.to_owned())]);
+        assert_eq!(store.load().await.unwrap().unwrap().sequence, 3);
+    })
+    .await;
+}
