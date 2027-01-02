@@ -11,6 +11,8 @@ use sqlx::{Connection, PgConnection, PgPool};
 use two_bot_core::backup::dump::{dump, restore};
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::GatewaySession;
+use two_bot_core::self_roles::event_order_for_event_id;
+use two_bot_core::{PanelMode, RoleOperation, SettledOutcome};
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
 use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
@@ -23,6 +25,7 @@ use two_bot_cutover::retention::{
 use two_bot_cutover::retention_unqueued::tables_by_server;
 use two_bot_cutover::rollback_delta::export_delta;
 use two_bot_cutover::rollback_import::{apply_import, parse_import};
+use two_bot_cutover::self_role_store::{AuditEffects, SelfRoleAudit, SelfRoleStore};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1773000000000000001";
@@ -2068,6 +2071,221 @@ async fn capture_comparison_scans_once_for_two_hundred_servers() {
     let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
     assert_eq!(repeated.unwrap().servers, 1);
     assert_eq!(queue(&restored).await, [OTHER_GUILD]);
+    previous.close().await;
+    restored.close().await;
+}
+
+fn waiting_reaction(event_id: &str, member: &str, panel_id: &str) -> SelfRoleAudit {
+    SelfRoleAudit {
+        event_id: event_id.to_owned(),
+        event_order: Some(event_order_for_event_id(event_id, 1_700_000_000_000)),
+        guild_id: GUILD.to_owned(),
+        panel_id: panel_id.to_owned(),
+        member_id: member.to_owned(),
+        source_id: "100000000000000001".to_owned(),
+        option_key: Some("opt".to_owned()),
+        role_id: Some("200000000000000001".to_owned()),
+        source: PanelMode::Reaction,
+        operation: RoleOperation::Add,
+        outcome: SettledOutcome::Rejected,
+        code: None,
+        reason: None,
+        effects: AuditEffects::default(),
+        desired_role_ids: vec![],
+        pre_mutation_role_ids: vec![],
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_reaction_of_a_deleted_member_is_erased_after_restore() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    let member = DELETED.member;
+    previous.joins(GUILD, member).await;
+    let store = SelfRoleStore::new(previous.pool().clone());
+    let plain = waiting_reaction("reaction:gateway:sess:1", member, "panel-a");
+    let exclusive = waiting_reaction("reaction:gateway:sess:2", member, "panel-b");
+    store
+        .enqueue_reaction(&plain, 0, false, false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .enqueue_reaction(&exclusive, 0, true, false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    previous.checkpoint("0").await;
+    let archive = Archive::of(&previous).await;
+
+    sqlx::query("UPDATE self_role_audit SET outcome = 'rejected', processing_expires_at = NULL WHERE guild_id = $1 AND member_id = $2")
+        .bind(GUILD)
+        .bind(member)
+        .execute(previous.pool())
+        .await
+        .unwrap();
+    previous.does(member, AsksForDeletion).await;
+    previous.does(member, IsDeleted).await;
+    restored.bring_back(&archive).await;
+
+    let audit_count = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM self_role_audit WHERE guild_id = $1 AND member_id = $2",
+        )
+        .bind(GUILD)
+        .bind(member)
+        .fetch_one(restored.pool())
+        .await
+        .unwrap()
+    };
+    assert_eq!(audit_count().await, 2);
+
+    // Live erasure must still refuse unclaimed waiting reactions.
+    assert!(erase_member(restored.pool(), GUILD, member, EXECUTE)
+        .await
+        .is_err());
+    assert_eq!(audit_count().await, 2);
+
+    let dry = repeat_after_restore(&restored.db, &previous.db, ErasureMode::DryRun)
+        .await
+        .unwrap();
+    assert_eq!(
+        dry,
+        Repeated {
+            deletions: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(audit_count().await, 2);
+
+    let done = repeat_after_restore(&restored.db, &previous.db, EXECUTE)
+        .await
+        .unwrap();
+    assert_eq!(
+        done,
+        Repeated {
+            deletions: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(audit_count().await, 0);
+    assert!(restored.joined(GUILD, member).await.is_empty());
+
+    let again = repeat_after_restore(&restored.db, &previous.db, EXECUTE)
+        .await
+        .unwrap();
+    assert_eq!(again, Repeated::default());
+
+    previous.close().await;
+    restored.close().await;
+}
+
+#[tokio::test]
+async fn a_claimed_or_modified_reaction_still_blocks_repeat_privacy() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    let member = DELETED.member;
+    let event_id = "reaction:gateway:sess:1";
+    previous.joins(GUILD, member).await;
+    let store = SelfRoleStore::new(previous.pool().clone());
+    let waiting = waiting_reaction(event_id, member, "panel-a");
+    store
+        .enqueue_reaction(&waiting, 0, false, false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    previous.checkpoint("0").await;
+    let archive = Archive::of(&previous).await;
+
+    sqlx::query("UPDATE self_role_audit SET outcome = 'rejected', processing_expires_at = NULL WHERE event_id = $1")
+        .bind(event_id)
+        .execute(previous.pool())
+        .await
+        .unwrap();
+    previous.does(member, AsksForDeletion).await;
+    previous.does(member, IsDeleted).await;
+    restored.bring_back(&archive).await;
+
+    for (change, restore_sql) in [
+        (
+            "UPDATE self_role_audit SET claim_generation = 1 WHERE event_id = $1",
+            "UPDATE self_role_audit SET claim_generation = 0 WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET claim_token = 'tok' WHERE event_id = $1",
+            "UPDATE self_role_audit SET claim_token = NULL WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET intent_initialized = TRUE WHERE event_id = $1",
+            "UPDATE self_role_audit SET intent_initialized = FALSE WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET exchange_pending = TRUE WHERE event_id = $1",
+            "UPDATE self_role_audit SET exchange_pending = FALSE WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET compensating = TRUE WHERE event_id = $1",
+            "UPDATE self_role_audit SET compensating = FALSE WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET added_role_ids = '[\"101\"]' WHERE event_id = $1",
+            "UPDATE self_role_audit SET added_role_ids = '[]' WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET unresolved_added_role_ids = '[\"101\"]' WHERE event_id = $1",
+            "UPDATE self_role_audit SET unresolved_added_role_ids = '[]' WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET code = 'other' WHERE event_id = $1",
+            "UPDATE self_role_audit SET code = NULL WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET repair_complete = TRUE WHERE event_id = $1",
+            "UPDATE self_role_audit SET repair_complete = FALSE WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET repair_expires_at = now() WHERE event_id = $1",
+            "UPDATE self_role_audit SET repair_expires_at = NULL WHERE event_id = $1",
+        ),
+        (
+            "UPDATE self_role_audit SET source = 'button' WHERE event_id = $1",
+            "UPDATE self_role_audit SET source = 'reaction' WHERE event_id = $1",
+        ),
+        (
+            "INSERT INTO self_role_exchanges (event_id, origin_generation, role_id, adding, compensating) VALUES ($1, 1, '101', TRUE, FALSE)",
+            "DELETE FROM self_role_exchanges WHERE event_id = $1",
+        ),
+        (
+            "INSERT INTO self_role_exchange_baselines (event_id, legacy_pending) VALUES ($1, TRUE)",
+            "DELETE FROM self_role_exchange_baselines WHERE event_id = $1",
+        ),
+        (
+            "INSERT INTO self_role_panel_claims (guild_id, member_id, panel_id, claim_token, claim_generation, processing_expires_at, latest_event_id) VALUES ('1773000000000000001', '123456789012345605', 'panel-a', 'tok', 1, '2000-01-01T00:00:00Z', $1)",
+            "DELETE FROM self_role_panel_claims WHERE latest_event_id = $1",
+        ),
+    ] {
+        sqlx::query(change)
+            .bind(event_id)
+            .execute(restored.pool())
+            .await
+            .unwrap();
+        let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert!(
+            matches!(result, Err(RepeatError::Unconfirmed(1))),
+            "{change}: {result:?}"
+        );
+        assert_eq!(restored.joined(GUILD, member).await.len(), 1, "{change}");
+        sqlx::query(restore_sql)
+            .bind(event_id)
+            .execute(restored.pool())
+            .await
+            .unwrap();
+    }
+
+    let done = repeat_after_restore(&restored.db, &previous.db, EXECUTE)
+        .await
+        .unwrap();
+    assert_eq!(done.deletions, 1);
+    assert!(restored.joined(GUILD, member).await.is_empty());
+
     previous.close().await;
     restored.close().await;
 }
