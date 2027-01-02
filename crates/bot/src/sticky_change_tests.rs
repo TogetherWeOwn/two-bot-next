@@ -10,7 +10,6 @@ use super::{
     STICKY_STORE_FAILURE_REPLY,
 };
 use std::time::Duration;
-use tokio::task::JoinSet;
 
 /// The database waits before it touches the row. Meanwhile a repost gets the send lane.
 const SLOW_WRITE: &str = "PERFORM pg_sleep(0.6)";
@@ -80,6 +79,14 @@ async fn no_post_during(command: &str, slow: bool, another_process: bool) {
             "unexpected {outcome:?} during {command}, {another_process}: {texts:?}"
         );
     }
+    let failed_store = world.rest.requests().iter().any(|request| {
+        request.method == "PATCH"
+            && String::from_utf8_lossy(&request.body).contains(STICKY_STORE_FAILURE_REPLY)
+    });
+    assert!(
+        !failed_store,
+        "sticky change failed unexpectedly: {command}, {slow}, {another_process}"
+    );
     if command == "sticky" {
         world.wait_for(&["chat", "new rules"]).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -92,16 +99,14 @@ async fn no_post_during(command: &str, slow: bool, another_process: bool) {
 
 #[tokio::test]
 async fn no_post_leaves_between_the_first_answer_and_the_write() {
-    let mut stories = JoinSet::new();
+    // Run sequentially so the eight isolated databases do not contend with each
+    // other and push `begin_change` over the 1 s `STICKY_LANE_STEP` timeout.
     for command in ["sticky", "sticky-remove"] {
         for slow in [false, true] {
             for another_process in [false, true] {
-                stories.spawn(no_post_during(command, slow, another_process));
+                no_post_during(command, slow, another_process).await;
             }
         }
-    }
-    while let Some(ended) = stories.join_next().await {
-        ended.unwrap();
     }
 }
 
