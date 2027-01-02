@@ -166,22 +166,48 @@ fn job_gates_and_fences_match_their_source() {
                 "{job}: allowlist gone"
             ),
             names => {
-                for name in names.split(" or ") {
-                    let capability = LiveCapability::ALL.into_iter().find(|c| c.as_str() == name);
-                    let capability =
-                        capability.unwrap_or_else(|| panic!("{job}: unknown fence {name}"));
+                let listed: Vec<_> = names
+                    .split(" or ")
+                    .map(|name| {
+                        LiveCapability::ALL
+                            .into_iter()
+                            .find(|c| c.as_str() == name)
+                            .unwrap_or_else(|| panic!("{job}: unknown fence {name}"))
+                    })
+                    .collect();
+                for &capability in &listed {
+                    let name = capability.as_str();
                     let applied = files[0].contains(&format!(".{name}"))
                         || source.contains(&format!("LiveCapability::{capability:?}"));
                     assert!(fenced && applied, "{job}: {name} fence gone");
-                    assert!(
-                        !live().permitted(capability) || row[3].starts_with("env decides"),
-                        "{job}: {name} is live-cleared now"
-                    );
-                    if matches!(name, "automations" | "announcements") {
-                        let twin = format!("TWO_{}", name.to_uppercase());
-                        assert!(gates.contains(&twin), "{job}: {name} fence needs {twin}");
+                    let twin = match name {
+                        "automations" => Some("TWO_AUTOMATIONS"),
+                        "announcements" => Some("TWO_ANNOUNCEMENTS"),
+                        "lfg_pilot" => Some("TWO_LFG_PILOT_CHANNEL_ID"),
+                        _ => None,
+                    };
+                    if let Some(twin) = twin {
+                        assert!(
+                            gates.iter().any(|g| g == twin),
+                            "{job}: {name} fence needs {twin}"
+                        );
                     }
                 }
+                for capability in LiveCapability::ALL {
+                    let name = capability.as_str();
+                    let applied = files[0].contains(&format!(".{name}"))
+                        || files[0].contains(&format!("LiveCapability::{capability:?}"));
+                    assert!(
+                        !applied || listed.contains(&capability),
+                        "{job}: {name} fence is missing from the matrix"
+                    );
+                }
+                let any_live = listed.iter().any(|&c| live().permitted(c));
+                assert_eq!(
+                    row[3].starts_with("env decides"),
+                    any_live,
+                    "{job}: live clearance column disagrees with live capabilities"
+                );
             }
         }
     }
