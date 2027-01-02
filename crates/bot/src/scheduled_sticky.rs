@@ -28,7 +28,7 @@ use crate::{
 /// The longest cooldown that one tick waits for.
 const MAX_WAIT_MS: i64 = DEFAULT_DEBOUNCE_SECONDS as i64 * 1000;
 /// A claim that comes later than this in the tick is rolled back. The supervisor cancels
-/// the tick after 120 s, and a post that is cancelled leaves its sticky locked.
+/// the tick after 120 s, and a post that is cancelled on its way leaves its sticky locked.
 const LAST_CLAIM: Duration = Duration::from_secs(90);
 /// The audit reason that stops further tries until the next scheduled message.
 const REFUSED: &str = "scheduled_repost_refused";
