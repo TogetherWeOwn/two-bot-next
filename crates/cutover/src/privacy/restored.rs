@@ -381,6 +381,16 @@ impl Servers {
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
             .await?;
+        let known_ids: Vec<String> = if left.iter().any(|(_, earlier)| earlier.is_some()) {
+            sqlx::query_scalar(
+                "SELECT to_jsonb(q) ->> 'removal_id' FROM retention_guild_purge_queue q
+                 WHERE to_jsonb(q) ->> 'removal_id' IS NOT NULL",
+            )
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            Vec::new()
+        };
         let enqueued_at = |guild: &String| self.queued.get(guild).copied().unwrap_or(now);
         for (guild, earlier) in &left {
             if let Some(since) = earlier {
@@ -394,7 +404,7 @@ impl Servers {
                 .bind(since)
                 .fetch_one(&mut *tx)
                 .await?;
-                let late = late_and_uncounted(&self.db, id, *since).await?;
+                let late = late_and_uncounted(&self.db, id, *since, &known_ids).await?;
                 sqlx::query(
                     "UPDATE retention_guild_purge_queue
                      SET guild_id = CASE WHEN $2 THEN 'returned:late:' ELSE 'returned:in-time:' END
@@ -438,6 +448,7 @@ async fn late_and_uncounted(
     previous: &CutoverDb,
     id: Option<String>,
     since: OffsetDateTime,
+    known_ids: &[String],
 ) -> Result<bool, sqlx::Error> {
     let has_checks: bool = sqlx::query_scalar(
         "SELECT to_regclass(format('%I.retention_purge_checks', current_schema())) IS NOT NULL",
@@ -450,7 +461,8 @@ async fn late_and_uncounted(
         "SELECT NULL AS id, NULL::timestamptz AS due_at, FALSE AS overdue_alerted WHERE FALSE"
     };
     // A return refused by the queue can survive only in the checks. Prefer an
-    // exact ID match even when another server was removed at the same instant.
+    // exact ID match even when another server was removed at the same instant,
+    // and never borrow a marker whose removal ID belongs to a different row here.
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "WITH returns AS (
              SELECT id, overdue_alerted IS NOT TRUE AND
@@ -459,13 +471,15 @@ async fn late_and_uncounted(
              FROM ({checks}) AS checks
              FULL JOIN (SELECT to_jsonb(queue) ->> 'removal_id' AS id, guild_id, enqueued_at
                         FROM retention_guild_purge_queue AS queue) AS queue USING (id)
-             WHERE id = $1 OR enqueued_at = $2
+             WHERE id = $1
+                OR (enqueued_at = $2 AND (id IS NULL OR NOT (id = ANY($3))))
          )
          SELECT COALESCE(bool_or(late) FILTER (WHERE id = $1), bool_or(late), FALSE)
          FROM returns"
     )))
     .bind(id)
     .bind(since)
+    .bind(known_ids)
     .fetch_one(previous.pool())
     .await
 }
