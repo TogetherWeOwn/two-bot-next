@@ -363,7 +363,10 @@ enum AttemptPolicy {
     /// See [`ActionExecutor::sending_if`].
     If(Wanted),
     /// See [`ActionExecutor::sending_if_async`].
-    IfAsync(LaneStep<bool>),
+    IfAsync {
+        start_by: Option<Instant>,
+        wanted: LaneStep<bool>,
+    },
     /// The replay is a single idempotent role PUT. Even an uncertain result
     /// ends this attempt. A future replay checks membership before granting.
     ReplayGrant,
@@ -1046,7 +1049,18 @@ impl HyperTransport {
                 two_bot_core::send_admission::AdmissionError::Blocked,
                 "start_by",
             )),
-            AttemptPolicy::IfAsync(LaneStep(wanted)) if !wanted().await => Some((
+            AttemptPolicy::IfAsync { start_by, .. }
+                if start_by.is_some_and(|at| Instant::now() >= at) =>
+            {
+                Some((
+                    two_bot_core::send_admission::AdmissionError::Blocked,
+                    "start_by",
+                ))
+            }
+            AttemptPolicy::IfAsync {
+                wanted: LaneStep(wanted),
+                ..
+            } if !wanted().await => Some((
                 two_bot_core::send_admission::AdmissionError::StaleClaim,
                 "not_wanted",
             )),
@@ -2189,19 +2203,22 @@ impl ActionExecutor {
     }
 
     fn attempt_policy(&self, admission: CallbackAdmission) -> AttemptPolicy {
-        match (&self.wanted, admission, self.start_by) {
-            (Some(wanted), _, _) => AttemptPolicy::If(wanted.clone()),
-            (None, CallbackAdmission::StartBy(end), Some(start_by)) => {
-                AttemptPolicy::StartBy(end.min(start_by))
-            }
-            (None, CallbackAdmission::StartBy(end), None) | (None, _, Some(end)) => {
-                AttemptPolicy::StartBy(end)
-            }
-            (None, CallbackAdmission::RecoverReady, None) => self
-                .send_if_async
-                .clone()
-                .map_or(AttemptPolicy::RecoverReady, AttemptPolicy::IfAsync),
+        let start_by = match (admission, self.start_by) {
+            (CallbackAdmission::StartBy(end), Some(start_by)) => Some(end.min(start_by)),
+            (CallbackAdmission::StartBy(end), None)
+            | (CallbackAdmission::RecoverReady, Some(end)) => Some(end),
+            (CallbackAdmission::RecoverReady, None) => None,
+        };
+        if let Some(wanted) = &self.wanted {
+            return AttemptPolicy::If(wanted.clone());
         }
+        if let Some(wanted) = &self.send_if_async {
+            return AttemptPolicy::IfAsync {
+                start_by,
+                wanted: wanted.clone(),
+            };
+        }
+        start_by.map_or(AttemptPolicy::RecoverReady, AttemptPolicy::StartBy)
     }
 
     #[inline(never)]
