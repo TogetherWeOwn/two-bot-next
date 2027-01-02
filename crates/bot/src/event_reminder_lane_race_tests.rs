@@ -10,9 +10,7 @@ use std::sync::{
 
 use serde_json::json;
 use two_bot_core::{
-    event_reminder_store::{
-        begin_event_reminder_delivery, due_event_reminders, give_back_event_reminder, EventReminder,
-    },
+    event_reminder_store::{begin_event_reminder_delivery, due_event_reminders, EventReminder},
     rsvp::{RsvpRecord, RsvpStatus},
     rsvp_store::put_rsvp,
     scheduled_events::{EventStatus, ScheduledEvent},
@@ -21,6 +19,7 @@ use two_bot_core::{
     },
     website_store::replace_events,
 };
+use two_bot_discord::repost::{give_back_event_reminder, NotPosted};
 use two_bot_testsupport::TestDatabase;
 
 use super::*;
@@ -174,6 +173,36 @@ impl SendAdmission for TakeLaneBeforePost {
     }
 }
 
+/// A real proof for `event`: the send lane refuses before reaching Discord.
+async fn refused_reminder(pool: &PgPool, event: &EventReminder) -> NotPosted {
+    crate::gateway::ensure_crypto_provider();
+    let lane = PgSendAdmission::new(pool.clone(), FIXTURE_BOT).expect("send lane");
+    let nowhere = Some("http://127.0.0.1:9".to_owned());
+    let nonce = format!(
+        "r-{:x}",
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos()
+            & u128::from(u64::MAX)
+    );
+    ActionExecutor::with_admission(FIXTURE_BOT.to_owned(), nowhere, Arc::new(lane))
+        .expect("governed executor")
+        .sending_if(|| false)
+        .post_event_reminder(
+            CHANNEL,
+            "text",
+            &nonce,
+            GUILD,
+            &event.event_id,
+            &event.starts_at,
+        )
+        .await
+        .expect_err("refused post")
+        .not_posted
+        .expect("send-lane refusal proof")
+}
+
 /// A claim given back leaves nothing behind when it wrote the retained fact,
 /// and leaves the retained fact alone when an earlier start shares it (even at
 /// the exact same millisecond).
@@ -187,9 +216,10 @@ async fn a_claim_given_back_can_be_claimed_again_and_an_earlier_start_cannot() {
         assert!(begin_event_reminder_delivery(pool, GUILD, &first, T0)
             .await
             .expect("claim first start"));
-        give_back_event_reminder(pool, GUILD, &first)
+        let proof = refused_reminder(pool, &first).await;
+        assert!(give_back_event_reminder(pool, GUILD, &first, proof)
             .await
-            .expect("give back first start");
+            .expect("give back first start"));
         assert_eq!(
             (
                 count_actions(pool, "rsvp.reminder_attempt").await,
@@ -208,9 +238,10 @@ async fn a_claim_given_back_can_be_claimed_again_and_an_earlier_start_cannot() {
     assert!(begin_event_reminder_delivery(pool, GUILD, &same_ms, T0)
         .await
         .expect("claim second start at same timestamp"));
-    give_back_event_reminder(pool, GUILD, &same_ms)
+    let proof = refused_reminder(pool, &same_ms).await;
+    assert!(give_back_event_reminder(pool, GUILD, &same_ms, proof)
         .await
-        .expect("give back second start at same timestamp");
+        .expect("give back second start at same timestamp"));
     assert_eq!(
         (
             count_actions(pool, "rsvp.reminder_attempt").await,
@@ -225,9 +256,15 @@ async fn a_claim_given_back_can_be_claimed_again_and_an_earlier_start_cannot() {
     assert!(begin_event_reminder_delivery(pool, GUILD, &later, T0 + 1)
         .await
         .expect("claim third start"));
-    give_back_event_reminder(pool, GUILD, &later)
+    let wrong_proof = refused_reminder(pool, &first).await;
+    assert!(!give_back_event_reminder(pool, GUILD, &later, wrong_proof)
         .await
-        .expect("give back third start");
+        .expect("mismatched proof rejected"));
+    assert_eq!(count_actions(pool, "rsvp.reminder_start").await, 2);
+    let proof = refused_reminder(pool, &later).await;
+    assert!(give_back_event_reminder(pool, GUILD, &later, proof)
+        .await
+        .expect("give back third start"));
     assert_eq!(
         (
             count_actions(pool, "rsvp.reminder_attempt").await,

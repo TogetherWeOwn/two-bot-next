@@ -34,7 +34,7 @@ use two_bot_core::{
 };
 use two_bot_discord::{
     executor::{ActionExecutor, DiscordError},
-    repost::{hold_scheduled, retry_scheduled, FailedPost, NotPosted},
+    repost::{give_back_event_reminder, hold_scheduled, retry_scheduled, FailedPost, NotPosted},
 };
 
 use crate::{
@@ -418,7 +418,6 @@ async fn remind_event_attendees(
 ) -> Result<(), ErrorClass> {
     use two_bot_core::event_reminder_store::{
         begin_event_reminder_delivery_if, delete_passed_reminder_starts, due_event_reminders_among,
-        give_back_event_reminder,
     };
 
     let due = due_event_reminders_among(pool, guild, clock(), Some(ready))
@@ -465,7 +464,14 @@ async fn remind_event_attendees(
                 let answer = newest.clone();
                 let sent = rest
                     .sending_if(move || !has_started() && answer.allows_the_reminder())
-                    .post_message_confirmed(&event.channel_id, &content, &random_nonce())
+                    .post_event_reminder(
+                        &event.channel_id,
+                        &content,
+                        &random_nonce(),
+                        guild,
+                        &event.event_id,
+                        &event.starts_at,
+                    )
                     .await;
                 if sent.is_ok() || !newest.was_missing().await {
                     break sent;
@@ -473,28 +479,31 @@ async fn remind_event_attendees(
             };
             match sent {
                 Ok(_) => ("posted", None),
-                Err(error) if error.is_admission_blocked() && !newest.has_the_event() => {
+                Err(failed) if failed.not_posted.is_some() && !newest.has_the_event() => {
                     ("failed", Some("event_cancelled_or_moved"))
                 }
-                Err(error) if error.is_admission_blocked() && has_started() => {
+                Err(failed) if failed.not_posted.is_some() && has_started() => {
                     ("failed", Some("reminder_window_closed"))
                 }
-                Err(error) if error.is_admission_blocked() => {
+                Err(FailedPost {
+                    not_posted: Some(not_posted),
+                    ..
+                }) => {
                     tracing::warn!(
                         "event reminder refused by the send lane; the attempt is given back"
                     );
-                    give_back_event_reminder(pool, guild, &event)
+                    give_back_event_reminder(pool, guild, &event, not_posted)
                         .await
                         .map_err(reminder_database)?;
                     continue;
                 }
-                Err(error) => (
-                    if error.proves_no_effect() {
+                Err(failed) => (
+                    if failed.error.proves_no_effect() {
                         "failed"
                     } else {
                         "delivery_uncertain"
                     },
-                    Some(discord_error_name(&error)),
+                    Some(discord_error_name(&failed.error)),
                 ),
             }
         } else {

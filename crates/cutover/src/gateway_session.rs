@@ -18,7 +18,9 @@ use two_bot_core::gateway_funnel::{FunnelBatch, SnapshotWrite};
 use two_bot_core::gateway_session::{
     BootDirective, DispatchAction, GatewaySession, ResumePolicy, SESSION_MAX_AGE_MS,
 };
-use two_bot_core::onboarding_store::{record_unconfirmed, MarkedWelcome, MemberStayRecord};
+use two_bot_core::onboarding_store::{
+    record_unconfirmed, MarkedWelcome, MemberStayRecord, ONBOARDING_SENDING_PREFIX as SENDING,
+};
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::voice::SavedRooms;
 use two_bot_core::voice_visits::LastRows;
@@ -84,10 +86,6 @@ struct Stretch {
     after_event: i64,
 }
 
-/// Opens the payload of a job whose message is on its way to Discord. Every
-/// version treats a payload with this key as interrupted and never runs it.
-const SENDING: &str = r#"{"interrupted_interaction":"send","#;
-
 /// Record that the message of a running job is about to leave. False when the
 /// job was deleted with its member: send nothing.
 pub async fn mark_onboarding_send(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
@@ -100,19 +98,6 @@ pub async fn mark_onboarding_send(pool: &PgPool, id: i64) -> Result<bool, sqlx::
     .execute(pool)
     .await?;
     Ok(marked.rows_affected() == 1)
-}
-
-/// Take the mark back after proof that Discord did not act on the message.
-pub async fn unmark_onboarding_send(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE gateway_onboarding_jobs SET payload = '{' || substr(payload, length($2) + 1)
-         WHERE id = $1 AND state = 'running' AND starts_with(payload, $2)",
-    )
-    .bind(id)
-    .bind(SENDING)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// What the database knows about the member of a queued welcome or goodbye.

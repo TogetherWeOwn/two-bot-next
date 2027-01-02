@@ -38,7 +38,7 @@ use two_bot_core::{
 
 use crate::{
     own_messages::{rest_after, Found, Look, OwnCard},
-    ActionExecutor, CloseRefreshEdit, DiscordError,
+    repost, ActionExecutor, CloseRefreshEdit, DiscordError,
 };
 
 #[path = "giveaway_list.rs"]
@@ -1378,20 +1378,25 @@ impl GiveawayRuntime {
             };
             let sent = self
                 .executor
-                .post_message_with_nonce(&row.channel_id, post, &post_nonce(draw, index))
+                .post_giveaway_winners(
+                    &row.channel_id,
+                    post,
+                    &post_nonce(draw, index),
+                    draw,
+                    index,
+                    claimed_at,
+                )
                 .await;
-            if let Err(error) = sent {
+            if let Err(failed) = sent {
                 tracing::warn!(
                     guild_id = row.guild_id.as_str(),
                     giveaway_id = row.id.as_str(),
-                    cause = error.cause(),
+                    cause = failed.error.cause(),
                     "giveaway announce post failed; details withheld"
                 );
-                if error.proves_no_effect()
-                    || error.is_admission_blocked()
-                    || error.is_admission_storage()
-                {
-                    store::release_winners_post(&self.pool, draw, index, claimed_at).await?;
+                if let Some(not_posted) = failed.not_posted {
+                    repost::release_winners_post(&self.pool, draw, index, claimed_at, not_posted)
+                        .await?;
                 }
                 return Ok(false);
             }
