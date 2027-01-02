@@ -147,7 +147,7 @@ jobs:
           set -euo pipefail
           python3 scripts/live_ledger.py "$RUNNER_TEMP/plan/production-migrate-manifest.json" "$RUNNER_TEMP"
           # --known: the version from before each deploy marked its own. Remove this line after the next deploy.
-          scripts/shared-check live-base --worker two-bot-next-production \
+          python3 scripts/live_base_check.py --worker two-bot-next-production \
             --known d079dc2a-b659-43bc-a4ee-4b4934f34dbc=17741dc0b51c4163811f27f8d2cc01fa9af60c50 \
             --pg "crates/cutover/migrations/=$RUNNER_TEMP/cutover.json" \
             --pg "crates/store/migrations/=$RUNNER_TEMP/store.json" \

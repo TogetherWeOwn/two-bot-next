@@ -341,8 +341,8 @@ migration and the end of the deploy.
 A deploy can ship several merges, so
 `live_check` runs the same check again before anything migrates. There it asks
 Cloudflare which commit serves, takes the applied and pending migrations from the
-plan of this run, and runs them in a throwaway PostgreSQL
-([how it works](https://github.com/TogetherWeOwn/mausbot-tools/tree/main/checks/live-base)).
+plan of this run, and checks the pending migrations against the serving commit
+with `scripts/live_base_check.py`.
 
 When it stops the deploy because the serving code still uses a dropped name, postpone
 the drop in the pending migration. Update its `sha256` and `justification` in
