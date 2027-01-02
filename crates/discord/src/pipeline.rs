@@ -1116,12 +1116,14 @@ impl<
     /// still use a retired chain or put a pre-gap start back afterwards.
     fn drop_sessions_for_guild(&self, guild_id: Snowflake) {
         self.reset_voice_occupancy(Some(guild_id), None);
-        #[expect(
-            clippy::expect_used,
-            reason = "voice sessions critical section only invalidates a guild"
-        )]
-        let mut sessions = self.handlers.voice_sessions.lock().expect("voice lock");
-        sessions.invalidate_guild(guild_id);
+        {
+            #[expect(
+                clippy::expect_used,
+                reason = "voice sessions critical section only invalidates a guild"
+            )]
+            let mut sessions = self.handlers.voice_sessions.lock().expect("voice lock");
+            sessions.invalidate_guild(guild_id);
+        }
         #[expect(
             clippy::expect_used,
             reason = "chains critical section only retains non-matching guilds"
@@ -1233,23 +1235,27 @@ impl<
                 // resume, READY after a fresh session.
                 if matches!(event, Event::Ready(_)) {
                     // A resumed session delivered everything since the checkpoint; a new one did not.
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "saved voice rooms critical section only clears the map"
-                    )]
-                    let mut saved = self.saved_voice_rooms.lock().expect("saved voice rooms");
-                    saved.clear();
+                    {
+                        #[expect(
+                            clippy::expect_used,
+                            reason = "saved voice rooms critical section only clears the map"
+                        )]
+                        let mut saved = self.saved_voice_rooms.lock().expect("saved voice rooms");
+                        saved.clear();
+                    }
                     self.voice_sessions()
                         .ready(two_bot_core::parse_iso_millis(observed_at));
                 } else {
                     self.voice_sessions().resume();
                 }
-                #[expect(
-                    clippy::expect_used,
-                    reason = "chains critical section only clears the map"
-                )]
-                let mut chains = self.voice_chains.inner.lock().expect("chains lock");
-                chains.clear();
+                {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "chains critical section only clears the map"
+                    )]
+                    let mut chains = self.voice_chains.inner.lock().expect("chains lock");
+                    chains.clear();
+                }
                 self.reset_voice_occupancy(None, None);
                 self.cache.update(event);
             }
@@ -1260,12 +1266,14 @@ impl<
                 )]
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 // The snapshot says who is in a room of this guild now.
-                #[expect(
-                    clippy::expect_used,
-                    reason = "saved voice rooms critical section only retains other guilds"
-                )]
-                let mut saved = self.saved_voice_rooms.lock().expect("saved voice rooms");
-                saved.retain(|(guild, _), _| *guild != gc.id().get());
+                {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "saved voice rooms critical section only retains other guilds"
+                    )]
+                    let mut saved = self.saved_voice_rooms.lock().expect("saved voice rooms");
+                    saved.retain(|(guild, _), _| *guild != gc.id().get());
+                }
                 match gc.as_ref() {
                     twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
                         let gid = guild.id.get();

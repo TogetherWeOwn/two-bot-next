@@ -9946,6 +9946,7 @@ impl<H: RoomWrites> StallShared<H> {
         let guild = worker.live.guild_id;
         let (urgent, deferred) = worker.queue.pending_counts(guild);
         let oldest_enqueued_at = worker.queue.oldest_pending_at(guild);
+        let halted = worker.halted();
         #[expect(
             clippy::expect_used,
             reason = "stall snapshot critical section only replaces StallState"
@@ -9956,7 +9957,7 @@ impl<H: RoomWrites> StallShared<H> {
             urgent,
             deferred,
             oldest_enqueued_at,
-            halted: worker.halted(),
+            halted,
             creators_generation: worker.creators_generation,
             creators_merged_ms: worker.creators_merged_ms,
         };
@@ -15643,12 +15644,14 @@ impl ResponderAdmission {
         interaction: &Interaction,
         received: tokio::time::Instant,
     ) {
-        #[expect(
-            clippy::expect_used,
-            reason = "last refusal critical section only updates an Instant"
-        )]
-        let mut last = self.last_refused.lock().expect("last refusal lock");
-        last.lobby = Some(tokio::time::Instant::now());
+        {
+            #[expect(
+                clippy::expect_used,
+                reason = "last refusal critical section only updates an Instant"
+            )]
+            let mut last = self.last_refused.lock().expect("last refusal lock");
+            last.lobby = Some(tokio::time::Instant::now());
+        }
         let Ok(waiting) = Arc::clone(&self.lobby_refused).try_acquire_owned() else {
             self.drop_refused(interaction, "lobby_dropped");
             return;

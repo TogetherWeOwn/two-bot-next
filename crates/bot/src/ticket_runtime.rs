@@ -1660,12 +1660,14 @@ impl TicketRuntime {
     /// (`status_changed`) or it is gone (`missing_row`). Exactly one line per
     /// shed entry; the row's forward handling (if any) is unaffected.
     fn shed_open_retry(&self, ticket_id: &str, reason: &'static str) {
-        #[expect(
-            clippy::expect_used,
-            reason = "ticket open retry critical section only removes a key"
-        )]
-        let mut retries = self.open_retries.lock().expect("ticket open retry set");
-        retries.remove(ticket_id);
+        {
+            #[expect(
+                clippy::expect_used,
+                reason = "ticket open retry critical section only removes a key"
+            )]
+            let mut retries = self.open_retries.lock().expect("ticket open retry set");
+            retries.remove(ticket_id);
+        }
         tracing::info!(
             ticket_id = %ticket_id,
             retryable = false,
