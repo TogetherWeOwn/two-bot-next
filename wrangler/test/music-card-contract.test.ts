@@ -77,7 +77,9 @@ function fixture(t: TestContext) {
   // A day ahead of workerd, so no alarm fires before wake() asks for it.
   const clock = { now: Date.now() + 24 * 60 * MINUTE };
   const channel: Message[] = [], delayed: Message[] = [], deleted: string[] = [];
-  const creates: ("ambiguous" | "created")[] = [];
+  const creates: ("ambiguous" | "timeout" | "created")[] = [];
+  const pending: (() => void)[] = [];
+  t.after(() => pending.splice(0).forEach((release) => release()));
   const seen = { creates: 0, passes: 0 };
   let minted = 0n;
   const mint = () => String((BigInt(clock.now - 1_420_070_400_000) << 22n) + ++minted);
@@ -95,7 +97,19 @@ function fixture(t: TestContext) {
       const outcome = creates.shift();
       assert.ok(outcome, "an unexpected create reached Discord");
       (outcome === "created" ? channel : delayed).push(card);
-      return outcome === "created" ? Response.json(card) : new Response(null, { status: 503 });
+      if (outcome === "created") return Response.json(card);
+      if (outcome === "timeout") {
+        // Leave the request unanswered so sendCard's AbortSignal.timeout fires inside workerd.
+        return new Promise<Response>((resolve) => {
+          const release = () => resolve(new Response(null, { status: 504 }));
+          if (request.signal.aborted) release();
+          else {
+            pending.push(release);
+            request.signal.addEventListener("abort", release, { once: true });
+          }
+        });
+      }
+      return new Response(null, { status: 503 });
     }
     if (path === "/users/@me") return Response.json({ id: BOT });
     if (path === `/guilds/${GUILD}`) return Response.json({ owner_id: STRANGER, roles: [{ id: GUILD, permissions: READABLE }] });
@@ -160,16 +174,21 @@ function fixture(t: TestContext) {
     restart: (pool: string) => mf.setOptions(options(pool)) };
 }
 
-for (const off of [false, true]) {
-  test(`creates that land after two readable passes and a later success are still deleted, ${off
-    ? "with music since turned off" : "beside the next session's live card"}`, { timeout: 60_000 }, async (t) => {
+const FAILURE_STATUS = { ambiguous: 503, timeout: 502 } as const;
+for (const { off, failures, label } of [
+  { off: false, failures: ["ambiguous", "ambiguous"] as const, label: "beside the next session's live card" },
+  { off: true, failures: ["ambiguous", "ambiguous"] as const, label: "with music since turned off" },
+  { off: false, failures: ["timeout", "timeout"] as const, label: "when they time out" },
+]) {
+  test(`creates that land after two readable passes and a later success are still deleted, ${label}`,
+    { timeout: 60_000 }, async (t) => {
     const run = fixture(t);
     const { clock, channel, delayed, deleted, creates, seen, message, publish, start, cards, until } = run;
     const first = await start(), marker = first.cardMarker;
-    creates.push("ambiguous", "ambiguous", "created");
-    assert.equal(await publish(first), 503);
+    creates.push(...failures, "created");
+    assert.equal(await publish(first), FAILURE_STATUS[failures[0]]);
     clock.now += 20_000;
-    assert.equal(await publish(first), 503);
+    assert.equal(await publish(first), FAILURE_STATUS[failures[1]]);
     clock.now += 20_000;
     assert.equal(await publish(first), 204);
     const published = channel[0]!.id;
