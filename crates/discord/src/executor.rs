@@ -612,6 +612,24 @@ impl RawResponse {
         })
     }
 
+    /// Isolate Discord's old-message edit limit (code 30046) from the
+    /// token-wide admission hold. Global limits, non-edit routes, and any
+    /// uncoded or malformed 429 body still hold the whole token strictly.
+    fn cooldown_for_429_with_scope(
+        &self,
+        is_message_edit: bool,
+        global_rate_limited: bool,
+    ) -> Option<two_bot_core::send_admission::SendCooldown> {
+        if is_message_edit && !global_rate_limited && is_old_message_edit_limit_response(self) {
+            tracing::debug!(
+                code = DISCORD_CODE_OLD_MESSAGE_EDIT_LIMIT,
+                "isolated old-message edit 429 from token-wide send admission"
+            );
+            return None;
+        }
+        self.cooldown_for_429()
+    }
+
     /// Body `retry_after` (seconds) when present and finite — wins over the
     /// header per legacy `kick.ts`.
     #[must_use]
@@ -1201,6 +1219,7 @@ impl HyperTransport {
             accounting: Some(accounting),
             complete_on_receipt,
             replay_grant,
+            is_message_edit: is_message_edit_request(request),
             status,
             retry_after_header,
             permit,
@@ -1369,6 +1388,7 @@ pub struct PendingHeaders<'a> {
     accounting: Option<crate::ratelimit_guard::ResponseAccounting<'a>>,
     complete_on_receipt: bool,
     replay_grant: bool,
+    is_message_edit: bool,
     status: u16,
     retry_after_header: Option<String>,
     permit: Option<AdmissionPermit>,
@@ -1454,9 +1474,9 @@ impl PendingHeaders<'_> {
         let (value, kind) = classify(&res).into_parts();
         let outcome = match kind {
             VerdictKind::Sent if (200..300).contains(&res.status) => LaneOutcome::Sent,
-            VerdictKind::Refused if res.status == 429 => {
-                LaneOutcome::Refused(res.cooldown_for_429())
-            }
+            VerdictKind::Refused if res.status == 429 => LaneOutcome::Refused(
+                res.cooldown_for_429_with_scope(self.is_message_edit, global_rate_limited),
+            ),
             VerdictKind::Refused if is_definitive_rejection(res.status) => {
                 LaneOutcome::Refused(None)
             }
@@ -5762,6 +5782,10 @@ pub fn is_definitive_rejection(status: u16) -> bool {
 /// bare 404 — proves the message is gone and settles a close-repair retry.
 const DISCORD_CODE_UNKNOWN_MESSAGE: i64 = 10008;
 
+/// Discord JSON error code for hitting the rate limit on editing messages
+/// older than one hour. Scoped to old-message edits rather than the bot token.
+const DISCORD_CODE_OLD_MESSAGE_EDIT_LIMIT: i64 = 30046;
+
 /// Discord JSON error code for an unknown webhook, such as the token of an interaction
 /// that was not acknowledged in time.
 const DISCORD_CODE_UNKNOWN_WEBHOOK: i64 = 10015;
@@ -5779,6 +5803,32 @@ fn json_code(res: &RawResponse) -> Option<i64> {
 /// absence, so the repair stays retryable. Never copies the remote body.
 fn is_unknown_message_response(res: &RawResponse) -> bool {
     is_not_found_with(res, DISCORD_CODE_UNKNOWN_MESSAGE)
+}
+
+/// True only for a 429 whose JSON body carries integer code
+/// [`DISCORD_CODE_OLD_MESSAGE_EDIT_LIMIT`]. Uncoded, non-numeric, or unreadable
+/// bodies fail closed to a token-wide hold.
+fn is_old_message_edit_limit_response(res: &RawResponse) -> bool {
+    res.status == 429 && json_code(res) == Some(DISCORD_CODE_OLD_MESSAGE_EDIT_LIMIT)
+}
+
+fn is_message_edit_request(request: &Request) -> bool {
+    if request.method() != Method::Patch {
+        return false;
+    }
+    let path = request.path().split('?').next().unwrap_or(request.path());
+    let mut parts = path.trim_start_matches('/').split('/');
+    matches!(
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next()
+        ),
+        (Some("channels"), Some(channel), Some("messages"), Some(message), None)
+            if !channel.is_empty() && !message.is_empty()
+    )
 }
 
 fn is_not_found_with(res: &RawResponse, code: i64) -> bool {
@@ -6633,6 +6683,91 @@ mod tests {
             body: br#"{"code": 10008}"#.to_vec(),
         };
         assert!(!is_unknown_message_response(&wrong_status));
+    }
+
+    #[test]
+    fn old_message_edit_429_isolation_requires_edit_code_30046_and_non_global() {
+        use twilight_http::request::RequestBuilder;
+        use two_bot_core::send_admission::SendCooldown;
+
+        let edit = RequestBuilder::raw(Method::Patch, "channels/4444/messages/5001".to_owned())
+            .build()
+            .unwrap();
+        let edit_leading_slash = RequestBuilder::raw(
+            Method::Patch,
+            "/channels/4444/messages/5001?wait=true".to_owned(),
+        )
+        .build()
+        .unwrap();
+        assert!(is_message_edit_request(&edit));
+        assert!(is_message_edit_request(&edit_leading_slash));
+
+        for (method, path) in [
+            (Method::Post, "channels/4444/messages"),
+            (Method::Delete, "channels/4444/messages/5001"),
+            (Method::Patch, "channels/4444"),
+            (Method::Patch, "channels/4444/messages/5001/threads"),
+            (Method::Patch, "channels//messages/5001"),
+            (Method::Patch, "webhooks/1/tok/messages/@original"),
+        ] {
+            let req = RequestBuilder::raw(method, path.to_owned())
+                .build()
+                .unwrap();
+            assert!(!is_message_edit_request(&req), "{method:?} {path}");
+        }
+
+        let coded = RawResponse {
+            status: 429,
+            validated_retry_after_header: None,
+            retry_after_header: Some("4.6".to_owned()),
+            body: br#"{"code": 30046, "message": "old", "retry_after": 4.6}"#.to_vec(),
+        };
+        assert_eq!(coded.cooldown_for_429_with_scope(true, false), None);
+        assert_eq!(
+            coded.cooldown_for_429_with_scope(false, false),
+            Some(SendCooldown::FiniteMs(4_600))
+        );
+        assert_eq!(
+            coded.cooldown_for_429_with_scope(true, true),
+            Some(SendCooldown::FiniteMs(4_600))
+        );
+
+        let untimed_coded = RawResponse {
+            status: 429,
+            validated_retry_after_header: None,
+            retry_after_header: None,
+            body: br#"{"code": 30046, "message": "old"}"#.to_vec(),
+        };
+        assert_eq!(untimed_coded.cooldown_for_429_with_scope(true, false), None);
+        assert_eq!(
+            untimed_coded.cooldown_for_429_with_scope(true, true),
+            Some(SendCooldown::Indefinite)
+        );
+        assert_eq!(
+            untimed_coded.cooldown_for_429_with_scope(false, false),
+            Some(SendCooldown::Indefinite)
+        );
+
+        for body in [
+            br#"{"code": "30046", "retry_after": 4.6}"#.as_slice(),
+            br#"{"code": 10008, "retry_after": 4.6}"#,
+            br#"{"retry_after": 4.6}"#,
+            b"not json",
+            b"",
+        ] {
+            let res = RawResponse {
+                status: 429,
+                validated_retry_after_header: None,
+                retry_after_header: Some("4.6".to_owned()),
+                body: body.to_vec(),
+            };
+            assert_eq!(
+                res.cooldown_for_429_with_scope(true, false),
+                Some(SendCooldown::FiniteMs(4_600)),
+                "body must fail closed: {}",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 
     #[test]

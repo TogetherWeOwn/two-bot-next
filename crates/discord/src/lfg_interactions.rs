@@ -100,6 +100,10 @@ pub const LFG_MAX_WAITING: usize = 8;
 pub const LFG_EXPIRY_GRACE: time::Duration = time::Duration::minutes(15);
 pub const LFG_ORPHAN_AGE: time::Duration = time::Duration::minutes(5);
 pub const LFG_SWEEP_MAX_ROWS: usize = 20;
+/// Maximum Discord message edits attempted per sweep tick so a backlog of old
+/// posts spreads its edits across ticks instead of bursting into the
+/// old-message edit rate limit (Discord code 30046).
+pub const LFG_SWEEP_MAX_EDITS: usize = 2;
 /// Maximum sweep repair attempts when Discord keeps refusing an edit with 403
 /// before settling the pending flag until the post changes again.
 pub const LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS: i32 = 6;
@@ -805,6 +809,7 @@ impl LfgInteractions {
             }
         }
         let mut processed = 0;
+        let mut edits_left = LFG_SWEEP_MAX_EDITS;
         let mut looks = HashMap::new();
         for post in &candidates {
             let channel = post.channel_id.as_str();
@@ -824,7 +829,15 @@ impl LfgInteractions {
                 .get(channel)
                 .and_then(|look| look.get(post.id.as_str()));
             match self
-                .sweep_lifecycle_row(executor, guild_id, now, batch_started, post, look)
+                .sweep_lifecycle_row(
+                    executor,
+                    guild_id,
+                    now,
+                    batch_started,
+                    post,
+                    look,
+                    &mut edits_left,
+                )
                 .await
             {
                 Ok(true) => processed += 1,
@@ -912,6 +925,7 @@ impl LfgInteractions {
     }
 
     /// `look` is what the search says about the message of a lost post.
+    #[allow(clippy::too_many_arguments)]
     async fn sweep_lifecycle_row(
         &self,
         executor: &ActionExecutor,
@@ -920,6 +934,7 @@ impl LfgInteractions {
         batch_started: std::time::Instant,
         candidate: &Candidate,
         look: Option<&Look>,
+        edits_left: &mut usize,
     ) -> Result<bool, LfgError> {
         let id = candidate.id.as_str();
         if candidate.lost {
@@ -982,7 +997,12 @@ impl LfgInteractions {
                     );
                 }
             }
-            return self.repair_message(executor, guild_id, &post, now).await;
+            if *edits_left == 0 {
+                return Ok(false);
+            }
+            return self
+                .repair_message(executor, guild_id, &post, now, edits_left)
+                .await;
         }
         let expired = time::OffsetDateTime::parse(
             &post.starts_at,
@@ -1006,9 +1026,19 @@ impl LfgInteractions {
                 return Ok(false);
             }
         } else if !candidate.lost {
-            return self.repair_message(executor, guild_id, &post, now).await;
+            if *edits_left == 0 {
+                return Ok(false);
+            }
+            return self
+                .repair_message(executor, guild_id, &post, now, edits_left)
+                .await;
         }
-        self.refresh_swept(executor, guild_id, id, row_now).await?;
+        if post.message_id.is_some() && *edits_left == 0 {
+            guard.commit().await?;
+            return Ok(false);
+        }
+        self.refresh_swept(executor, guild_id, id, row_now, edits_left)
+            .await?;
         guard.commit().await?;
         Ok(true)
     }
@@ -1026,6 +1056,7 @@ impl LfgInteractions {
         guild_id: &str,
         post: &LfgPost,
         now: time::OffsetDateTime,
+        edits_left: &mut usize,
     ) -> Result<bool, LfgError> {
         // Freeing seats can arm a refresh after the scan. Check pending state
         // and backoff under the runtime lock before editing.
@@ -1045,6 +1076,7 @@ impl LfgInteractions {
         let roles = store::list_lfg_roles(&self.pool, &post.id).await?;
         let signups = store::list_lfg_signups(&self.pool, &post.id).await?;
         let payload = message_payload(post, &roles, &signups);
+        *edits_left = edits_left.saturating_sub(1);
         match executor
             .edit_message_for_close_refresh(
                 &post.channel_id,
@@ -1085,6 +1117,9 @@ impl LfgInteractions {
                 Ok(true)
             }
             CloseRefreshEdit::Retryable(error) => {
+                if matches!(error, DiscordError::RateLimited) {
+                    *edits_left = 0;
+                }
                 match repair_failure_action(attempts, &error) {
                     RepairFailureAction::Stop { attempts } => {
                         store::clear_lfg_close_refresh(&self.pool, guild_id, &post.id).await?;
@@ -1124,6 +1159,7 @@ impl LfgInteractions {
         guild_id: &str,
         id: &str,
         now: time::OffsetDateTime,
+        edits_left: &mut usize,
     ) -> Result<(), LfgError> {
         let Some(post) = store::get_lfg(&self.pool, guild_id, id).await? else {
             return Ok(());
@@ -1137,6 +1173,7 @@ impl LfgInteractions {
         let roles = store::list_lfg_roles(&self.pool, id).await?;
         let signups = store::list_lfg_signups(&self.pool, id).await?;
         let payload = message_payload(&post, &roles, &signups);
+        *edits_left = edits_left.saturating_sub(1);
         match executor
             .edit_message_for_close_refresh(
                 &post.channel_id,
@@ -1164,6 +1201,9 @@ impl LfgInteractions {
                 Ok(())
             }
             CloseRefreshEdit::Retryable(error) => {
+                if matches!(error, DiscordError::RateLimited) {
+                    *edits_left = 0;
+                }
                 if post.status == LfgStatus::Open {
                     store::arm_open_lfg_refresh(&self.pool, guild_id, id).await?;
                 }
