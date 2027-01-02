@@ -148,8 +148,11 @@ If somebody starts a second bot by hand, it depends on Discord what happens:
   bot's unsaved messages can take another minute. It requires both bots to restart within
   the recovery window for their respective checkpoints and Discord to accept the resume.
 
-While both go on, the older bot has its position in a second row of `gateway_sessions`, with a
-`shard_id` of 1000000 or a multiple. That row has the same columns as the other one. A running
+While both go on — and also with one bot alone after Discord refuses to resume at a start — the
+older position stays in a second row of `gateway_sessions`, with a `shard_id` of 1000000 or a
+multiple. For the next 15 minutes, a restart waits until the last save is 15 seconds old (measured:
+13.2 seconds instead of 0.4). During that wait, `/health` stays 200, `/readyz` returns 503, and no
+message is lost. That row has the same columns as the other one. A running
 bot of this version removes it 15 minutes after the older bot saved last, or after the second bot
 started if that was later. If both bots end, or an older version runs, the row stays until this
 version runs again. An erasure, a restore and an import stop both bots. After an erasure no start

@@ -512,6 +512,15 @@ Before the gateway starts on the restored database:
    the migrations, `repeat-privacy` can stop with an error before it has repeated
    everything. If it did, apply them and run it again.
 
+   Two `staging-migrate` refusals exit with status `2` and change nothing:
+   - With `--target production`, it refuses any database older than migration `0502`
+     (tested on disposable databases: `0502`, `0504`, `0507`, `0508`, and `0513` pass;
+     `0482` and `0499` are refused). For a pre-`0502` production backup, run the
+     migration path that brings it to `0502` or later on a disposable database first,
+     then verify with `staging-migrate --target production`.
+   - On a new database server, it refuses until the database roles and both migration
+     logins exist. Create them first following [Database roles](database-roles.md).
+
    After a native PostgreSQL restore, import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
    import adds no rows, but it ends the proofs and the trust. Without it,

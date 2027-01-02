@@ -560,7 +560,15 @@ test (`acceptance_every_unmeasurable_spec_has_a_pinned_disposition`): pin
 ## Reconcile giveaway draws before starting the gateway
 
 Keep both databases offline to users and stop all writers. Keep the previous
-database available. A draw can change long after its original announcement.
+database available. If writes overlapped the replay (for example, a deletion
+finished after the replay read the source, leaving an erased member in a draw):
+
+1. Freeze both databases. Run `repeat-privacy` and the authorized erasures again
+   **before** importing receipts, until a run finds nothing. Then reconcile
+   every round.
+2. If receipts were already imported, keep the evidence and start again from a
+   clean copy made before the import.
+3. If evidence is missing, stay offline. A draw can change long after its original announcement.
 The export omits **all** draws, including new rounds. Import rejects older
 files that contain draws. Regenerate the export with the current tool.
 
