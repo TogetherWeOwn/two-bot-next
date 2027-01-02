@@ -75,6 +75,16 @@ impl Fixture {
         Self::open(self.db, script, |_| build_pipeline(vec![], None)).await
     }
 
+    async fn restart_with_runtime(
+        self,
+        script: Vec<Message>,
+        runtime: impl FnOnce(&PgPool) -> Option<Arc<crate::command_runtime::CommandRuntime>>,
+    ) -> Self {
+        assert!(self.runner.is_finished(), "one runner at a time");
+        self.peer.abort();
+        Self::open_with_runtime(self.db, script, |_| build_pipeline(vec![], None), runtime).await
+    }
+
     async fn start_with(
         script: Vec<Message>,
         pipeline: impl FnOnce(&PgPool) -> crate::gateway::GatewayPipeline,
@@ -82,10 +92,32 @@ impl Fixture {
         Self::open(database().await, script, pipeline).await
     }
 
+    async fn start_with_runtime(
+        script: Vec<Message>,
+        runtime: impl FnOnce(&PgPool) -> Option<Arc<crate::command_runtime::CommandRuntime>>,
+    ) -> Self {
+        Self::open_with_runtime(
+            database().await,
+            script,
+            |_| build_pipeline(vec![], None),
+            runtime,
+        )
+        .await
+    }
+
     async fn open(
         db: TestDatabase,
         script: Vec<Message>,
         pipeline: impl FnOnce(&PgPool) -> crate::gateway::GatewayPipeline,
+    ) -> Self {
+        Self::open_with_runtime(db, script, pipeline, |_| None).await
+    }
+
+    async fn open_with_runtime(
+        db: TestDatabase,
+        script: Vec<Message>,
+        pipeline: impl FnOnce(&PgPool) -> crate::gateway::GatewayPipeline,
+        runtime: impl FnOnce(&PgPool) -> Option<Arc<crate::command_runtime::CommandRuntime>>,
     ) -> Self {
         ensure_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
@@ -147,6 +179,7 @@ impl Fixture {
         .unzip();
         state.channel_activity = capture;
         let pipeline = Arc::new(pipeline(db.pool()));
+        let command_runtime = runtime(db.pool());
         let runner = tokio::spawn(run_shard(
             shard,
             pipeline,
@@ -154,7 +187,7 @@ impl Fixture {
             store.clone(),
             None,
             None,
-            None,
+            command_runtime,
             None,
             None,
             std::future::pending(),
@@ -595,4 +628,322 @@ async fn a_refused_clear_flush_counts_once_and_clears_on_restart() {
         assert_eq!(checkpoint_failures(), counted);
         fixture.close().await;
     }
+}
+
+const ROLE_USER: &str = "200000000000000002";
+const ROLE_BOT: &str = "200000000000000003";
+const ROLE_ID: &str = "200000000000000004";
+const ROLE_BOT_ROLE: &str = "200000000000000005";
+const ROLE_CHANNEL: &str = "200000000000000007";
+const ROLE_MESSAGE: &str = "200000000000000008";
+const ROLE_EMOJI: &str = "b";
+
+fn role_menu_reaction(sequence: u64, emoji: &str) -> Message {
+    frame(
+        sequence,
+        "MESSAGE_REACTION_ADD",
+        json!({
+            "channel_id": ROLE_CHANNEL,
+            "message_id": ROLE_MESSAGE,
+            "user_id": ROLE_USER,
+            "emoji": {"id": null, "name": emoji},
+            "burst": false,
+            "burst_colors": [],
+            "type": 0,
+        }),
+    )
+}
+
+async fn role_menu_mock() -> crate::discord_test_common::MockRest {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    let held: Arc<Mutex<HashMap<String, HashSet<String>>>> = Arc::default();
+    crate::discord_test_common::MockRest::with_responder(move |request| {
+        role_menu_discord(&held, request)
+    })
+    .await
+}
+
+fn role_menu_discord(
+    held: &std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+    request: &crate::discord_test_common::RestRequest,
+) -> crate::discord_test_common::ScriptedResponse {
+    use crate::discord_test_common::ScriptedResponse;
+    let Some(path) = request.path.strip_prefix("/api/v10") else {
+        return ScriptedResponse::status(404);
+    };
+    let members = format!("/guilds/{GUILD}/members/");
+    if let Some(rest) = path.strip_prefix(&members) {
+        let mut held = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (request.method.as_str(), rest.split_once("/roles/")) {
+            ("GET", None) if rest == ROLE_BOT => ScriptedResponse::json(
+                200,
+                json!({"user":{"id":ROLE_BOT,"bot":true},"roles":[ROLE_BOT_ROLE]}),
+            ),
+            ("GET", None) => {
+                let roles = held.entry(rest.to_owned()).or_default();
+                ScriptedResponse::json(200, json!({"user":{"id":rest},"roles":roles}))
+            }
+            ("PUT", Some((member, ROLE_ID))) => {
+                held.entry(member.to_owned())
+                    .or_default()
+                    .insert(ROLE_ID.to_owned());
+                ScriptedResponse::status(204)
+            }
+            ("DELETE", Some((member, ROLE_ID))) => {
+                held.entry(member.to_owned()).or_default().remove(ROLE_ID);
+                ScriptedResponse::status(204)
+            }
+            _ => ScriptedResponse::status(404),
+        }
+    } else if path == format!("/guilds/{GUILD}/roles") {
+        ScriptedResponse::json(
+            200,
+            json!([
+                {"id":GUILD,"permissions":"1024","position":0,"managed":false,"color":0},
+                {"id":ROLE_BOT_ROLE,"permissions":"268435456","position":10,"managed":true,"color":0},
+                {"id":ROLE_ID,"permissions":"0","position":2,"managed":false,"color":0},
+            ]),
+        )
+    } else if path == format!("/guilds/{GUILD}/channels") {
+        ScriptedResponse::json(
+            200,
+            json!([{"id":ROLE_CHANNEL,"guild_id":GUILD,"name":"games","permission_overwrites":[]}]),
+        )
+    } else if path == format!("/channels/{ROLE_CHANNEL}/messages/{ROLE_MESSAGE}") {
+        ScriptedResponse::json(200, json!({"id":ROLE_MESSAGE,"channel_id":ROLE_CHANNEL}))
+    } else {
+        ScriptedResponse::status(404)
+    }
+}
+
+fn role_menu_runtime(pool: &PgPool, origin: &str) -> Arc<crate::command_runtime::CommandRuntime> {
+    use two_bot_core::self_roles::{PanelMode, SelfRoleGates, SelfRoleOption, SelfRolePanel};
+    use two_bot_core::{InteractionRouter, RouterGates};
+    use two_bot_cutover::self_role_store::SelfRoleStore;
+    use two_bot_discord::ActionExecutor;
+
+    let guild = GUILD.parse::<u64>().expect("guild");
+    let executor = ActionExecutor::with_proxy("fixture-token".into(), Some(origin.to_owned()))
+        .expect("executor");
+    let panel = SelfRolePanel {
+        id: "games".into(),
+        channel_id: ROLE_CHANNEL.into(),
+        message_id: ROLE_MESSAGE.into(),
+        mode: PanelMode::Reaction,
+        exclusive: false,
+        color: false,
+        options: vec![SelfRoleOption {
+            key: "new".into(),
+            label: "New".into(),
+            role_id: ROLE_ID.into(),
+            permissions: "0".into(),
+            emoji: Some(ROLE_EMOJI.into()),
+            description: None,
+        }],
+    };
+    let service = Arc::new(
+        crate::self_role_handlers::SelfRoleService::new(
+            crate::self_role_runtime::SelfRoleRuntime {
+                store: SelfRoleStore::new(pool.clone()),
+                executor: executor.clone(),
+                guild_id: GUILD.to_owned(),
+                bot_id: ROLE_BOT.to_owned(),
+            },
+            SelfRoleGates {
+                panels: vec![panel],
+                dry_run: false,
+            },
+            &std::collections::HashSet::from([GUILD.to_owned()]),
+        )
+        .expect("self-role service"),
+    );
+    let router = InteractionRouter::new(RouterGates {
+        configured_guild: Some(guild),
+        scorecard: false,
+        automations: false,
+        announcements: false,
+        moderation: false,
+        voice: false,
+        voice_assistant: false,
+        tickets: false,
+        self_roles: true,
+        onboarding_picker: false,
+        session_picker: false,
+    });
+    crate::command_runtime::CommandRuntime::new_with_self_roles(
+        pool.clone(),
+        executor,
+        router,
+        guild,
+        false,
+        service,
+    )
+}
+
+async fn role_menu_audits(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT coalesce(option_key, '') || ':' || outcome FROM self_role_audit
+         ORDER BY event_order COLLATE \"C\"",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("role menu audits")
+}
+
+async fn wait_role_menu_audits(pool: &PgPool, count: usize) -> Vec<String> {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let rows = role_menu_audits(pool).await;
+        if rows.len() >= count && rows.iter().all(|row| !row.ends_with(":processing")) {
+            return rows;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{count} settled role-menu rows expected: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn replay_role_menu_pick_once(fixture: Fixture, origin: String) {
+    let counted = checkpoint_failures();
+    let resumed = Message::text(json!({"op":0,"s":3,"t":"RESUMED","d":{}}).to_string());
+    let mut fixture = fixture
+        .restart_with_runtime(
+            vec![role_menu_reaction(2, ROLE_EMOJI), resumed],
+            move |pool| Some(role_menu_runtime(pool, &origin)),
+        )
+        .await;
+    fixture.resumed_from(1).await;
+    fixture.deliver();
+    fixture.sequence_is(Some(3)).await;
+    assert_eq!(
+        wait_role_menu_audits(fixture.db.pool(), 1).await,
+        vec!["new:assigned"]
+    );
+    assert_eq!(checkpoint_failures(), counted);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_refused_role_menu_save_counts_once_and_replays() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let mock = role_menu_mock().await;
+    let origin = mock.origin();
+    let setup_origin = origin.clone();
+    let mut fixture =
+        Fixture::start_with_runtime(vec![role_menu_reaction(2, ROLE_EMOJI)], move |pool| {
+            Some(role_menu_runtime(pool, &setup_origin))
+        })
+        .await;
+    fixture.identified().await;
+    fixture.sequence_is(Some(1)).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_role_menu_save() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture role menu failure'; END $$;
+         CREATE TRIGGER refuse_role_menu_save BEFORE INSERT ON self_role_audit
+             FOR EACH ROW EXECUTE FUNCTION refuse_role_menu_save();",
+    )
+    .execute(fixture.db.pool())
+    .await
+    .expect("refusing trigger");
+    let [pre_commit, commit] = checkpoint_failures();
+    fixture.deliver();
+    let stopped = tokio::time::timeout(DEADLINE, &mut fixture.runner).await;
+    let error = stopped
+        .expect("runner deadline")
+        .expect("runner")
+        .expect_err("a refused role-menu save stops the runner");
+    assert!(
+        error.to_string().contains("role reaction admission failed"),
+        "{error}"
+    );
+    assert_eq!(checkpoint_failures(), [pre_commit + 1, commit]);
+    assert_eq!(fixture.sequence().await, Some(1));
+    assert_eq!(
+        role_menu_audits(fixture.db.pool()).await,
+        Vec::<String>::new()
+    );
+    sqlx::raw_sql("DROP TRIGGER refuse_role_menu_save ON self_role_audit")
+        .execute(fixture.db.pool())
+        .await
+        .expect("store recovers");
+    replay_role_menu_pick_once(fixture, origin).await;
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_timed_out_role_menu_save_counts_once_and_replays() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let mock = role_menu_mock().await;
+    let origin = mock.origin();
+    let setup_origin = origin.clone();
+    let mut fixture =
+        Fixture::start_with_runtime(vec![role_menu_reaction(2, ROLE_EMOJI)], move |pool| {
+            Some(role_menu_runtime(pool, &setup_origin))
+        })
+        .await;
+    fixture.identified().await;
+    fixture.sequence_is(Some(1)).await;
+    let mut lock = fixture.db.pool().begin().await.expect("lock tx");
+    sqlx::query("LOCK TABLE self_role_audit IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("lock self_role_audit");
+    let [pre_commit, commit] = checkpoint_failures();
+    fixture.deliver();
+    let stopped = tokio::time::timeout(DEADLINE, &mut fixture.runner).await;
+    let error = stopped
+        .expect("runner deadline")
+        .expect("runner")
+        .expect_err("a timed-out role-menu save stops the runner");
+    assert!(
+        error.to_string().contains("checkpoint deadline exceeded"),
+        "{error}"
+    );
+    assert_eq!(checkpoint_failures(), [pre_commit + 1, commit]);
+    assert_eq!(fixture.sequence().await, Some(1));
+    lock.rollback().await.expect("release lock");
+    assert_eq!(
+        role_menu_audits(fixture.db.pool()).await,
+        Vec::<String>::new()
+    );
+    replay_role_menu_pick_once(fixture, origin).await;
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_saved_or_ignored_role_menu_reaction_leaves_counter_unchanged() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let mock = role_menu_mock().await;
+    let origin = mock.origin();
+    let mut fixture = Fixture::start_with_runtime(
+        vec![
+            role_menu_reaction(2, "x"),
+            role_menu_reaction(3, ROLE_EMOJI),
+        ],
+        move |pool| Some(role_menu_runtime(pool, &origin)),
+    )
+    .await;
+    fixture.identified().await;
+    fixture.sequence_is(Some(1)).await;
+    let counted = checkpoint_failures();
+    fixture.deliver();
+    fixture.sequence_is(Some(3)).await;
+    assert_eq!(
+        wait_role_menu_audits(fixture.db.pool(), 1).await,
+        vec!["new:assigned"]
+    );
+    assert_eq!(checkpoint_failures(), counted);
+    fixture.close().await;
+    mock.shutdown().await;
 }
