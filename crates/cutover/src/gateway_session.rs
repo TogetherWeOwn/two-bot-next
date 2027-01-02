@@ -1916,6 +1916,15 @@ impl GatewaySessionStore {
             .collect()
     }
 
+    /// Whether this store's last committed checkpoint sits in the newest bot's slot.
+    pub async fn saved_as_newest(&self) -> bool {
+        self.writer
+            .lock()
+            .await
+            .held()
+            .is_some_and(|held| held.place() == self.shard_id)
+    }
+
     /// The room of each member whose last saved voice row is a start. After a restart the
     /// cache is empty, and the frames Discord held back name only the new room. It can be an
     /// old room. The process before can have had a list with the member elsewhere, and no row
@@ -1934,9 +1943,10 @@ impl GatewaySessionStore {
     ) -> Result<SavedRooms, sqlx::Error> {
         let deadline = tokio::time::Instant::now() + within;
         let checkpoint = {
-            let held = self.writer.lock().await;
-            let held = held.as_ref().filter(|held| !Held::replays(Some(held)));
-            held.and_then(|held| held.stored.clone())
+            let row = self.writer.lock().await;
+            row.held()
+                .filter(|held| !held.replays())
+                .and_then(|held| held.mark().map(str::to_owned))
         };
         let mut connection = tokio::time::timeout_at(deadline, self.pool.acquire())
             .await

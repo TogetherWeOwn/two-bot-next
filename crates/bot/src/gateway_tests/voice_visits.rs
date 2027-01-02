@@ -193,7 +193,17 @@ struct Process {
 
 impl Process {
     async fn start(pool: &PgPool, late_ms: i64, commit: Commit) -> Self {
-        Self::connect(pool, EARLIER, late_ms, commit).await
+        sqlx::query("DELETE FROM gateway_sessions")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM backfill_cursors")
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut process = Self::boot_with(pool, late_ms, commit, false).await;
+        process.identify(EARLIER).await;
+        process
     }
 
     async fn connect(pool: &PgPool, at_ms: i64, late_ms: i64, commit: Commit) -> Self {
@@ -213,6 +223,10 @@ impl Process {
 
     /// As `load_boot_session` and `build_persistent_pipeline` prepare it.
     async fn boot(pool: &PgPool, late_ms: i64, commit: Commit) -> Self {
+        Self::boot_with(pool, late_ms, commit, true).await
+    }
+
+    async fn boot_with(pool: &PgPool, late_ms: i64, commit: Commit, restore_rooms: bool) -> Self {
         let guild = GUILD.parse().unwrap();
         let leveling = two_bot_discord::LevelingRuntime::new(
             pool.clone(),
@@ -226,12 +240,15 @@ impl Process {
         let pipeline = build_pipeline(vec![], Some(leveling));
         pipeline.enable_community_facts(pool.clone()).unwrap();
         let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
-        let (saved, _) = store.load_for_boot().await.unwrap();
-        let within = std::time::Duration::from_secs(5);
-        let rooms = store.open_voice_rooms(within).await.unwrap();
-        pipeline.restore_voice_rooms(guild, rooms);
-        let (session, sequence) =
-            saved.map_or_else(Default::default, |saved| (saved.session_id, saved.sequence));
+        let (session, sequence) = if restore_rooms {
+            let (saved, _) = store.load_for_boot().await.unwrap();
+            let within = std::time::Duration::from_secs(5);
+            let rooms = store.open_voice_rooms(within).await.unwrap();
+            pipeline.restore_voice_rooms(guild, rooms);
+            saved.map_or_else(Default::default, |saved| (saved.session_id, saved.sequence))
+        } else {
+            Default::default()
+        };
         Self {
             pipeline,
             store,
@@ -265,21 +282,22 @@ impl Process {
         self.handle(&voice(member, channel), at_ms).await;
     }
 
-    /// Whether it can save this frame. If not, it stores only the voice XP and the
-    /// `community_facts` of the frame.
+    /// Whether this process stored the frame in `events` (still the newest bot).
+    /// After a newer bot takes over (#3802), an older bot either advances its moved
+    /// checkpoint while dropping voice events or is refused once the newest bot stops.
     async fn saves(&mut self, member: u64, (channel, at_ms): Frame) -> bool {
         let saved = match self.try_handle(&voice(member, channel), at_ms).await {
             Ok(()) => self.try_commit_backlog().await,
             failed => failed,
         };
-        saved.map_or_else(
-            |refused| {
+        match saved {
+            Err(refused) => {
                 let refused = refused.to_string();
                 assert!(refused.contains("record changed from outside"), "{refused}");
                 false
-            },
-            |()| true,
-        )
+            }
+            Ok(()) => self.store.saved_as_newest().await,
+        }
     }
 
     async fn ends_refused(mut self, member: u64, frame: Frame) {
