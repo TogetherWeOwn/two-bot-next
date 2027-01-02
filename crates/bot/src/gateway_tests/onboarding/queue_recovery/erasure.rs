@@ -2,9 +2,13 @@
 //! before that, and nothing on record tells those from new ones. So the bot must
 //! pass over them.
 
+use std::collections::BTreeSet;
+
 use two_bot_core::funnel::now_millis_for_test;
 use two_bot_core::onboarding::START_BUTTON_ID;
 use two_bot_cutover::db::{record_event, FunnelWrite};
+use two_bot_cutover::deletion_intake::request_member_deletion;
+use two_bot_cutover::retention::fulfill_user_deletion;
 
 use super::lost_session::{start_after, wait_too_long};
 use super::restart::{delete_member, joins, leaves, next_start_sends_nothing_more, saved};
@@ -414,6 +418,284 @@ async fn onboarding_queue_erased_member_can_still_open_the_picker() {
         nothing_is_known_or_sent(&bench, "before they ask").await;
         opens_the_picker(&bench).await;
         nothing_is_known_or_sent(&bench, "after they asked").await;
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// Acknowledgement, three reads, the role, three reads, two channels and the answer.
+const GAME_CHOICE_REQUESTS: usize = 11;
+
+struct ChoiceTable {
+    roles: HashMap<u64, BTreeSet<String>>,
+}
+
+impl ChoiceTable {
+    fn answer(&mut self, request: &RestRequest) -> Option<ScriptedResponse> {
+        let path = request.path.strip_prefix("/api/v10").unwrap();
+        if path.ends_with("/callback") {
+            return Some(ScriptedResponse::status(204));
+        }
+        if path.ends_with("/messages/@original") {
+            return Some(ScriptedResponse::json(200, json!({"id":"98"})));
+        }
+        let path = path.strip_prefix(&format!("/guilds/{}/", server()))?;
+        if path == "roles" {
+            let role = |id: &str, permissions: &str| json!({"id":id,"permissions":permissions});
+            let mut roles = vec![role(&server().to_string(), "3072"), role(BOT_ROLE, "0")];
+            roles.extend(GAME_PICKS.iter().map(|pick| role(pick.role_id, "0")));
+            return Some(ScriptedResponse::json(200, Value::Array(roles)));
+        }
+        let (id, role) = match path.strip_prefix("members/")?.split_once("/roles/") {
+            Some((id, role)) => (id, Some(role)),
+            None => (path.strip_prefix("members/")?, None),
+        };
+        let held = self.roles.get_mut(&id.parse().unwrap())?;
+        let Some(role) = role else {
+            let member = json!({"user":{"id":id,"bot":false},"roles":held,"pending":false});
+            return Some(ScriptedResponse::json(200, member));
+        };
+        if request.method == "PUT" {
+            held.insert(role.to_owned());
+        } else {
+            held.remove(role);
+        }
+        Some(ScriptedResponse::status(204))
+    }
+}
+
+struct PauseLane {
+    key: TokenKey,
+    attempts: AtomicUsize,
+    pause_at: AtomicUsize,
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+impl PauseLane {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            key: TokenKey::for_bot_token(TOKEN).unwrap(),
+            attempts: AtomicUsize::new(0),
+            pause_at: AtomicUsize::new(usize::MAX),
+            reached: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn arm(&self, pause_at: usize) {
+        self.attempts.store(0, Ordering::SeqCst);
+        self.pause_at.store(pause_at, Ordering::SeqCst);
+    }
+}
+
+impl SendAdmission for PauseLane {
+    fn token_key(&self) -> &TokenKey {
+        &self.key
+    }
+
+    fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        let pause_at = self.pause_at.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if attempt == pause_at {
+                self.reached.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(AdmissionPermit::new(Box::new(Released)))
+        })
+    }
+}
+
+fn game_choice(seq: u64, id: &str, member: u64, keys: &[&str]) -> Value {
+    let mut choice = component(seq, id, &format!("token-{id}"));
+    choice["d"]["guild_id"] = json!(server().to_string());
+    choice["d"]["authorizing_integration_owners"] = json!({"0":server().to_string()});
+    choice["d"]["member"]["user"]["id"] = json!(member.to_string());
+    choice["d"]["data"]["custom_id"] = json!(GAME_SELECT_ID);
+    choice["d"]["data"]["values"] = json!(keys);
+    choice
+}
+
+fn legacy_runtime(bench: &Bench, lane: Arc<dyn SendAdmission>) -> OnboardingRuntime {
+    ensure_crypto_provider();
+    let executor =
+        ActionExecutor::with_admission(TOKEN.into(), Some(bench.mock.origin()), lane).unwrap();
+    let vars = [
+        ("DISCORD_GUILD_ID", server().to_string()),
+        ("TWO_ONBOARDING_MODE", "legacy".into()),
+    ]
+    .map(|(key, value)| (key.to_owned(), value));
+    OnboardingRuntime::new(
+        bench.db.pool().clone(),
+        executor,
+        &HashMap::from(vars),
+        server(),
+        999,
+    )
+    .unwrap()
+}
+
+async fn install_choice_responder(bench: &mut Bench, members: impl Iterator<Item = u64>) {
+    let table = Arc::new(Mutex::new(ChoiceTable {
+        roles: members.map(|member| (member, BTreeSet::new())).collect(),
+    }));
+    let world = bench.world.clone();
+    bench.mock = MockRest::with_responder(move |request| {
+        table
+            .lock()
+            .unwrap()
+            .answer(request)
+            .unwrap_or_else(|| answer(&world.lock().unwrap(), request))
+    })
+    .await;
+}
+
+async fn wait_job_state(bench: &Bench, seq: u64, expected: &str) {
+    loop {
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM gateway_onboarding_jobs WHERE seq = $1")
+                .bind(seq as i64)
+                .fetch_optional(bench.db.pool())
+                .await
+                .unwrap();
+        if state.as_deref() == Some(expected) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn assert_member_erased(bench: &Bench, member: u64, point: usize) {
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM members WHERE member_id = $1)
+              + (SELECT count(*) FROM events WHERE member_id = $1)
+              + (SELECT count(*) FROM gateway_onboarding_jobs WHERE strpos(payload, $1) > 0)",
+    )
+    .bind(member.to_string())
+    .fetch_one(bench.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        rows, 0,
+        "point {point}: erased member kept {rows} row(s) after running and waiting choices finished"
+    );
+}
+
+#[tokio::test]
+async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
+    let mut bench = Bench::new().await;
+    install_choice_responder(&mut bench, MEMBER..MEMBER + 2 * GAME_CHOICE_REQUESTS as u64).await;
+    let result = bounded_by(6 * DEADLINE, async {
+        let lane = PauseLane::new();
+        let (ws, runner) = bench.start_with(legacy_runtime(&bench, lane.clone())).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+
+        let mut seq = 3_u64;
+        let mut expected_others = Vec::new();
+        for point in 0..GAME_CHOICE_REQUESTS {
+            let member = MEMBER + 2 * point as u64;
+            let other = member + 1;
+            let first_seq = seq;
+            let waiting_seq = seq + 1;
+            let other_seq = seq + 2;
+            seq += 3;
+
+            lane.arm(point);
+            ws.send(game_choice(
+                first_seq,
+                &format!("81{first_seq:02}"),
+                member,
+                &["shooters"],
+            ))
+            .await;
+            lane.reached.notified().await;
+            wait_job_state(&bench, first_seq, "running").await;
+
+            ws.send(game_choice(
+                waiting_seq,
+                &format!("81{waiting_seq:02}"),
+                member,
+                &["survival"],
+            ))
+            .await;
+            wait_job_state(&bench, waiting_seq, "running").await;
+
+            bench.erase(member).await;
+            lane.pause_at.store(usize::MAX, Ordering::SeqCst);
+            lane.resume.notify_one();
+
+            ws.send(game_choice(
+                other_seq,
+                &format!("81{other_seq:02}"),
+                other,
+                &["horror"],
+            ))
+            .await;
+            for done in [first_seq, waiting_seq, other_seq] {
+                assert_eq!(bench.settled(done).await, ("completed".into(), 1));
+            }
+            assert_member_erased(&bench, member, point).await;
+            expected_others.push(other);
+        }
+        assert_eq!(
+            bench.recorded(EVENT_GAME_ROLES_SELECTED).await,
+            expected_others
+        );
+        assert_eq!(bench.recorded(EVENT_CHANNEL_ROUTED).await, expected_others);
+        assert!(!runner.task.is_finished());
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_deletion_request_during_game_choice_leaves_no_rows() {
+    let mut bench = Bench::new().await;
+    let other = MEMBER + 1;
+    install_choice_responder(&mut bench, [MEMBER, other].into_iter()).await;
+    let result = bounded_by(2 * DEADLINE, async {
+        let lane = PauseLane::new();
+        let (ws, runner) = bench.start_with(legacy_runtime(&bench, lane.clone())).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+
+        let request_id = request_member_deletion(
+            bench.db.pool(),
+            &server().to_string(),
+            &MEMBER.to_string(),
+            "400000000000000000",
+        )
+        .await
+        .unwrap()
+        .request_id;
+
+        // Pause after role writes, right before the choice records its events.
+        lane.arm(8);
+        ws.send(game_choice(3, "8203", MEMBER, &["shooters"])).await;
+        lane.reached.notified().await;
+        wait_job_state(&bench, 3, "running").await;
+
+        ws.send(game_choice(4, "8204", MEMBER, &["survival"])).await;
+        wait_job_state(&bench, 4, "running").await;
+
+        fulfill_user_deletion(bench.db.pool(), &request_id)
+            .await
+            .unwrap();
+        lane.pause_at.store(usize::MAX, Ordering::SeqCst);
+        lane.resume.notify_one();
+
+        ws.send(game_choice(5, "8205", other, &["horror"])).await;
+        for done in [3, 4, 5] {
+            assert_eq!(bench.settled(done).await, ("completed".into(), 1));
+        }
+        assert_member_erased(&bench, MEMBER, 8).await;
+        assert_eq!(bench.recorded(EVENT_GAME_ROLES_SELECTED).await, [other]);
+        assert_eq!(bench.recorded(EVENT_CHANNEL_ROUTED).await, [other]);
+        assert!(!runner.task.is_finished());
         runner.stop().await;
     })
     .await;
