@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import json
+import re
 import sys
 from pathlib import Path
+from typing import cast
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from script_intake import decode_json
 
@@ -157,33 +159,83 @@ def verdict(lines: list, joins: int, listener: dict, heard_ssrcs: set[int] | Non
     return out
 
 
-def saturation(status: str, raw: str) -> dict:
-    answer = strict(raw) or {}
-    sessions = answer.get("sessions")
-    if not isinstance(sessions, list) or len(sessions) != 4 or not all(isinstance(s, dict) for s in sessions):
-        sessions = []
-    identities = [s.get("identity") for s in sessions]
-    epochs = [s.get("epoch") for s in sessions]
-    reused = (len(sessions) == 4 and all(count(i) for i in identities) and sorted(identities[:3]) == [1, 2, 3]
-              and identities[3] == identities[0] and all(count(e) and e > 0 for e in epochs) and epochs[3] > epochs[0])
-    receipts = [receipt({"status": "200", "body": json.dumps({"receipt": s.get("receipt"), "stop_confirmed": True})})
-                for s in sessions]
-    played = sum(r is not None and r["self_deaf"] and r["opus_frames_sent"] > 0
-                 and r["close_4017"] == 0 and r["media_datagrams"] == 0 for r in receipts)
+def read_listener(file: str) -> str:
+    try:
+        with Path(file).open("rb") as source:
+            data = source.read(LISTENER_LIMIT + 1)
+        return data.decode("utf-8") if len(data) <= LISTENER_LIMIT else ""
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def played_fixture(value: dict[str, object] | None) -> bool:
+    if value is None:
+        return False
+    frames = value["opus_frames_sent"]
+    return (value["self_deaf"] is True and isinstance(frames, int) and frames > 0
+            and value["close_4017"] == 0 and value["media_datagrams"] == 0)
+
+
+def saturation_receivers(
+    sessions: list[dict[str, object]],
+    receipts: list[dict[str, object] | None],
+    listeners: list[tuple[str, str]],
+) -> list[dict[str, object]]:
+    results: list[dict[str, object]] = []
+    rooms = [room for room, _ in listeners]
+    distinct_rooms = len(set(rooms)) == 2 and all(re.fullmatch(r"[1-9][0-9]{16,19}", room) for room in rooms)
+    for slot, ((room, text), session, sent) in enumerate(zip(listeners, sessions, receipts), 1):
+        listener, sources = cast(tuple[dict[str, object], set[int] | None], heard(text, 1))
+        media = listener["media_datagrams"]
+        sent_ok = sent is not None and played_fixture(sent) and sources == {sent["ssrc"]}
+        matched = (distinct_rooms and session.get("room") == room and session.get("identity") == slot
+                   and sent_ok and listener["ok"] is True
+                   and listener["close_4017"] == 0 and isinstance(media, int) and media > 0)
+        results.append({"room": room, "player_slot": slot, "media_datagrams": media,
+                        "close_4017": listener["close_4017"], "matched": matched})
+    return results
+
+
+def saturation(status: str, raw: str, listeners: list[tuple[str, str]] | None = None) -> dict[str, object]:
+    answer = cast(dict[str, object], strict(raw) or {})
+    raw_sessions = answer.get("sessions")
+    sessions: list[dict[str, object]] = []
+    if isinstance(raw_sessions, list):
+        items = cast(list[object], raw_sessions)
+        if len(items) == 4 and all(isinstance(s, dict) for s in items):
+            sessions = [cast(dict[str, object], s) for s in items]
+    identities: list[object] = [s.get("identity") for s in sessions]
+    epochs: list[object] = [s.get("epoch") for s in sessions]
+    reused = (len(sessions) == 4 and all(count(i) for i in identities) and sorted(cast(list[int], identities[:3])) == [1, 2, 3]
+              and identities[3] == identities[0] and all(count(e) and cast(int, e) > 0 for e in epochs)
+              and cast(int, epochs[3]) > cast(int, epochs[0]))
+    receipts: list[dict[str, object] | None] = [
+        cast(dict[str, object] | None, receipt({"status": "200", "body": json.dumps({"receipt": s.get("receipt"), "stop_confirmed": True})}))
+        for s in sessions
+    ]
+    played = sum(map(played_fixture, receipts))
     refused = answer.get("fourth_refused") is True
     exited = answer.get("exit_confirmed") is True
-    return {"fourth_refused": refused, "exit_confirmed": exited, "slot_reassigned": reused,
-            "sessions_played": played, "pass": status == "200" and refused and exited and reused and played == 4}
+    passed = status == "200" and refused and exited and reused
+    result: dict[str, object] = {"fourth_refused": refused, "exit_confirmed": exited, "slot_reassigned": reused,
+                                 "sessions_played": played, "pass": passed and played == 4}
+    if listeners is not None:
+        receivers = saturation_receivers(sessions, receipts, listeners)
+        matched = sum(receiver["matched"] is True for receiver in receivers)
+        result.update(receive_scope=2, listeners=receivers, listeners_matched=matched)
+        result["pass"] = passed and played == 2 and matched == 2
+    return result
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "saturation":
+    if len(sys.argv) in (3, 7) and sys.argv[1] == "saturation":
         data = sys.stdin.buffer.read(8193)
         try:
             raw = data.decode("utf-8") if len(data) <= 8192 else ""
         except UnicodeDecodeError:
             raw = ""
-        report = saturation(sys.argv[2], raw)
+        listeners = [(room, read_listener(file)) for room, file in zip(sys.argv[3::2], sys.argv[4::2])]
+        report = saturation(sys.argv[2], raw, listeners or None)
         print(json.dumps(report))
         sys.exit(0 if report["pass"] else 1)
     joins = int(sys.argv[1]) if len(sys.argv) in (3, 4) and sys.argv[1].isdigit() else 0
@@ -193,12 +245,6 @@ if __name__ == "__main__":
     if len(sys.argv) == 4 and not (1 <= soak <= MAX_SOAK_SECONDS and joins == 1):
         sys.exit("a soak is 1 to 900 seconds of one join")
     lines = [decode_json(line) for line in sys.stdin if line.strip()]
-    try:
-        with Path(sys.argv[2]).open("rb") as file:
-            data = file.read(LISTENER_LIMIT + 1)
-        listener = data.decode("utf-8") if len(data) <= LISTENER_LIMIT else ""
-    except (OSError, UnicodeDecodeError):
-        listener = ""
-    summary = verdict([line if isinstance(line, dict) else {} for line in lines], joins, *heard(listener, joins), soak)
+    summary = verdict([line if isinstance(line, dict) else {} for line in lines], joins, *heard(read_listener(sys.argv[2]), joins), soak)
     print(json.dumps(summary))
     sys.exit(0 if summary["pass"] else 1)
