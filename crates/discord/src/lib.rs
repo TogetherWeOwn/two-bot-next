@@ -86,6 +86,8 @@ mod message_safety;
 pub mod onboarding_config;
 pub mod onboarding_messages;
 pub mod onboarding_permissions;
+#[cfg(feature = "db")]
+mod own_messages;
 #[expect(
     clippy::expect_used,
     reason = "deferred while open PR #3667 edits this module; audited 0 outside-data panics"

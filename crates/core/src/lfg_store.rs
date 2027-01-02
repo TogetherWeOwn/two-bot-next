@@ -20,6 +20,9 @@ use crate::automation_quota::{lock_quota, AutomationQuota, QuotaWriteError};
 use super::lfg::{
     adjudicate_signup, iso_millis_utc, LfgPost, LfgRole, LfgSignup, LfgStatus, SignupOutcome,
 };
+pub use crate::giveaway_store::{
+    claim_history, clear_search_progress, save_search_progress, search_progress,
+};
 
 /// Map an integer column the DDL CHECK-constrains (slots 1–99, position ≥ 0).
 fn decode_range(column: &'static str, value: i32) -> Result<u8, sqlx::Error> {
@@ -290,13 +293,52 @@ pub async fn increase_lfg_seats(
     Ok(LfgSeatEditOutcome::Updated)
 }
 
+/// Save a message ID discovered by recovery sweep. For closed posts (or open posts
+/// already awaiting refresh), repair is immediately eligible; for other open posts,
+/// atomically arms a delayed verification intent (`verify_open_at`) so an interrupted
+/// or lock-contended recovery still verifies and closes a concurrently deleted post
+/// without issuing an immediate extra edit on the next tick.
+pub async fn save_recovered_lfg_message_id(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    id: &str,
+    message_id: &str,
+    verify_open_at: time::OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE lfg_posts
+         SET close_refresh_pending = close_refresh_pending OR message_id IS NULL,
+             close_refresh_attempts =
+                 CASE WHEN message_id IS NOT NULL THEN close_refresh_attempts ELSE 0 END,
+             close_refresh_next_at =
+                 CASE
+                     WHEN message_id IS NOT NULL THEN close_refresh_next_at
+                     WHEN status = 'open' AND NOT close_refresh_pending THEN $4
+                     ELSE NULL
+                 END,
+             message_id = $3
+         WHERE guild_id = $1 AND id = $2
+           AND (message_id IS NULL OR message_id = $3)",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .bind(message_id)
+    .bind(verify_open_at)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(())
+}
+
 /// Save an accepted message without replacing roles, signups or a concurrent
 /// close. Binding a message to an already-closed row for the first time also
 /// re-arms close-refresh repair in the same statement: the saved message may
 /// still carry live signup controls, and the no-message refresh may already
-/// have settled the original intent. An intent that was settled becomes
-/// eligible immediately; a live backoff schedule is kept. Re-saving the same
-/// identifier (or saving on an open row) leaves the retry state untouched.
+/// have settled the original intent. The repair is eligible immediately: the
+/// attempts and the wait of a row without a message belong to the search for it,
+/// which ends here. Re-saving the same identifier leaves the retry state untouched.
 pub async fn save_lfg_message_id(
     pool: &sqlx::PgPool,
     guild_id: &str,
@@ -307,12 +349,10 @@ pub async fn save_lfg_message_id(
         "UPDATE lfg_posts
          SET close_refresh_pending = close_refresh_pending
                  OR (status = 'closed' AND message_id IS NULL),
-             close_refresh_next_at = CASE
-                 WHEN status = 'closed' AND message_id IS NULL
-                      AND NOT close_refresh_pending
-                     THEN NULL
-                 ELSE close_refresh_next_at
-             END,
+             close_refresh_attempts =
+                 CASE WHEN message_id IS NOT NULL THEN close_refresh_attempts ELSE 0 END,
+             close_refresh_next_at =
+                 CASE WHEN message_id IS NOT NULL THEN close_refresh_next_at END,
              message_id = $3
          WHERE guild_id = $1 AND id = $2
            AND (message_id IS NULL OR message_id = $3)",
@@ -698,6 +738,32 @@ async fn arm_lfg_message_refresh(tx: &mut sqlx::PgConnection, id: &str) -> Resul
     Ok(())
 }
 
+/// Arm durable message repair for an open post whose initial recovery edit failed
+/// transiently. Call under the post's runtime lock.
+pub async fn arm_open_lfg_refresh(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    id: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("lfg:{guild_id}:{id}"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE lfg_posts
+         SET close_refresh_pending = TRUE,
+             close_refresh_next_at = NULL
+         WHERE guild_id = $1 AND id = $2 AND status = 'open' AND message_id IS NOT NULL",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Free the seats that people who have left the server still hold on an open
 /// post that has not started. Whoever signed up after that leave is back, so
 /// their seat stays. Call this under the post's runtime lock: a refresh that
@@ -837,6 +903,33 @@ pub async fn defer_lfg_close_refresh(
     .bind(guild_id)
     .bind(id)
     .bind(attempts)
+    .bind(next_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Put a post whose message was not found yet behind the others that the sweep
+/// has work for. The search goes on at `next_at`, after so many `unclear` answers in
+/// all. A worker that knows less takes nothing back. Without effect once somebody has
+/// saved the message.
+pub async fn defer_lfg_search(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    id: &str,
+    unclear: i32,
+    next_at: time::OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE lfg_posts
+         SET close_refresh_attempts = GREATEST(close_refresh_attempts, $3),
+             close_refresh_next_at = GREATEST(close_refresh_next_at, $4)
+         WHERE guild_id = $1 AND id = $2 AND message_id IS NULL
+           AND (status = 'open' OR close_refresh_pending)",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .bind(unclear)
     .bind(next_at)
     .execute(pool)
     .await?;

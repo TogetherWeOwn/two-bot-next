@@ -84,6 +84,10 @@ pub const MODERATION_TIMEOUT_MS: u64 = 5_000;
 /// three-second acknowledgement window. Only provably pre-wire admission-Blocked failures
 /// may consume it; every other error returns immediately with no retry.
 pub const RECEIPT_ADMISSION_BUDGET_MS: u64 = 2_500;
+/// Budget for one call of a search for a lost message, ms. A round of the giveaway job
+/// makes up to four of them. Without any answer they still end before the next round,
+/// so they delay no countdown edit.
+const SEARCH_CALL_MS: u64 = 2_000;
 /// Backoff between admission-Blocked retries, ms.
 pub const BLOCKED_RETRY_SLEEP_MS: u64 = 20;
 /// Boot window after construction, in ms. The gateway's application and guild
@@ -359,6 +363,10 @@ pub struct RawResponse {
 #[derive(Clone)]
 enum AttemptPolicy {
     RecoverReady,
+    /// Ask the lane and do not take it. See [`ActionExecutor::send_for_search`].
+    CheckOnly {
+        in_turn: bool,
+    },
     /// See [`ActionExecutor::starting_by`]. Retried callbacks use it too.
     StartBy(Instant),
     /// See [`ActionExecutor::sending_if`].
@@ -374,7 +382,7 @@ impl AttemptPolicy {
         match self {
             Self::StartBy(end) => Instant::now() < *end,
             Self::If(Wanted(wanted)) => wanted(),
-            Self::RecoverReady | Self::ReplayGrant => true,
+            Self::RecoverReady | Self::CheckOnly { .. } | Self::ReplayGrant => true,
         }
     }
 }
@@ -410,6 +418,13 @@ enum SendBudget {
 struct SendInfo {
     global: bool,
     started_at: Instant,
+}
+
+/// Whether nothing is lost if the outcome of a call stays unknown, because the same
+/// call can be sent again. Such a call settles its own admission however it ends,
+/// also after its caller is gone.
+fn settles_as_read(request: &Request, policy: &AttemptPolicy) -> bool {
+    request.method() == Method::Get || matches!(policy, AttemptPolicy::CheckOnly { .. })
 }
 
 type AdmittedSendFuture<'a> = std::pin::Pin<
@@ -982,9 +997,17 @@ impl HyperTransport {
             .body(http_body_util::Full::new(body_bytes))
             .map_err(|e| format!("build request: {e}"))?;
         let callback = !strict && is_interaction_callback(request);
-        let read = request.method() == Method::Get;
+        let read = settles_as_read(request, &policy);
         let replay_grant = matches!(policy, AttemptPolicy::ReplayGrant);
         let release_after_attempt = read || replay_grant;
+        // Kept only until the lane has answered, so no call waits for Discord's answer.
+        let turn = match (&policy, deadline) {
+            (AttemptPolicy::CheckOnly { in_turn: true }, Some(at)) => {
+                let wait = at.saturating_duration_since(Instant::now());
+                self.turns.take(wait).await
+            }
+            _ => None,
+        };
         let mut permit = match (&self.admission, deadline) {
             (None, _) if strict => {
                 return Err(two_bot_core::send_admission::AdmissionError::Configuration.into())
@@ -992,14 +1015,16 @@ impl HyperTransport {
             (None, _) => None,
             (Some(admission), Some(at)) if release_after_attempt && !strict => {
                 use two_bot_core::send_admission::AdmissionError;
-                Some(
-                    match attribute_blocked(request, admission.admit_until(at).await) {
-                        Err(AdmissionError::Deadline) => {
-                            return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
-                        }
-                        result => result?,
-                    },
-                )
+                let admitted = match policy {
+                    AttemptPolicy::CheckOnly { .. } => admission.check_until(at),
+                    _ => admission.admit_until(at),
+                };
+                Some(match attribute_blocked(request, admitted.await) {
+                    Err(AdmissionError::Deadline) => {
+                        return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
+                    }
+                    result => result?,
+                })
             }
             (Some(admission), _) => {
                 let take = if strict {
@@ -1027,6 +1052,7 @@ impl HyperTransport {
             }
             return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
         }
+        drop(turn);
         let mut unsent = UnsentStrict(if strict {
             permit
                 .take()
@@ -1141,6 +1167,13 @@ impl HyperTransport {
         } else {
             retry_after_header
         };
+        if let (429, Some(permit)) = (status, &mut permit) {
+            let header = retry_after_header.as_deref();
+            permit.limited(two_bot_core::send_admission::cooldown_from_delays(
+                header.and_then(|seconds| seconds.parse().ok()),
+                None,
+            ));
+        }
         let complete_on_receipt =
             release_after_attempt || status == 429 || is_definitive_rejection(status);
         Ok(PendingHeaders {
@@ -1180,7 +1213,8 @@ impl HyperTransport {
         dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
         listeners: Option<Listeners>,
     ) -> Result<(RawResponse, SendInfo), String> {
-        if self.admission.is_some() && request.method() == Method::Get {
+        if self.admission.is_some() && settles_as_read(request, &policy) {
+            let search = matches!(policy, AttemptPolicy::CheckOnly { .. });
             let transport = self.clone();
             let request = request.clone();
             let deadline = deadline.unwrap_or_else(|| {
@@ -1202,7 +1236,11 @@ impl HyperTransport {
                 {
                     Ok(result) => result,
                     Err(_) => {
-                        tracing::warn!("Discord read settlement timed out; lane held");
+                        if search {
+                            tracing::warn!("Discord search settlement timed out; lane not taken");
+                        } else {
+                            tracing::warn!("Discord read settlement timed out; lane held");
+                        }
                         Err("Discord read settlement timed out".to_owned())
                     }
                 }
@@ -2296,6 +2334,38 @@ impl ActionExecutor {
                 self.call_once_raw_lane_for(request, accepted, Some(false), timeout)
             })
             .await
+    }
+
+    /// One call of a search for a lost message. Discord may never answer it, and no
+    /// member waits for it, so it keeps no other call waiting. It goes out only if the
+    /// send lane is free and no limit is in force, but it does not take the lane. So
+    /// nothing is left to clear up wherever the bot stops. From the headers of a 429 on,
+    /// this process sends nothing that is not admitted yet. Other processes still send
+    /// until the database has the limit, and so do all if this one stops before that. Use
+    /// it only for a call that can be sent twice without harm. With `in_turn` it waits for
+    /// a lookup that has the lane, for a caller that gives up after one refusal.
+    async fn send_for_search(
+        &self,
+        request: &Request,
+        in_turn: bool,
+    ) -> Result<RawResponse, DiscordError> {
+        let deadline = Instant::now() + Duration::from_millis(SEARCH_CALL_MS);
+        let admission = AttemptPolicy::CheckOnly { in_turn };
+        let (res, _) = self
+            .send_with_deadline(request, Some(false), deadline, admission)
+            .await?;
+        accept(res, &[200])
+    }
+
+    pub(crate) async fn read_for_search(
+        &self,
+        path: &str,
+        in_turn: bool,
+    ) -> Result<serde_json::Value, DiscordError> {
+        let request = Request::from_route(&raw_get_route(path).map_err(DiscordError::Rejected)?);
+        let res = self.send_for_search(&request, in_turn).await?;
+        serde_json::from_slice(&res.body)
+            .map_err(|_| DiscordError::Unavailable("invalid JSON response".into()))
     }
 
     async fn role_read<T: serde::de::DeserializeOwned>(
@@ -3828,6 +3898,20 @@ impl ActionExecutor {
         Ok(())
     }
 
+    /// Turn off the button of a message whose id was never saved, as a call of the search
+    /// that found it. Nothing else edits this message, and a second edit changes nothing
+    /// more. So an edit without an answer has no effect to protect with the send lane.
+    pub(crate) async fn close_lost_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        content: &str,
+        components: &[serde_json::Value],
+    ) -> Result<(), DiscordError> {
+        let req = Self::update_message_request(channel_id, message_id, content, components)?;
+        mutation_receipt_id(&self.send_for_search(&req, false).await?.body).map(drop)
+    }
+
     /// Shared PATCH builder for message edits: the same ceiling, snowflake,
     /// body and route validation for refreshes and close-repair retries.
     fn update_message_request(
@@ -3874,6 +3958,9 @@ impl ActionExecutor {
         };
         match self.call_once_raw_paced(req, &[200, 404]).await {
             Ok(mut res) if res.status == 200 => {
+                if let Err(error) = mutation_receipt_id(&res.body) {
+                    return CloseRefreshEdit::Retryable(error);
+                }
                 res.complete().await;
                 CloseRefreshEdit::Edited
             }
@@ -4632,9 +4719,10 @@ impl ActionExecutor {
         let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
         let start_by = match policy {
             AttemptPolicy::StartBy(end) => end.min(deadline),
-            AttemptPolicy::RecoverReady | AttemptPolicy::If(_) | AttemptPolicy::ReplayGrant => {
-                deadline
-            }
+            AttemptPolicy::RecoverReady
+            | AttemptPolicy::CheckOnly { .. }
+            | AttemptPolicy::If(_)
+            | AttemptPolicy::ReplayGrant => deadline,
         };
         let turns = &self.inner.transport.turns;
         let (mut res, _) = turns
