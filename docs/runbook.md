@@ -4382,7 +4382,8 @@ If the gateway stops before the database receives it, the receipt is lost and th
 locked until an administrator reconfigures it.
 
 A post that did not become the sticky locks it, so the bot does not post a third copy. This
-happens when the text changed during the post, or when the database refused the save. Then
+happens when the text changed during the post, or when the database refused the save. If a
+newer post is the sticky already, the bot only deletes the old one. Otherwise
 `delivery_uncertain` is true in `sticky_messages`:
 
 | `claim_token` | What the bot waits for |

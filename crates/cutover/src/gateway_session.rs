@@ -27,8 +27,14 @@ use crate::guild_dispatch_capture::event_identity::{self, EventIdentity, Incomin
 use crate::music_member::DeparturePurge;
 use crate::retention::CAPTURE_AUDIT;
 
+#[path = "gateway_checkpoint.rs"]
+mod checkpoint;
 #[path = "gateway_funnel_commit.rs"]
 mod funnel_commit;
+use checkpoint::{
+    clear_stay_proofs, BootMark, CheckedSave, ComparedSlot, Held, MismatchTrust, Row, RowImage,
+    SaveMode, SaveOutcome, Trust,
+};
 pub use funnel_commit::FunnelDispatch;
 #[path = "gateway_two_bots.rs"]
 mod two_bots;
@@ -52,23 +58,6 @@ fn record_changed() -> sqlx::Error {
     sqlx::Error::InvalidArgument("record changed from outside; checkpoint unchanged".into())
 }
 
-/// How far a saved checkpoint can be trusted. `gateway_sessions.verified_checkpoint`
-/// holds the position of the checkpoint and one of these. An erasure, a restore or an
-/// import sets it back to NULL. An earlier version moves the checkpoint without it, so
-/// its position no longer matches. The next start takes both for [`Trust::Replay`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Trust {
-    /// The bot missed no member event since the oldest proof of a stay.
-    Whole,
-    /// It may have missed some. The next full commit ends the proofs from before.
-    Gap,
-    /// The record may have changed without the bot. What Discord sends in this session
-    /// may be older than that change, so only a new session ends it. Each start has a
-    /// random number of its own here, so that an earlier one that still runs can no
-    /// longer save.
-    Replay(u64),
-}
-
 /// The bot that began its session last has its row at the number of the shard. The row
 /// of a bot from before it, which may still run, is this much higher, or a multiple.
 const OLDER: i32 = 1_000_000;
@@ -80,20 +69,6 @@ const NEWEST_SILENT_MS: i64 = 2 * 60 * 1000;
 /// The same for a start, which has to decide sooner.
 const NEWEST_SILENT_AT_START_MS: i64 = 15 * 1000;
 
-/// What this process last read or wrote in its checkpoint row.
-#[derive(Clone, Debug)]
-struct Held {
-    /// The `shard_id` of the row.
-    place: i32,
-    /// This process saved there. Otherwise the row is as its start found it, and the
-    /// bot that saved it may still run.
-    own: bool,
-    session_id: String,
-    trust: Trust,
-    /// As stored, to notice a change from outside.
-    stored: Option<String>,
-}
-
 /// The commits of this process since it last missed an event. Not told by time, because
 /// two events can come in the same millisecond, and a clock can go back.
 struct Stretch {
@@ -103,95 +78,6 @@ struct Stretch {
     votes_since: u64,
     /// The last row in `events` before it.
     after_event: i64,
-}
-
-impl Held {
-    fn saved(place: i32, session_id: &str, sequence: i64, trust: Trust) -> Self {
-        let trusted = match trust {
-            Trust::Whole => String::new(),
-            Trust::Gap => " gap".to_owned(),
-            Trust::Replay(start) => format!(" replay {start}"),
-        };
-        Self {
-            place,
-            own: true,
-            session_id: session_id.to_owned(),
-            trust,
-            stored: Some(format!("{session_id}:{sequence}{trusted}")),
-        }
-    }
-
-    fn read(
-        place: i32,
-        session_id: &str,
-        sequence: i64,
-        stored: Option<String>,
-        otherwise: Trust,
-    ) -> Self {
-        let start = stored
-            .as_deref()
-            .and_then(|stored| stored.rsplit_once(" replay ")?.1.parse().ok());
-        let trust = [Trust::Whole, Trust::Gap]
-            .into_iter()
-            .chain(start.map(Trust::Replay))
-            .find(|trust| Self::saved(place, session_id, sequence, *trust).stored == stored)
-            .unwrap_or(otherwise);
-        Self {
-            place,
-            own: false,
-            session_id: session_id.to_owned(),
-            trust,
-            stored,
-        }
-    }
-
-    fn replays(&self) -> bool {
-        matches!(self.trust, Trust::Replay(_))
-    }
-}
-
-/// The checkpoint row of this process.
-#[derive(Debug, Default)]
-enum Row {
-    /// Not read yet. The first write takes the row as it is.
-    #[default]
-    Unread,
-    Held(Held),
-    /// This process begins a session, so its next save makes a new row. Until then the row
-    /// from before, if there was one, shows whether the record changed from outside.
-    Next(Option<Held>),
-}
-
-impl Row {
-    fn held(&self) -> Option<&Held> {
-        match self {
-            Self::Held(held) => Some(held),
-            Self::Unread | Self::Next(_) => None,
-        }
-    }
-
-    /// A new session does not end the proofs from the one before by itself.
-    fn trust_in(&self, session_id: &str) -> Trust {
-        self.held()
-            .filter(|held| held.session_id == session_id)
-            .map_or(Trust::Gap, |held| held.trust)
-    }
-
-    fn stored(&self) -> Option<&str> {
-        self.held()?.stored.as_deref()
-    }
-
-    /// Whether a save in this session needs a new row. A process keeps its own row when
-    /// it begins the next session, but only at the number of the shard.
-    fn begins(&self, session_id: &str, shard_id: i32) -> bool {
-        match self {
-            Self::Unread => false,
-            Self::Held(held) => {
-                held.session_id != session_id && !(held.own && held.place == shard_id)
-            }
-            Self::Next(_) => true,
-        }
-    }
 }
 
 /// Opens the payload of a job whose message is on its way to Discord. Every
@@ -702,14 +588,14 @@ impl GatewaySessionStore {
         if let Row::Next(_) = *row {
             return Ok(None);
         }
-        let place = row.held().map_or(self.shard_id, |held| held.place);
+        let place = row.held().map_or(self.shard_id, Held::place);
         self.read(place, &mut *self.pool.acquire().await?).await
     }
 
     /// Moves the same session's committed sequence (and stamp) forward past
-    /// dispatches the ordered writer applied without a commit. Only the
-    /// `gateway_sessions` row: no funnel table or privacy lock, and the saved
-    /// resume URL is kept. Returns whether the row moved; an older or equal
+    /// dispatches the ordered writer applied without a commit. Records the
+    /// gateway start and keeps the saved resume URL without taking a funnel
+    /// table or privacy lock. Returns whether the row moved; an older or equal
     /// sequence, another session or a cleared checkpoint writes nothing.
     pub async fn advance(&self, session: &GatewaySession) -> Result<bool, sqlx::Error> {
         let sequence =
@@ -719,41 +605,52 @@ impl GatewaySessionStore {
         // deadline drops this future while the UPDATE waits on a row lock,
         // no COMMIT is ever sent, so it cannot land after the runner failed.
         let mut tx = self.pool.begin().await?;
-        self.hold(&mut row, &mut tx).await?;
-        let Some(held) = row.held() else {
+        let held = match &*row {
+            Row::Unread => self
+                .checkpoint(self.shard_id, &mut tx)
+                .await?
+                .map(|found| Held::read(self.shard_id, true, found, MismatchTrust::Gap)),
+            Row::Held(held) => Some(held.clone()),
+            Row::Next(_) => None,
+        };
+        let Some(held) = held else {
+            tx.rollback().await?;
             return Ok(false);
         };
-        let next = Held::saved(
-            held.place,
-            &session.session_id,
-            sequence,
-            row.trust_in(&session.session_id),
-        );
-        let advanced = sqlx::query(
-            "UPDATE gateway_sessions
-             SET seq = $4, updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000)),
-                 verified_checkpoint = $6
-             WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq < $4
-               AND verified_checkpoint IS NOT DISTINCT FROM $7",
-        )
-        .bind(&self.guild_id)
-        .bind(held.place)
-        .bind(&session.session_id)
-        .bind(sequence)
-        .bind(session.updated_at_ms)
-        .bind(&next.stored)
-        .bind(&held.stored)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if advanced == 1 {
-            mark_gateway_started(&mut tx).await?;
+        if held.session_id() != session.session_id || sequence <= held.sequence() {
+            tx.rollback().await?;
+            return Ok(false);
         }
+        let mode = || SaveMode::Advance {
+            updated_at_ms: session.updated_at_ms,
+        };
+        let save = CheckedSave::from_held(&held, &session.session_id, sequence);
+        let written = match save.apply(&mut tx, &self.guild_id, mode()).await? {
+            SaveOutcome::Written(next) => Some(next),
+            _ => match self.checkpoint(held.place(), &mut tx).await? {
+                Some(found)
+                    if found.session_id() == session.session_id
+                        && found.sequence() < sequence
+                        && held.same_mark(found.mark()) =>
+                {
+                    let fallback = held.trust().on_mismatch();
+                    let reloaded = Held::read(held.place(), held.own(), found, fallback);
+                    let retry = CheckedSave::from_held(&reloaded, &session.session_id, sequence);
+                    match retry.apply(&mut tx, &self.guild_id, mode()).await? {
+                        SaveOutcome::Written(next) => Some(next),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+        };
+        let Some(next) = written else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
         tx.commit().await?;
-        if advanced == 1 {
-            *row = Row::Held(next);
-        }
-        Ok(advanced == 1)
+        *row = Row::Held(next);
+        Ok(true)
     }
 
     /// Hold off `erase_member`, to write rows that do not wait for the save of the position.
@@ -800,20 +697,19 @@ impl GatewaySessionStore {
         .bind(&self.guild_id)
         .bind(self.shard_id)
         .bind(OLDER)
-        .bind(&held.session_id)
+        .bind(held.session_id())
         .fetch_optional(tx)
         .await?;
         Ok(found.is_some_and(|(sequence, stored)| {
-            stored == held.stored
-                || !held.own
-                    && !Held::read(
-                        held.place,
-                        &held.session_id,
-                        sequence,
-                        stored,
-                        Trust::Replay(0),
-                    )
-                    .replays()
+            if held.same_mark(stored.as_deref()) {
+                return true;
+            }
+            if held.own() {
+                return false;
+            }
+            let image = RowImage::from_db(held.session_id().to_owned(), sequence, stored);
+            let other = Held::read(held.place(), false, image, MismatchTrust::Replay(0));
+            !other.replays()
         }))
     }
 
@@ -821,35 +717,27 @@ impl GatewaySessionStore {
     /// every stay that it recorded before.
     pub async fn unverify(&self) -> Result<(), sqlx::Error> {
         let mut row = self.writer.lock().await;
-        let place = match &*row {
-            Row::Unread => self.shard_id,
-            Row::Held(held) if held.trust == Trust::Whole => held.place,
+        let (place, own) = match &*row {
+            Row::Unread => (self.shard_id, true),
+            Row::Held(held) if held.trust() == Trust::Whole => (held.place(), held.own()),
             // The first save of a new row ends the proofs from before too.
             Row::Held(_) | Row::Next(_) => return Ok(()),
         };
         let mut tx = self.pool.begin().await?;
-        let found = self.checkpoint(place, &mut tx).await?;
-        let Some((session_id, sequence, stored)) = found else {
+        let Some(found) = self.checkpoint(place, &mut tx).await? else {
             return Ok(());
         };
-        if row.held().is_some_and(|held| held.stored != stored) {
-            // The next commit sees whether somebody else took over the row.
+        if row.held().is_some_and(|held| held.image() != &found) {
             return Ok(());
         }
-        let own = row.held().is_none_or(|held| held.own);
-        let next = Held {
-            own,
-            ..Held::saved(place, &session_id, sequence, Trust::Gap)
+        let Some(save) = CheckedSave::for_unverify(place, own, found) else {
+            return Ok(());
         };
-        sqlx::query(
-            "UPDATE gateway_sessions SET verified_checkpoint = $3
-             WHERE guild_id = $1 AND shard_id = $2",
-        )
-        .bind(&self.guild_id)
-        .bind(place)
-        .bind(&next.stored)
-        .execute(&mut *tx)
-        .await?;
+        let mode = SaveMode::MarkOnly;
+        let outcome = save.apply(&mut tx, &self.guild_id, mode).await?;
+        let SaveOutcome::Written(next) = outcome else {
+            return Ok(());
+        };
         mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *row = Row::Held(next);
@@ -861,34 +749,21 @@ impl GatewaySessionStore {
         &self,
         place: i32,
         tx: &mut PgConnection,
-    ) -> Result<Option<(String, i64, Option<String>)>, sqlx::Error> {
-        sqlx::query_as(
+    ) -> Result<Option<RowImage>, sqlx::Error> {
+        let found: Option<(String, i64, Option<String>)> = sqlx::query_as(
             "SELECT session_id, seq, verified_checkpoint FROM gateway_sessions
              WHERE guild_id = $1 AND shard_id = $2 FOR UPDATE",
         )
         .bind(&self.guild_id)
         .bind(place)
         .fetch_optional(tx)
-        .await
+        .await?;
+        Ok(found.map(|(id, seq, mark)| RowImage::from_db(id, seq, mark)))
     }
 
-    /// A store that neither loaded nor saved the row yet takes it as it is.
-    async fn hold(&self, row: &mut Row, tx: &mut PgConnection) -> Result<(), sqlx::Error> {
-        if let Row::Unread = row {
-            let place = self.shard_id;
-            let found = self.checkpoint(place, tx).await?;
-            if let Some((session_id, sequence, stored)) = found {
-                *row = Row::Held(Held {
-                    own: true,
-                    ..Held::read(place, &session_id, sequence, stored, Trust::Gap)
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Find or make room for the row of a save in `session`.
-    /// Call with the shard's lock held, so that nobody moves the row before the commit.
+    /// Find or make room for the row of a save in `session`, lock it, and compare its
+    /// stored position with its mark. Call with the shard's lock held, so that nobody
+    /// moves the row before the commit.
     ///
     /// Discord can refuse to resume the session of the bot before this one. That bot may
     /// still run, and Discord still sends it messages that no other bot gets. So its row
@@ -896,57 +771,65 @@ impl GatewaySessionStore {
     /// trust from every row of the server, so both bots notice them.
     async fn place_for(
         &self,
-        row: &mut Row,
+        row: &Row,
         tx: &mut PgConnection,
         session: &GatewaySession,
-    ) -> Result<Turn, sqlx::Error> {
-        self.hold(row, tx).await?;
+    ) -> Result<(ComparedSlot, Turn), sqlx::Error> {
         if row.begins(&session.session_id, self.shard_id) {
             self.make_room(row, tx, session).await?;
-            return Ok(Turn::Newest);
+            return Ok((ComparedSlot::empty(self.shard_id), Turn::Newest));
         }
-        let Row::Held(held) = row else {
-            return Ok(Turn::Newest);
+        let (place, found, fallback) = match row {
+            Row::Unread => match self.checkpoint(self.shard_id, tx).await? {
+                Some(found) => (self.shard_id, found, MismatchTrust::Gap),
+                None => return Ok((ComparedSlot::empty(self.shard_id), Turn::Newest)),
+            },
+            Row::Held(held) => match self.checkpoint(held.place(), tx).await? {
+                Some(found) if held.same_slot(&found) => {
+                    (held.place(), found, held.trust().on_mismatch())
+                }
+                _ => {
+                    let moved: Option<(i32, i64)> = sqlx::query_as(
+                        "SELECT shard_id, seq FROM gateway_sessions
+                         WHERE guild_id = $1 AND shard_id > $2 AND shard_id % $3 = $2
+                           AND session_id = $4 AND verified_checkpoint = $5 FOR UPDATE",
+                    )
+                    .bind(&self.guild_id)
+                    .bind(self.shard_id)
+                    .bind(OLDER)
+                    .bind(held.session_id())
+                    .bind(held.mark())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let (place, sequence) = moved.ok_or_else(record_changed)?;
+                    let found = RowImage::from_db(
+                        held.session_id().to_owned(),
+                        sequence,
+                        held.mark().map(str::to_owned),
+                    );
+                    (place, found, held.trust().on_mismatch())
+                }
+            },
+            Row::Next(_) => return Ok((ComparedSlot::empty(self.shard_id), Turn::Newest)),
         };
-        let found = self.checkpoint(held.place, tx).await?;
-        let sequence = match found {
-            Some((id, sequence, stored)) if id == held.session_id && stored == held.stored => {
-                sequence
-            }
-            _ => {
-                let moved: Option<(i32, i64)> = sqlx::query_as(
-                    "SELECT shard_id, seq FROM gateway_sessions
-                     WHERE guild_id = $1 AND shard_id > $2 AND shard_id % $3 = $2
-                       AND session_id = $4 AND verified_checkpoint = $5 FOR UPDATE",
-                )
-                .bind(&self.guild_id)
-                .bind(self.shard_id)
-                .bind(OLDER)
-                .bind(&held.session_id)
-                .bind(&held.stored)
-                .fetch_optional(&mut *tx)
-                .await?;
-                let (place, sequence) = moved.ok_or_else(record_changed)?;
-                held.place = place;
-                sequence
+        let turn = if place == self.shard_id {
+            Turn::Newest
+        } else {
+            // Only the newest bot goes on saving joins and leaves. If it has ended, this one
+            // has to start again and take over its session, and gets what that one missed.
+            let has_list_since_ms = self
+                .newest_has_list_since(tx, session.updated_at_ms.saturating_sub(NEWEST_SILENT_MS))
+                .await?
+                .ok_or_else(record_changed)?;
+            Turn::Older {
+                place,
+                has_list_since_ms,
             }
         };
-        // An earlier version moves the position without the mark.
-        let stored = held.stored.clone();
-        held.trust = Held::read(held.place, &held.session_id, sequence, stored, Trust::Gap).trust;
-        if held.place == self.shard_id {
-            return Ok(Turn::Newest);
-        }
-        // Only the newest bot goes on saving joins and leaves. If it has ended, this one
-        // has to start again and take over its session, and gets what that one missed.
-        let has_list_since_ms = self
-            .newest_has_list_since(tx, session.updated_at_ms.saturating_sub(NEWEST_SILENT_MS))
-            .await?
-            .ok_or_else(record_changed)?;
-        Ok(Turn::Older {
-            place: held.place,
-            has_list_since_ms,
-        })
+        Ok((
+            ComparedSlot::from_locked(place, found, &session.session_id, fallback),
+            turn,
+        ))
     }
 
     /// Lock the rows of all bots of this shard until `tx` ends.
@@ -976,7 +859,7 @@ impl GatewaySessionStore {
             if !self.vouches(before, tx).await? {
                 return Err(record_changed());
             }
-            if before.own || before.session_id == session.session_id {
+            if before.own() || before.session_id() == session.session_id {
                 sqlx::query(
                     "DELETE FROM gateway_sessions
                      WHERE guild_id = $1 AND shard_id % $3 = $2 AND session_id = $4",
@@ -984,20 +867,14 @@ impl GatewaySessionStore {
                 .bind(&self.guild_id)
                 .bind(self.shard_id)
                 .bind(OLDER)
-                .bind(&before.session_id)
+                .bind(before.session_id())
                 .execute(&mut *tx)
                 .await?;
             }
         }
         let ended_before = session.updated_at_ms.saturating_sub(SESSION_MAX_AGE_MS);
-        if let Some((session_id, sequence, stored)) = self.checkpoint(self.shard_id, tx).await? {
-            let there = Held::read(
-                self.shard_id,
-                &session_id,
-                sequence,
-                stored,
-                Trust::Replay(0),
-            );
+        if let Some(found) = self.checkpoint(self.shard_id, tx).await? {
+            let there = Held::read(self.shard_id, false, found, MismatchTrust::Replay(0));
             if !there.replays() {
                 sqlx::query(
                     "UPDATE gateway_sessions SET shard_id = (
@@ -1033,7 +910,7 @@ impl GatewaySessionStore {
         let (Row::Held(held) | Row::Next(Some(held))) = &*row else {
             return Ok(());
         };
-        if !held.own || held.place != self.shard_id {
+        if !held.own() || held.place() != self.shard_id {
             return Ok(());
         }
         sqlx::query(
@@ -1054,7 +931,7 @@ impl GatewaySessionStore {
         .bind(OLDER)
         .bind(now_ms)
         .bind(now_ms.saturating_sub(SESSION_MAX_AGE_MS))
-        .bind(&held.stored)
+        .bind(held.mark())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1240,26 +1117,21 @@ impl GatewaySessionStore {
         .fetch_optional(&mut *tx)
         .await?;
         let found = self.checkpoint(place, &mut tx).await?;
-        let this_start = Trust::Replay(RandomState::new().hash_one(()));
-        let loaded = found.map(|(session_id, sequence, stored)| {
-            let trust = match Held::read(place, &session_id, sequence, stored, this_start).trust {
-                Trust::Replay(_) => this_start,
-                trust => trust,
-            };
-            Held {
-                own: false,
-                ..Held::saved(place, &session_id, sequence, trust)
-            }
-        });
-        sqlx::query(
-            "UPDATE gateway_sessions SET verified_checkpoint = $3
-             WHERE guild_id = $1 AND shard_id = $2 AND verified_checkpoint IS DISTINCT FROM $3",
-        )
-        .bind(&self.guild_id)
-        .bind(place)
-        .bind(loaded.as_ref().and_then(|loaded| loaded.stored.as_deref()))
-        .execute(&mut *tx)
-        .await?;
+        let start = RandomState::new().hash_one(());
+        let loaded = match found {
+            Some(found) => match CheckedSave::for_boot(place, found, start) {
+                BootMark::Unchanged(held) => Some(held),
+                BootMark::Update(save) => {
+                    let mode = SaveMode::MarkOnly;
+                    let outcome = save.apply(&mut tx, &self.guild_id, mode).await?;
+                    let SaveOutcome::Written(held) = outcome else {
+                        return Err(record_changed());
+                    };
+                    Some(held)
+                }
+            },
+            None => None,
+        };
         let saved = self.read(place, &mut tx).await?;
         let directive = if armed.is_some() {
             sqlx::query(
@@ -1366,8 +1238,15 @@ impl GatewaySessionStore {
     async fn leave_session(&self, by_discord: bool) -> Result<(), sqlx::Error> {
         let mut row = self.writer.lock().await;
         let mut tx = self.pool.begin().await?;
-        self.hold(&mut row, &mut tx).await?;
-        let Row::Held(held) = &*row else {
+        let held = match &*row {
+            Row::Unread => self
+                .checkpoint(self.shard_id, &mut tx)
+                .await?
+                .map(|found| Held::read(self.shard_id, true, found, MismatchTrust::Gap)),
+            Row::Held(held) => Some(held.clone()),
+            Row::Next(_) => None,
+        };
+        let Some(held) = held else {
             mark_gateway_started(&mut tx).await?;
             tx.commit().await?;
             if let Row::Unread = *row {
@@ -1375,7 +1254,6 @@ impl GatewaySessionStore {
             }
             return Ok(());
         };
-        let held = held.clone();
         // The new time shows a rollback import that a bot ran here.
         sqlx::query(
             "UPDATE gateway_sessions
@@ -1387,10 +1265,10 @@ impl GatewaySessionStore {
         .bind(&self.guild_id)
         .bind(self.shard_id)
         .bind(OLDER)
-        .bind(&held.session_id)
+        .bind(held.session_id())
         .bind(by_discord)
-        .bind(held.own)
-        .bind(&held.stored)
+        .bind(held.own())
+        .bind(held.mark())
         .execute(&mut *tx)
         .await?;
         mark_gateway_started(&mut tx).await?;
@@ -1536,7 +1414,7 @@ impl GatewaySessionStore {
         };
         self.lock_funnel_checkpoint(&mut tx, writes_event_store)
             .await?;
-        let turn = self.place_for(&mut row, &mut tx, session).await?;
+        let (slot, turn) = self.place_for(&row, &mut tx, session).await?;
         let (place, older) = (turn.place(self.shard_id), turn != Turn::Newest);
         let share = self.share(&mut tx, turn, session, &mut batch).await?;
         if older {
@@ -1606,15 +1484,12 @@ impl GatewaySessionStore {
             tx.rollback().await?;
             return Ok((DispatchAction::Duplicate, None));
         }
-        let trust = row.trust_in(&session.session_id);
-        if trust != Trust::Whole && !older {
-            sqlx::query(
-                "UPDATE members SET stay_proven = NULL WHERE guild_id = $1 AND stay_proven",
-            )
-            .bind(&self.guild_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let trust = slot.trust();
+        let cleared = if trust != Trust::Whole && !older {
+            Some(clear_stay_proofs(&mut tx, &self.guild_id).await?)
+        } else {
+            None
+        };
         let mut kept = self.stretch.lock().await;
         let mut stretch = match kept.take().filter(|_| trust == Trust::Whole) {
             Some(stretch) => stretch,
@@ -1925,30 +1800,15 @@ impl GatewaySessionStore {
                 .await?;
             }
         }
-        let trust = match trust {
-            Trust::Gap if !older => Trust::Whole,
-            trust => trust,
+        let save = CheckedSave::from_slot(&slot, cleared.as_ref(), &session.session_id, sequence);
+        let mode = SaveMode::FullCommit {
+            resume_url: self.resume_policy.normalize(&session.resume_url),
+            updated_at_ms: session.updated_at_ms,
         };
-        let next = Held::saved(place, &session.session_id, sequence, trust);
-        let written = sqlx::query(
-            "INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at, verified_checkpoint)
-             VALUES ($1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000), $7)
-             ON CONFLICT (guild_id, shard_id) DO UPDATE SET
-             session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
-             resume_url = EXCLUDED.resume_url,
-             verified_checkpoint = EXCLUDED.verified_checkpoint,
-             updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
-                               THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
-                               ELSE EXCLUDED.updated_at END
-             WHERE gateway_sessions.verified_checkpoint IS NOT DISTINCT FROM $8",
-        ).bind(&self.guild_id).bind(place).bind(&session.session_id)
-            .bind(sequence).bind(self.resume_policy.normalize(&session.resume_url)).bind(session.updated_at_ms)
-            .bind(&next.stored).bind(row.stored())
-            .execute(&mut *tx).await?.rows_affected();
-        if written == 0 {
+        let SaveOutcome::Written(next) = save.apply(&mut tx, &self.guild_id, mode).await? else {
             tx.rollback().await?;
             return Err(record_changed());
-        }
+        };
         mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *row = Row::Held(next);
@@ -2047,8 +1907,8 @@ impl GatewaySessionStore {
         let own = {
             let row = self.writer.lock().await;
             row.held()
-                .filter(|held| held.place != self.shard_id)
-                .map(|held| held.session_id.clone())
+                .filter(|held| held.place() != self.shard_id)
+                .map(|held| held.session_id().to_owned())
         };
         let row: Option<(i64, String, i64)> = sqlx::query_as(
             "UPDATE gateway_onboarding_jobs SET state = 'running', attempts = attempts + 1
