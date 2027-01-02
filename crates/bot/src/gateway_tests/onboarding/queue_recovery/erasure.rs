@@ -10,7 +10,7 @@ use two_bot_cutover::db::{record_event, FunnelWrite};
 use two_bot_cutover::deletion_intake::request_member_deletion;
 use two_bot_cutover::retention::fulfill_user_deletion;
 
-use super::lost_session::{start_after, wait_too_long};
+use super::lost_session::{describe_session, in_session, run_with, start_after, wait_too_long};
 use super::restart::{delete_member, joins, leaves, next_start_sends_nothing_more, saved};
 use super::*;
 
@@ -562,14 +562,16 @@ async fn install_choice_responder(bench: &mut Bench, members: impl Iterator<Item
     .await;
 }
 
-async fn wait_job_started(bench: &Bench, seq: u64, must_stay_running: bool) {
+async fn wait_job_started(bench: &Bench, session: &str, seq: u64, must_stay_running: bool) {
     loop {
-        let state: Option<String> =
-            sqlx::query_scalar("SELECT state FROM gateway_onboarding_jobs WHERE seq = $1")
-                .bind(seq as i64)
-                .fetch_optional(bench.db.pool())
-                .await
-                .unwrap();
+        let state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM gateway_onboarding_jobs WHERE session_id = $1 AND seq = $2",
+        )
+        .bind(session)
+        .bind(seq as i64)
+        .fetch_optional(bench.db.pool())
+        .await
+        .unwrap();
         match state.as_deref() {
             Some("running") => return,
             Some("completed") if !must_stay_running => return,
@@ -579,6 +581,55 @@ async fn wait_job_started(bench: &Bench, seq: u64, must_stay_running: bool) {
             _ => tokio::time::sleep(Duration::from_millis(5)).await,
         }
     }
+}
+
+async fn settled_in(bench: &Bench, session: &str, seq: u64) -> (String, i32) {
+    loop {
+        let row: Option<(String, i32)> = sqlx::query_as(
+            "SELECT state, attempts FROM gateway_onboarding_jobs
+             WHERE session_id = $1 AND seq = $2",
+        )
+        .bind(session)
+        .bind(seq as i64)
+        .fetch_optional(bench.db.pool())
+        .await
+        .unwrap();
+        match row {
+            Some(row) if row.0 != "pending" && row.0 != "running" => return row,
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
+/// Restart after `erase_member` cleared `verified_checkpoint`, following the
+/// real resume -> identify flow into a fresh `session`.
+async fn restart_after_erasure(
+    bench: &Bench,
+    runtime: OnboardingRuntime,
+    session: &str,
+) -> (GatewayFixture, Runner) {
+    let (ws, next) = (gateway(true).await, gateway(true).await);
+    let runner = run_with(
+        bench,
+        runtime,
+        None,
+        &ws.mock.url,
+        &next.mock.url,
+        |_, _| {},
+    )
+    .await;
+    let auth = tokio::select! {
+        auth = ws.mock.authentication() => auth,
+        auth = next.mock.authentication() => auth,
+    };
+    assert_eq!(auth["op"], 6);
+    let last = auth["d"]["seq"].as_u64().unwrap() + 1;
+    ws.send(resumed(last)).await;
+    saved(bench, last).await;
+    assert_eq!(next.mock.authentication().await["op"], 2);
+    describe_session(&next, session, None).await;
+    in_session(bench, session).await;
+    (next, runner)
 }
 
 async fn assert_member_erased(bench: &Bench, member: u64, point: usize) {
@@ -628,7 +679,7 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
     install_choice_responder(&mut bench, MEMBER..MEMBER + 2 * GAME_CHOICE_REQUESTS as u64).await;
     let result = bounded_by(6 * DEADLINE, async {
         let lane = PauseLane::new();
-        let (ws, runner) = bench.start_with(legacy_runtime(&bench, lane.clone())).await;
+        let (mut ws, mut runner) = bench.start_with(legacy_runtime(&bench, lane.clone())).await;
         ws.send(resumed(2)).await;
         step_within(
             &bench,
@@ -638,25 +689,22 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
             wait_sequence(&bench.store(), 2),
         )
         .await;
-
-        let mut seq = 3_u64;
+        let mut session = bench.store().load().await.unwrap().unwrap().session_id;
+        let mut next_id = 8100_u64;
         let mut expected_others = Vec::new();
         for point in 0..GAME_CHOICE_REQUESTS {
             let member = MEMBER + 2 * point as u64;
             let other = member + 1;
-            let first_seq = seq;
-            let waiting_seq = seq + 1;
-            let other_seq = seq + 2;
-            seq += 3;
+            let first_seq = bench.sequence().await + 1;
+            let waiting_seq = first_seq + 1;
+            let first_id = format!("{}", next_id);
+            let waiting_id = format!("{}", next_id + 1);
+            let other_id = format!("{}", next_id + 2);
+            next_id += 3;
 
             lane.arm(point);
-            ws.send(game_choice(
-                first_seq,
-                &format!("81{first_seq:02}"),
-                member,
-                &["shooters"],
-            ))
-            .await;
+            ws.send(game_choice(first_seq, &first_id, member, &["shooters"]))
+                .await;
             step_within(
                 &bench,
                 &lane,
@@ -670,17 +718,12 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
                 &lane,
                 point,
                 "first_seq started",
-                wait_job_started(&bench, first_seq, true),
+                wait_job_started(&bench, &session, first_seq, true),
             )
             .await;
 
-            ws.send(game_choice(
-                waiting_seq,
-                &format!("81{waiting_seq:02}"),
-                member,
-                &["survival"],
-            ))
-            .await;
+            ws.send(game_choice(waiting_seq, &waiting_id, member, &["survival"]))
+                .await;
             // At point 0 (ack) and point 10 (reply), the first choice does not hold
             // the game_picker lock, so the waiting choice can complete before polling.
             step_within(
@@ -688,32 +731,62 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
                 &lane,
                 point,
                 "waiting_seq started",
-                wait_job_started(&bench, waiting_seq, matches!(point, 1..=9)),
+                wait_job_started(&bench, &session, waiting_seq, matches!(point, 1..=9)),
             )
             .await;
 
+            // `erase_member` clears `verified_checkpoint`, so no new dispatch may
+            // arrive before the in-flight choices finish; restart afterwards just
+            // as an operator must after `erase-member`.
             step_within(&bench, &lane, point, "bench.erase", bench.erase(member)).await;
             lane.pause_at.store(usize::MAX, Ordering::SeqCst);
             lane.resume.notify_one();
 
-            ws.send(game_choice(
-                other_seq,
-                &format!("81{other_seq:02}"),
-                other,
-                &["horror"],
-            ))
-            .await;
             for (label, done) in [
                 ("first_seq settled", first_seq),
                 ("waiting_seq settled", waiting_seq),
-                ("other_seq settled", other_seq),
             ] {
                 assert_eq!(
-                    step_within(&bench, &lane, point, label, bench.settled(done)).await,
+                    step_within(
+                        &bench,
+                        &lane,
+                        point,
+                        label,
+                        settled_in(&bench, &session, done)
+                    )
+                    .await,
                     ("completed".into(), 1)
                 );
             }
             assert_member_erased(&bench, member, point).await;
+
+            step_within(&bench, &lane, point, "runner.stop", runner.stop()).await;
+            session = format!("erasure-{point}");
+            let (next_ws, next_runner) = step_within(
+                &bench,
+                &lane,
+                point,
+                "restart_after_erasure",
+                restart_after_erasure(&bench, legacy_runtime(&bench, lane.clone()), &session),
+            )
+            .await;
+            ws = next_ws;
+            runner = next_runner;
+
+            let other_seq = bench.sequence().await + 1;
+            ws.send(game_choice(other_seq, &other_id, other, &["horror"]))
+                .await;
+            assert_eq!(
+                step_within(
+                    &bench,
+                    &lane,
+                    point,
+                    "other_seq settled",
+                    settled_in(&bench, &session, other_seq),
+                )
+                .await,
+                ("completed".into(), 1)
+            );
             expected_others.push(other);
         }
         assert_eq!(
@@ -756,14 +829,15 @@ async fn onboarding_queue_deletion_request_during_game_choice_leaves_no_rows() {
         .unwrap()
         .request_id;
 
+        let session = bench.store().load().await.unwrap().unwrap().session_id;
         // Pause after role writes, right before the choice records its events.
         lane.arm(8);
         ws.send(game_choice(3, "8203", MEMBER, &["shooters"])).await;
         lane.reached.notified().await;
-        wait_job_started(&bench, 3, true).await;
+        wait_job_started(&bench, &session, 3, true).await;
 
         ws.send(game_choice(4, "8204", MEMBER, &["survival"])).await;
-        wait_job_started(&bench, 4, true).await;
+        wait_job_started(&bench, &session, 4, true).await;
 
         fulfill_user_deletion(bench.db.pool(), &request_id)
             .await
