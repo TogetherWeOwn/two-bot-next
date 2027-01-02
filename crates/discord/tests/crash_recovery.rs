@@ -550,7 +550,39 @@ static LFG_CREATE_LANE: Lane = Lane {
                 saved.message_id.as_deref() == Some(card.id.to_string().as_str())
             };
             match cards.as_slice() {
-                [] => Outcome::Lost,
+                [] => {
+                    let recorded: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                            SELECT 1 FROM announcements_audit_log
+                             WHERE guild_id = $1 AND target_key = $2
+                               AND action = 'lfg.close_unposted'
+                               AND outcome = 'unposted'
+                        )",
+                    )
+                    .bind(GUILD)
+                    .bind(LFG_POST)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                    let still_searching: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                            SELECT 1 FROM lfg_posts
+                             WHERE guild_id = $1 AND id = $2
+                               AND status = 'open' AND message_id IS NULL
+                               AND close_refresh_attempts > 0
+                        )",
+                    )
+                    .bind(GUILD)
+                    .bind(LFG_POST)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                    let held = match saved.status {
+                        LfgStatus::Closed => recorded,
+                        LfgStatus::Open => still_searching,
+                    };
+                    Outcome::of(0, 1, held)
+                }
                 [card] if known(card) && saved.status == LfgStatus::Open => Outcome::Once,
                 [_] => Outcome::Stray,
                 _ => Outcome::Repeated,
@@ -563,8 +595,9 @@ static LFG_CREATE_LANE: Lane = Lane {
 #[tokio::test]
 async fn lfg_create_survives() {
     if let Some(sweep) = sweep(&LFG_CREATE_LANE, "lfg_create_survives", &MIGRATIONS).await {
-        // #3499: a post that was never sent is closed.
-        let mut allowed = vec![Outcome::Once, Outcome::Unsaved, Outcome::Lost];
+        // #3499: a post that was never sent is closed with an explicit audit row,
+        // warning, and metric instead of silently disappearing.
+        let mut allowed = vec![Outcome::Once, Outcome::Unsaved, Outcome::Held];
         if history_hidden() {
             allowed.push(Outcome::Stray);
         }
@@ -608,6 +641,8 @@ static LFG_JOIN: Lane = Lane {
 #[tokio::test]
 async fn lfg_join() {
     if let Some(sweep) = sweep(&LFG_JOIN, "lfg_join", &MIGRATIONS).await {
+        // #3499 / #3697: signup arms close_refresh_pending in the same transaction,
+        // so restart sweep refreshes the Discord card once.
         sweep.assert_only(&[Outcome::Once, Outcome::Unsaved]);
         assert!(!sweep.blocks_lane);
     }
@@ -809,8 +844,19 @@ static GO_LIVE: Lane = Lane {
     act: go_live,
     recover: go_live,
     settle: None,
-    judge: |_, discord| {
-        Box::pin(async move { Outcome::of(discord.visible(CHANNEL).len(), 1, false) })
+    judge: |pool, discord| {
+        Box::pin(async move {
+            let fenced: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM stream_live_claims
+                     WHERE send_started_at IS NOT NULL AND delivered_at IS NULL
+                )",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            Outcome::of(discord.visible(CHANNEL).len(), 1, fenced)
+        })
     },
     twice: false,
 };
@@ -818,8 +864,9 @@ static GO_LIVE: Lane = Lane {
 #[tokio::test]
 async fn go_live_survives() {
     if let Some(sweep) = sweep(&GO_LIVE, "go_live_survives", &MIGRATIONS).await {
-        // #3499: a post that may have been sent is never sent again.
-        sweep.assert_only(&[Outcome::Once, Outcome::Lost]);
+        // #3499: a post that may have been sent stays fenced and is never sent again;
+        // suppressing the retry emits an explicit warning and increments the metric.
+        sweep.assert_only(&[Outcome::Once, Outcome::Held]);
         assert!(!sweep.blocks_lane);
     }
 }

@@ -629,3 +629,130 @@ async fn locked_recovery_still_verifies_and_closes_deleted_open_post_after_delay
     assert!(!pending);
     f.finish().await;
 }
+
+/// Closing an open unposted LFG post after history search returns Absent emits
+/// a structured warning, increments the bounded metric, and records one
+/// idempotent `lfg.close_unposted` audit row without re-posting (#3499).
+#[tokio::test]
+async fn closing_an_unposted_post_records_audit_warn_and_metric() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = CaptureWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(Arc::clone(&self.0))
+        }
+    }
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn suppressed_count() -> u64 {
+        let text = two_bot_core::metrics::global().render(None);
+        text.lines()
+            .find_map(|line| {
+                line.strip_prefix(
+                    "two_bot_unconfirmed_posts_suppressed_total{kind=\"lfg_create\"} ",
+                )
+                .and_then(|value| value.parse::<u64>().ok())
+            })
+            .expect("lfg_create suppressed counter present")
+    }
+
+    let f = Fixture::new().await;
+    let id = format!("lfg-{}", id_at(0));
+    let row = LfgPost {
+        id: id.clone(),
+        guild_id: GUILD.into(),
+        channel_id: CHANNEL.into(),
+        message_id: None,
+        title: "Never sent raid".into(),
+        starts_at: lfg::iso_millis_utc(at(FAR)),
+        status: LfgStatus::Open,
+        created_by: "3333".into(),
+        created_at: lfg::iso_millis_utc(at(0)),
+        closed_at: None,
+    };
+    let roles = lfg::spec_roles(&id, &lfg::parse_role_spec("tank:Tank:2").expect("roles"));
+    store::put_lfg(f.db.pool(), &row, &roles, true)
+        .await
+        .expect("seed post");
+    // Seed one unrelated message so channel history is non-empty and returns Absent.
+    f.say([json!({
+        "id": id_at(1_000).to_string(),
+        "channel_id": CHANNEL,
+        "author": {"id": "4444", "bot": false},
+        "nonce": null,
+        "components": []
+    })]);
+
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let before = suppressed_count();
+
+    f.sweep(20).await;
+    let saved = store::get_lfg(f.db.pool(), GUILD, &id)
+        .await
+        .expect("read post")
+        .expect("retained post");
+    assert_eq!(saved.status, LfgStatus::Closed);
+    assert_eq!(saved.message_id, None);
+    assert!(suppressed_count() >= before + 1);
+
+    let audits: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT action, outcome, reason FROM announcements_audit_log
+          WHERE guild_id = $1 AND target_key = $2 ORDER BY id",
+    )
+    .bind(GUILD)
+    .bind(&id)
+    .fetch_all(f.db.pool())
+    .await
+    .expect("read audits");
+    assert_eq!(
+        audits,
+        vec![(
+            "lfg.close_unposted".to_owned(),
+            "unposted".to_owned(),
+            Some("message_missing_after_orphan_age".to_owned()),
+        )]
+    );
+
+    let text = String::from_utf8_lossy(&capture.0.lock().expect("capture")).into_owned();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("WARN") && line.contains("closed_unposted")),
+        "expected closed_unposted WARN, got: {text}"
+    );
+
+    // Sweeping again stays idempotent (still one audit row and no extra warn).
+    f.sweep(30).await;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM announcements_audit_log
+          WHERE guild_id = $1 AND target_key = $2 AND action = 'lfg.close_unposted'",
+    )
+    .bind(GUILD)
+    .bind(&id)
+    .fetch_one(f.db.pool())
+    .await
+    .expect("count audits");
+    assert_eq!(count, 1);
+
+    // `finish()` also asserts zero POST requests were issued.
+    f.finish().await;
+}

@@ -618,6 +618,10 @@ pub const EVENTSUB_DELIVERY_KINDS: [&str; 19] = [
 /// Go-live post attempts by bounded outcome. The outcome vocabulary is fixed;
 /// post identifiers and error details are never retained.
 pub const EVENTSUB_POST_OUTCOMES: [&str; 4] = ["attempted", "succeeded", "failed", "other"];
+/// Saved-but-unconfirmed posts suppressed or closed instead of re-posted
+/// after a restart or ambiguous send (#3499). Unknown kinds collapse to
+/// `other`. No post, broadcaster, channel or guild identifier becomes a label.
+pub const UNCONFIRMED_POST_KINDS: [&str; 3] = ["go_live", "lfg_create", "other"];
 /// Feed-fetch attempts by bounded outcome (TOG-28423): `success` for a 2xx
 /// fetch, `invalid_source` for a source refused before dialling (bad URL or
 /// non-public address), `refused_redirect` for a redirect refused by policy,
@@ -1015,6 +1019,7 @@ struct Values {
     eventsub_received: u64,
     eventsub_classified: [u64; EVENTSUB_DELIVERY_KINDS.len()],
     eventsub_posts: [u64; EVENTSUB_POST_OUTCOMES.len()],
+    unconfirmed_posts_suppressed: [u64; UNCONFIRMED_POST_KINDS.len()],
     eventsub_reconcile_passes: [u64; EVENTSUB_RECONCILE_OUTCOMES.len()],
     eventsub_reconcile_actions: [u64; EVENTSUB_RECONCILE_ACTIONS.len()],
     eventsub_reconcile_errors: [u64; EVENTSUB_RECONCILE_ERROR_CLASSES.len()],
@@ -2187,6 +2192,18 @@ impl Metrics {
         *counter = counter.saturating_add(1);
     }
 
+    /// One saved-but-unconfirmed post suppressed or closed instead of re-posted
+    /// (#3499). Unknown kinds collapse to `other`.
+    pub fn unconfirmed_post_suppressed(&self, kind: &str) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let counter =
+            &mut values.unconfirmed_posts_suppressed[bounded_index(kind, &UNCONFIRMED_POST_KINDS)];
+        *counter = counter.saturating_add(1);
+    }
+
     /// One completed EventSub reconcile pass by outcome (see
     /// [`EVENTSUB_RECONCILE_OUTCOMES`]). Call exactly once per pass from the
     /// reconcile executor: `healthy`, `pending`, or `failed`. Unknown outcomes
@@ -3282,6 +3299,22 @@ impl Metrics {
             writeln!(
                 out,
                 "two_bot_eventsub_posts_total{{outcome=\"{outcome}\"}} {count}"
+            )
+            .unwrap();
+        }
+        header(
+            &mut out,
+            "two_bot_unconfirmed_posts_suppressed_total",
+            "counter",
+            "Saved-but-unconfirmed posts suppressed or closed without re-posting.",
+        );
+        for (kind, count) in UNCONFIRMED_POST_KINDS
+            .iter()
+            .zip(values.unconfirmed_posts_suppressed)
+        {
+            writeln!(
+                out,
+                "two_bot_unconfirmed_posts_suppressed_total{{kind=\"{kind}\"}} {count}"
             )
             .unwrap();
         }
@@ -4775,6 +4808,35 @@ mod tests {
         assert_eq!(series.len(), 1);
         let (_, value) = series[0].rsplit_once(' ').unwrap();
         assert!(value.parse::<f64>().is_ok(), "bad sample: {}", series[0]);
+    }
+
+    #[test]
+    fn unconfirmed_posts_suppressed_counter_is_bounded_and_saturates() {
+        let metrics = Metrics::default();
+        let text = metrics.render(None);
+        assert!(text.contains("# TYPE two_bot_unconfirmed_posts_suppressed_total counter\n"));
+        assert!(text.contains("two_bot_unconfirmed_posts_suppressed_total{kind=\"go_live\"} 0\n"));
+        assert!(
+            text.contains("two_bot_unconfirmed_posts_suppressed_total{kind=\"lfg_create\"} 0\n")
+        );
+        assert!(text.contains("two_bot_unconfirmed_posts_suppressed_total{kind=\"other\"} 0\n"));
+        metrics.unconfirmed_post_suppressed("go_live");
+        metrics.unconfirmed_post_suppressed("lfg_create");
+        metrics.unconfirmed_post_suppressed("lfg_create");
+        metrics.unconfirmed_post_suppressed("secret-id");
+        let text = metrics.render(None);
+        assert!(text.contains("two_bot_unconfirmed_posts_suppressed_total{kind=\"go_live\"} 1\n"));
+        assert!(
+            text.contains("two_bot_unconfirmed_posts_suppressed_total{kind=\"lfg_create\"} 2\n")
+        );
+        assert!(text.contains("two_bot_unconfirmed_posts_suppressed_total{kind=\"other\"} 1\n"));
+        assert!(!text.contains("secret-id"));
+        metrics.0.lock().unwrap().unconfirmed_posts_suppressed[0] = u64::MAX;
+        metrics.unconfirmed_post_suppressed("go_live");
+        assert!(metrics.render(None).contains(&format!(
+            "two_bot_unconfirmed_posts_suppressed_total{{kind=\"go_live\"}} {}\n",
+            u64::MAX
+        )));
     }
 
     /// Adapter: today nothing counts voice overflow drops, so the adapter is
