@@ -508,3 +508,102 @@ async fn onboarding_queue_generation_change_during_in_flight_reopen_menu_frees_t
     .await;
     slot.bench.finish(result).await;
 }
+
+/// Real Postgres send admission that skips the acknowledgement's `admit_reply` and pauses
+/// after the reply's `admit_reply` claim is granted in the database, before returning the
+/// permit to the caller.
+#[derive(Debug)]
+struct GatedReplyAfterAck {
+    inner: PgSendAdmission,
+    calls: std::sync::atomic::AtomicUsize,
+    granted: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl SendAdmission for GatedReplyAfterAck {
+    fn token_key(&self) -> &TokenKey {
+        self.inner.token_key()
+    }
+
+    fn admit(&self) -> ClaimFuture<'_> {
+        self.inner.admit()
+    }
+
+    fn admit_reply(&self) -> ClaimFuture<'_> {
+        let inner = self.inner.clone();
+        let gate = self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 1;
+        let granted = Arc::clone(&self.granted);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            let permit = inner.admit_reply().await?;
+            if gate {
+                granted.notify_one();
+                release.notified().await;
+            }
+            Ok(permit)
+        })
+    }
+}
+
+/// A gateway generation change while the database is granting the send slot for an
+/// onboarding reply releases that exact unused slot immediately instead of leaving it
+/// held until the 60 s lease expires (#3906).
+#[tokio::test]
+async fn onboarding_queue_generation_change_during_reply_grant_frees_the_slot() {
+    let slot = Slot::new(receipt(), receipt()).await;
+    let bench = &slot.bench;
+    let result = bounded(async {
+        let granted = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let claims = GatedReplyAfterAck {
+            inner: slot.admission(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            granted: Arc::clone(&granted),
+            release: Arc::clone(&release),
+        };
+        let (ws, mut runner) = bench.start_with(slot.runtime(claims)).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+        ws.send(choice(3, CONFIRMED, MEMBER)).await;
+        granted.notified().await;
+        assert!(slot.held().await, "DB grant must already hold the slot");
+        assert_eq!(slot.sent(CONFIRMED), (1, 0), "reply must not be dispatched");
+        assert_eq!(
+            bench.recorded(EVENT_CHANNEL_ROUTED).await,
+            vec![MEMBER],
+            "routing must be committed before the reply claim"
+        );
+
+        ws.send(json!({"op": 9, "d": true})).await;
+        while !bench.recorded(EVENT_CHANNEL_ROUTED).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release.notify_one();
+
+        assert_eq!(
+            slot.settled(&mut runner, 3).await,
+            ("interrupted".into(), 1)
+        );
+        assert!(!slot.held().await, "unused slot must be released at once");
+        assert!(slot.admission().admit().await.is_ok());
+        assert_eq!(slot.sent(CONFIRMED), (1, 1));
+        let replies: Vec<String> = bench
+            .mock
+            .requests()
+            .into_iter()
+            .filter(|request| choice_in(&request.path, "/messages/@original") == Some(CONFIRMED))
+            .map(|request| String::from_utf8(request.body).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert!(
+            replies[0].contains("couldn't save your choice")
+                && replies[0].contains("choose again")
+                && !replies[0].contains("On it"),
+            "unexpected reply: {:?}",
+            replies[0]
+        );
+        runner.stop().await;
+    })
+    .await;
+    slot.bench.finish(result).await;
+}
