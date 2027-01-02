@@ -12,7 +12,7 @@
 // The only route is POST /b3-probe. Nothing reaches two-bot or NNTune.
 import { GuildMusic as Guild, MusicBot as Bot } from "../src/music/index.ts";
 import { PLAY_ROUTE, SESSION_ROUTE } from "../src/music/control.ts";
-import { poolSize, type MusicEnv } from "../src/music/guild.ts";
+import { poolSize, type Lease, type MusicEnv, type Start } from "../src/music/guild.ts";
 
 export { Catalogue, ContainerProxy, MusicControl } from "../src/music/index.ts";
 
@@ -210,9 +210,11 @@ export class GuildMusic extends Guild {
   }
 
   /** Every play leases its room's session before it reaches a player, so this records whose plays a session holds. */
-  override async lease(guild: string, channel: string) {
-    const grant = await super.lease(guild, channel);
-    if (!("busy" in grant)) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO b3_sessions VALUES (?, ?, ?)", grant.identity, grant.epoch, this.#run);
+  override lease(guild: string, channel: string, start: Start): Promise<Lease | { refused: 403 | 408 | 503 }>;
+  override lease(guild: string, channel: string): Promise<Lease>;
+  override async lease(guild: string, channel: string, start?: Start) {
+    const grant = start ? await super.lease(guild, channel, start) : await super.lease(guild, channel);
+    if ("identity" in grant) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO b3_sessions VALUES (?, ?, ?)", grant.identity, grant.epoch, this.#run);
     return grant;
   }
 

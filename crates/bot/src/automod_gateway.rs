@@ -31,6 +31,8 @@ use two_bot_discord::automod::{partial_edit_delivery, PartialEdit};
 use two_bot_discord::automod_activation::{
     Activation, ActivationOutcome, AutomodActivation, AutomodFacts, RestAutomodFacts,
 };
+use two_bot_discord::automod_lane::LAST_START;
+use two_bot_discord::executor::MODERATION_TIMEOUT_MS;
 use two_bot_discord::ActionExecutor;
 
 use crate::jobs::{self, Job};
@@ -45,9 +47,15 @@ const EXPIRY_CADENCE: Duration = Duration::from_secs(60);
 
 /// Bound on one delivery's claim writes, REST reads and mutations. The worker's
 /// own deadline (20 s including the checkpoint) is fatal; this keeps a slow
-/// Discord from taking the shard down. A timed-out claim stays unsettled for
-/// recorded reconciliation and is never resent.
+/// Discord from taking the shard down. A timed-out claim stays unsettled. Once
+/// its mutation started it waits for recorded reconciliation and is never resent.
 pub(crate) const PROCESS_MAX: Duration = Duration::from_secs(12);
+
+// This bound never cuts a delete that has waited for the send lane. After the answer it
+// has a second to give the lane back, as long as the executor gives a read.
+const _: () = assert!(
+    LAST_START.as_millis() + MODERATION_TIMEOUT_MS as u128 + 1_000 <= PROCESS_MAX.as_millis()
+);
 
 /// Gates resolved from configuration. Owen and the protected roles come from
 /// the moderation settings, never from `TWO_AUTOMOD_ENFORCE`.

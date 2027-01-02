@@ -43,6 +43,12 @@ struct Protection {
 /// One start with all protection that this server's role gets. Discord sends what
 /// the bot missed, and the bot stops when it has done everything about it.
 async fn protects_after(bench: &Bench, missed: &[Value]) -> Protection {
+    let automod = ActionExecutor::with_proxy(TOKEN.into(), Some(bench.mock.origin())).unwrap();
+    protects_with(bench, missed, automod).await
+}
+
+/// The same with this executor for automod.
+async fn protects_with(bench: &Bench, missed: &[Value], automod: ActionExecutor) -> Protection {
     let already = bench.mock.requests().len();
     let mut ws = gateway(true).await;
     sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
@@ -90,7 +96,7 @@ async fn protects_after(bench: &Bench, missed: &[Value]) -> Protection {
         workers.push(worker);
     }
     let resolved = automod_gateway::resolve(&vars, server()).unwrap().unwrap();
-    let automod = automod_gateway::build(resolved, pool(), executor());
+    let automod = automod_gateway::build(resolved, pool(), automod);
 
     let state = Arc::new(RwLock::new(GatewayState::Armed));
     let mut recording = ShardState::from(state.clone());
@@ -375,6 +381,81 @@ async fn onboarding_queue_automod_checks_what_the_bot_must_not_record() {
         nothing_about(bench, unknown).await;
     })
     .await;
+}
+
+/// The third copy of a message is deleted and counted once, with an unrelated message
+/// between the copies. It does not matter which earlier copies name the erased member,
+/// and nothing about that member is stored.
+async fn repeats_around_an_erased_member(busy_for: Range<usize>) {
+    for named in [vec![], vec![0], vec![1], vec![0, 1]] {
+        in_every_pause(&[Pause::Erasure], async |_, bench, first| {
+            bench.world().here.insert(STAYS, JOINED_AT);
+            let mut missed = [
+                says(first, STAYS, "same words"),
+                says(first + 1, STAYS, "same words"),
+                says(first + 2, STAYS, "unrelated"),
+                says(first + 3, STAYS, "same words"),
+            ];
+            for &copy in &named {
+                missed[copy]["d"]["mentions"] = json!([user(ERASED)]);
+            }
+            for event in &missed {
+                let message = event["d"].clone();
+                bench.world().messages.insert(event_id(event), message);
+            }
+            let (_, lane) = shared_lane(bench, busy_for.clone());
+            let origin = Some(bench.mock.origin());
+            let automod = ActionExecutor::with_admission(TOKEN.into(), origin, lane.clone());
+            let protection = protects_with(bench, &missed, automod.unwrap()).await;
+
+            let mut expected = Protection::default();
+            let mut counted = vec![];
+            if is_staging() {
+                expected.deleted = vec![event_id(&missed[3])];
+                counted.push((STAYS.to_string(), 1));
+            }
+            assert_eq!(protection, expected, "named in {named:?}");
+            assert!(!is_staging() || lane.attempts.load(Ordering::SeqCst) > busy_for.end);
+            assert_eq!(violations(bench).await, counted, "named in {named:?}");
+            let passed_over = named.iter().map(|copy| event_id(&missed[*copy]));
+            nothing_about(bench, passed_over.chain([ERASED.to_string()])).await;
+        })
+        .await;
+    }
+}
+
+/// CI names no server role, and automod acts only on staging. So the test runs once more
+/// as on staging. Whether this is that run.
+fn runs_as_on_staging(test: &str) -> bool {
+    if std::env::var_os("TWO_DEPLOY_ENV").is_some() {
+        return true;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", &format!("{module}::{test}")])
+        .env("TWO_DEPLOY_ENV", "staging")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && said.contains("1 passed"), "{said}");
+    false
+}
+
+#[tokio::test]
+async fn onboarding_queue_automod_counts_repeats_around_an_erased_member() {
+    let test = "onboarding_queue_automod_counts_repeats_around_an_erased_member";
+    if runs_as_on_staging(test) {
+        repeats_around_an_erased_member(0..0).await;
+    }
+}
+
+/// Another call has the send lane when the third copy comes.
+#[tokio::test]
+async fn onboarding_queue_automod_counts_these_repeats_on_a_busy_lane() {
+    let test = "onboarding_queue_automod_counts_these_repeats_on_a_busy_lane";
+    if runs_as_on_staging(test) {
+        repeats_around_an_erased_member(0..20).await;
+    }
 }
 
 fn bans(seq: u64, by: u64, target: u64) -> Value {

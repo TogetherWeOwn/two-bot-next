@@ -110,9 +110,12 @@ impl World {
 
     /// Discord has the bot's first post, and the bot does not have the answer yet.
     pub(super) async fn wait_for_a_post(&self) {
-        while self.live().len() < 2 {
-            tokio::task::yield_now().await;
-        }
+        wait_for_timeout(
+            || self.live().len() >= 2,
+            "first sticky POST",
+            Duration::from_secs(10),
+        )
+        .await;
     }
 
     async fn remove(&self) {
@@ -431,4 +434,77 @@ async fn the_current_sticky_is_not_cleaned_up() {
     let current = world.repost().await;
     world.wait_for(&[current]).await;
     world.end().await;
+}
+
+#[tokio::test]
+async fn outage_recovery_retries_refused_deletes_without_another_restart() {
+    let mut world = World::new([ScriptedResponse::status(403)]).await;
+    let current = world.repost().await;
+    drop(world.bot.dispatch_guard());
+    assert_eq!(world.kept().await[0].1, "refused");
+    sqlx::raw_sql(
+        "CREATE SEQUENCE starts;
+         CREATE FUNCTION fail_first() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN
+             IF nextval('starts') = 1 THEN RAISE EXCEPTION 'offline'; END IF;
+             RETURN NEW;
+           END $$;
+         CREATE TRIGGER offline BEFORE UPDATE ON sticky_old_messages
+           FOR EACH ROW EXECUTE FUNCTION fail_first();",
+    )
+    .execute(world.pool())
+    .await
+    .unwrap();
+    world.bot = bot(world.pool(), &world.rest);
+    world.bot.dispatch_remaining(&Event::Resumed);
+    world.wait_for(&[current]).await;
+    assert_eq!(world.audit_of(FIRST).await, ["rejected rejected", "ok"]);
+    world.end().await;
+}
+
+#[tokio::test]
+async fn rollback_exports_retry_changes_to_old_cleanup_rows() {
+    use two_bot_core::sticky::CleanupFailure;
+    use two_bot_cutover::rollback_delta::{export_delta, report};
+
+    let db = database().await;
+    let pool = db.pool();
+    sqlx::query(
+        "INSERT INTO sticky_old_messages
+            (guild_id, channel_id, message_id, created_at, updated_at)
+         VALUES ($1, $2, '10', '2000-01-01', '2000-01-01'),
+                ($1, $2, '11', '2000-01-01', '2000-01-01')",
+    )
+    .bind(GUILD_S)
+    .bind(CHANNEL_S)
+    .execute(pool)
+    .await
+    .unwrap();
+    store::postpone_cleanup(pool, CHANNEL_S, "10", CleanupFailure::Unclear)
+        .await
+        .unwrap();
+    let since = "2001-01-01T00:00:00Z";
+    let delta = report(pool, since).await.unwrap();
+    let cleanup = delta
+        .tables
+        .iter()
+        .find(|t| t.table == "sticky_old_messages")
+        .unwrap();
+    assert_eq!(cleanup.count, Some(1));
+    let mut rows = Vec::new();
+    export_delta(pool, since, &mut |line| {
+        let item: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if item["table"] == "sticky_old_messages" {
+            rows.push(item);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0]["row"];
+    assert_eq!(row["message_id"], "10");
+    assert_eq!(row["failures"], 1);
+    assert_eq!(row["state"], "pending");
+    db.close().await.unwrap();
 }

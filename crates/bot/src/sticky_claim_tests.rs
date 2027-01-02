@@ -115,3 +115,73 @@ async fn a_database_that_refuses_every_claim_is_asked_slowly() {
     assert_eq!(world.live(), [FIRST]);
     world.end().await;
 }
+
+/// If a late claim arrives after the first release and the late release commits in Postgres
+/// before losing its response, the retry sees zero rows but must still schedule the repost.
+#[tokio::test]
+async fn a_late_claim_whose_release_answer_is_lost_still_reposts() {
+    let mut world = World::new([]).await;
+    let relay = Relay::between(
+        &mut world,
+        RELEASE,
+        &[Break::Pass, Break::AnswerLost],
+        false,
+    )
+    .await;
+    let dead_pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(50))
+        .connect_lazy("postgres://127.0.0.1:1/dead")
+        .unwrap();
+    let Err(two_bot_discord::repost::UnclearClaim { not_posted, .. }) =
+        two_bot_discord::repost::claim_sticky(
+            &dead_pool,
+            super::GUILD_S,
+            super::CHANNEL_S,
+            "s0",
+            0,
+        )
+        .await
+    else {
+        panic!("dead pool must produce an UnclearClaim");
+    };
+
+    // Pass 1 runs at 1s and schedules a repost 5s later (t=6s); the late claim lands before t=6s
+    // so that repost returns Held, and pass 2 runs at 1s + 7s = 8s and loses its response.
+    super::sticky_lane_tests::due_again(world.pool()).await;
+    let chat_id = world.next_message().id.get();
+    world.bot.give_back_claim_with_late(
+        super::CHANNEL,
+        not_posted,
+        Some(chat_id),
+        Duration::from_secs(7),
+    );
+    soon(async {
+        while relay.remaining_breaks() > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // Wait briefly so pass 1's 0-row release finishes before inserting the late claim.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let now_ms = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    let granted = two_bot_core::sticky::store::claim_sticky_post(
+        world.pool(),
+        super::GUILD_S,
+        super::CHANNEL_S,
+        "s0",
+        now_ms,
+    )
+    .await
+    .unwrap();
+    assert!(granted.is_some(), "late claim inserted before first repost");
+
+    let moved = || matches!(world.live()[..], [current] if current > FIRST);
+    wait_for_timeout(
+        moved,
+        "the sticky below the message after lost late release",
+        3 * LONGER,
+    )
+    .await;
+    let current = world.live()[0];
+    only(world, current).await;
+}

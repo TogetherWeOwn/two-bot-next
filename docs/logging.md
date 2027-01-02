@@ -44,7 +44,7 @@ Docker explicitly sets `LOG_FORMAT=json`; native runs also default to JSON.
 | `version` | Bot release version (workspace semver), promoted from the flow span onto every flow line; `build_sha` identifies the exact image on every line |
 | `ref` | Member-facing reference: the line's `interaction_id` (or a message flow's message id) as 13 Crockford base-32 characters. 1:1 and reversible; see [Member-visible references](#member-visible-references) |
 | `command` | Flow label, names only: slash name plus subcommand names (`lfg create`), `component:<label>` / `modal:<label>` from a fixed table of the bot's own `custom_id` prefixes, or `message`. Never option values or free text |
-| `kind`, `outcome`, `error_class`, `duration_ms` | On `interaction_completed`: `slash`/`component`/`modal`/`message`; `ok`/`failed`/`panicked`/`cancelled`; a static class (`handler_error`, `handler_panic`, `dispatch_busy`, or the emitting `two_bot*` module); elapsed milliseconds |
+| `kind`, `outcome`, `error_class`, `duration_ms` | On `interaction_completed`: `slash`/`component`/`modal`/`message`; `ok`/`failed`/`panicked`/`cancelled`/`already_answered`; a static class (`handler_error`, `handler_panic`, `dispatch_busy`, or the emitting `two_bot*` module); elapsed milliseconds |
 | `spans` | Root-to-leaf list of named spans and typed fields; omitted when no span applies |
 | `code`, `count`, `hot_keys`, `revision` | Numeric bounded status/counters/revisions |
 | `signal`, `missing`, `reason`, `message_type` | Short bounded classifications/binding names, not raw provider data |
@@ -136,14 +136,21 @@ It adds no `.await` or I/O to the dispatch path.
   voice worker that is cold, paused or silent, is a failure. A permission or
   ownership refusal, a stale preview, a lobby card that closes during a press
   and a change that is still queued are not.
-- A lobby control above the responder's limit never runs, gets no reply and
-  finishes as `failed` (`lobby_dropped`).
+- Lobby controls may hold 12 of the responder's 16 places. One above that limit,
+  or above the 16, never runs and finishes as `failed`: `lobby_full` when a busy
+  reply was attempted, `lobby_dropped` when eight refused ones already wait or send.
+  One that holds a place does not run either if the send lane stays blocked or the
+  time to start its callback has passed: `lobby_late` when a busy reply was
+  attempted. In both cases it finishes as `lobby_unsent` when no busy reply could
+  start within 2.5 seconds of the press. If the admission storage fails instead, the
+  control does not run, gets no busy reply and finishes as `lobby_delivery`.
 - A voice or lobby reply that Discord does not confirm is also a failure
   (`voice_delivery`, `lobby_delivery`), unless an earlier one is recorded. It is
   never retried, so the member may see no reference.
 - A voice-room interaction above the responder's limit never runs and finishes
   as `failed`: `voice_busy` when a busy reply was attempted, `voice_dropped` when
-  that lane was full too and the member got no reply.
+  that lane was full too and the member got no reply, `voice_unsent` when the reply
+  could not start within 2.5 seconds of the press.
 - Each flow ends with one `interaction_completed` INFO line carrying `kind`,
   `outcome`, `error_class` (when failed) and `duration_ms`. Successful message
   flows stay silent, so volume tracks commands rather than chat. A dropped
@@ -152,6 +159,15 @@ It adds no `.await` or I/O to the dispatch path.
   not confirm is `help_delivery`. This includes each use that finds the send lane
   held by an earlier unconfirmed call. A use above the limits, or already too late
   to answer, is `help_dropped`: nothing is sent.
+- After a restart or a reconnect Discord can repeat a `/help` that the bot already
+  answered. The bot answers again, because the first reply may be lost. If Discord says
+  that the use already has a reply, the repeat finishes as `already_answered`: the member
+  sees one reply, and no metric or analytics row counts the repeat. There is one
+  exception: a repeated `/help command:…` above the member's or the shared limit on
+  running commands gets the busy reply. If Discord refuses that one too, the repeat still
+  finishes as `failed` with `dispatch_busy` and is counted. A repeat that never reaches
+  Discord still finishes as `help_dropped` or `help_delivery`, also when the first
+  attempt was `ok`. One `interaction_id` can therefore have two lines, one per attempt.
 - `set_completion_hook` lets one in-process observer count completions. Its
   `command_static` is a bounded label for metric dimensions: a built-in slash
   name or a fixed component label, never a custom command name.
@@ -190,7 +206,10 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `gateway_resumed` | RESUMED processed and checkpoint committed; `shard` |
 | `shard_closed` | Gateway close received; optional `code`, no close reason/session |
 | `gateway_reconnect_failed` | Twilight reconnect failed; retry/backoff remain Twilight-owned; `wait_ms` (completed non-growing 500 ms–1 s decorrelation wait before the next receive) |
-| `gateway_backlog_full` | The dispatch queue filled and reading paused until a slot freed; `capacity`, `waited_ms`. At most one line a minute, and `waited_ms` covers only the logged pause, so later pauses can be longer. `two_bot_gateway_dispatch_waits_total` counts every pause |
+| `gateway_backlog_full` | The dispatch queue filled (and the 1,024 events it may hold during a cold resume) and reading paused until a slot freed; `capacity`, `waited_ms`. At most one line a minute, and `waited_ms` covers only the logged pause, so later pauses can be longer. `two_bot_gateway_dispatch_waits_total` counts every pause |
+| `gateway_refresh_started`, `gateway_refresh_finished` | A cold resume leaves the resumed session for a new one: `unfinished_rsvps` (taken and not finished, not all of them acknowledged), then `unobserved_ms`: what Discord sent in that time may be lost, and nothing counts it. Without an answered heartbeat (`unread`) it starts when the bot connected |
+| `gateway_refresh_lost_events` | The bot could not keep up before that: `skipped` dispatches were not processed, `unread` if Discord had not confirmed in time that nothing more was on its way |
+| `gateway_session_refused` | Discord refused to continue the session, so events may be lost; one WARN per lost session. Optional `code` (4007 or 4009), absent for an invalid session (opcode 9). No event count, because none can be known. `two_bot_gateway_sessions_refused_total` counts the sessions |
 | `gateway_failed` | Durable gateway task failed; no SQL/task error or URL |
 | `live_generation_retired` | Dormant live-hub intake retires a pending or active generation; `reason` is `disconnect`, `session_changed`, `guild_baseline_changed`, `baseline_timeout`, `member_request_refused` or `dispatch_refused` |
 | `live_delivery_failed` | Dormant live-hub worker drops a delta; `reason` is `queue_full` (DEBUG), `expired`, `retry_exhausted` or `rejected` |
@@ -199,6 +218,8 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `live_feed_down` | The first failed post after a good one; `reason` is `rejected`, `unavailable` or `timeout`. Retries go on without more lines |
 | `live_feed_restored` | A post was accepted again; `failures` |
 | `live_feed_too_large` | More rooms or people than the contract allows; nothing is posted |
+| `gateway_request_refused` | Discord sent `RATE_LIMITED`; `opcode` of the refused request (8 is the member list), `wait_ms` until Discord takes it again, and `asks_again`, which is true when the bot repeats it then |
+| `member_list_request_failed` | The member list request could not be handed to the gateway connection |
 | `http_listening` | Listener bound; `addr` (bind address only) |
 | `startup_phase_finished` | Boot step finished; `startup_phase` and monotonic `duration_ms` |
 | `command_registry_published` | Discord stored the guild command set; `count`, and `/music`'s `music_subcommands` and `music_lyrics`, read from its receipt |

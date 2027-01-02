@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 RUNNER = Path(__file__).with_name("side_by_side.py")
@@ -25,12 +26,12 @@ class SideBySideTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
 
-    def runner(self, *arguments, **environment):
+    def runner(self, *arguments: str, **environment: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(RUNNER), *arguments], cwd=self.folder, capture_output=True, text=True, timeout=60,
             env=os.environ | {"SIDE_BY_SIDE_DIR": str(self.folder / "state"), RUNNER_VARIABLE: "set"} | environment)
 
-    def start(self, name, script, *arguments, **environment):
+    def start(self, name: str, script: str, *arguments: str, **environment: str) -> None:
         program = self.folder / f"{name}-0123456789abcdef"
         program.write_text(f"#!/bin/sh\n{script}\n")
         program.chmod(0o755)
@@ -56,6 +57,21 @@ class SideBySideTests(unittest.TestCase):
         self.start("another", shares, "sharing-2")
         result = self.runner("finish")
         self.assertIn("3 programs passed, 0 failed", result.stdout)
+
+    def test_the_busy_rollback_programs_run_alone_after_the_others(self):
+        self.start("first", MEET, "first", "last")
+        for name in ("gateway_milestone_rollback", "rollback_erased_members"):
+            self.start(name, f"[ -e last.done ] || exit 1\n{ALONE}", CARGO_PKG_NAME="two-bot-cutover")
+        self.start("last", "touch last.here; sleep 0.5; touch last.done")
+        self.assertIn("4 programs passed, 0 failed", self.runner("finish").stdout)
+
+    def test_a_program_that_holds_the_server_needs_no_slot(self):
+        self.start("it", "touch server.done", CARGO_PKG_NAME="two-bot-testsupport", SIDE_BY_SIDE_SLOTS="0")
+        for _ in range(100):
+            if (self.folder / "server.done").exists():
+                return
+            time.sleep(0.1)
+        self.fail("waits for a slot that others can hold while they wait for the server")
 
     def test_waiting_for_a_turn_does_not_keep_a_slot(self):
         slots = {"SIDE_BY_SIDE_SLOTS": "2"}

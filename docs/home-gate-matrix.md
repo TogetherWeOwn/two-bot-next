@@ -52,17 +52,18 @@ two jobs are conditional and absent from `/readyz` until their gate is set.
 | `feeds` | `TWO_ANNOUNCEMENTS`, `TWO_FEED_POLL_SECONDS` | announcements | **parked** (gate unset, fence refuses) | YouTube and RSS relays post to channels. |
 | `giveaway_countdown` | `TWO_AUTOMATIONS` | automations | **parked** (gate unset, fence refuses) | Live countdown on giveaway posts. |
 | `giveaway_draw` | `TWO_AUTOMATIONS` | automations | **parked** (gate unset, fence refuses) | Winners drawn and announced when a giveaway ends. |
-| `lfg_sweep` | `TWO_ANNOUNCEMENTS` | announcements | **parked** (gate unset, fence refuses) | Open LFG posts refresh and expire. |
+| `lfg_sweep` | `TWO_ANNOUNCEMENTS` or `TWO_LFG_PILOT_CHANNEL_ID` | announcements or lfg_pilot | env decides: runs with the LFG pilot (**parked** when measured) | LFG posts close 15 minutes after their start and refresh. |
 | `retention` | `TWO_RETENTION_MODE` | none | running (`execute`) | Stored activity expires on schedule (privacy promise). |
 | `voice_heat` | `TWO_RETENTION_MODE` | none | running (needs `execute`) | Voice activity heat for room seeding. |
 | `event_social` | `TWO_EVENT_SOCIAL_WEBHOOK_URL`, `TWO_EVENT_SOCIAL_WEBHOOK_SECRET` | none | running | Event promotion webhook delivery. |
 | `retention_alerts` | `TWO_RETENTION_ALERT_WEBHOOK_URL`, `TWO_RETENTION_ALERT_WEBHOOK_SECRET` | none | not registered (gate unset) | Private delivery of retention alerts. No member-facing effect. |
 | `member_count` | `TWO_MEMBER_COUNT` | none | not registered (gate unset); home guild only | Private count of who would be a Member by shared voice time. Changes no role. |
+| `retention_unqueued` | `TWO_RETENTION_MODE` | none | running (needs `execute`) | Count of servers whose removal was missed. No member-facing effect. |
 | `automod_expiry` | `TWO_AUTOMOD` | automod | not registered (gate unset); idle on live while `automod` is refused | Repeat-offence history expires. |
 | `steam_import` | `TWO_BOT_STEAM_IMPORT_ENABLED` | none | not registered (gate unset) | Steam game snapshot for the website. |
 
-`lfg_sweep` rides `announcements`, not `lfg_pilot`. The LFG pilot commands are
-live-cleared; their post refresh is not.
+`lfg_sweep` runs wherever `/lfg` works: with `announcements` on or in the LFG
+pilot. Without it, started games stay open and fill the limit of 20 open posts.
 
 ## Commands
 
@@ -96,8 +97,8 @@ Nothing here is changed. Each step is its own reviewed change.
 1. **`community_scorecard`.** Set `TWO_COMMUNITY_SCORECARD=1`. Unfenced, posts
    nothing, also publishes `/attendance`. A mid-week start fails closed.
 2. **`audit_retry`.** Set one `DISCORD_*_LOG_CHANNEL_ID`. Unfenced, staff-facing.
-3. **`feeds`, `lfg_sweep`.** Add `announcements` to `LIVE_CLEARED_CAPABILITIES`,
-   then set `TWO_ANNOUNCEMENTS=1`. Also opens `/rsvp`, `/lfg*` and `/feed-*`.
+3. **`feeds`.** Add `announcements` to `LIVE_CLEARED_CAPABILITIES`, then set
+   `TWO_ANNOUNCEMENTS=1`. Also opens `/rsvp`, `/lfg*` and `/feed-*`.
 4. **`scheduled_messages`, `giveaway_countdown`, `giveaway_draw`.** Add
    `automations`, then set `TWO_AUTOMATIONS=1`. Also opens custom commands,
    `/schedule`, `/sticky` and `/giveaway`. Draws pick winners: last of the posters.
@@ -107,5 +108,8 @@ Nothing here is changed. Each step is its own reviewed change.
    `TWO_SELF_ROLE_PANELS`.
 6. **`member_unban_sweep`.** Clear `moderation`, admit the live guild in the member
    list, then set `TWO_MODERATION=1`. Critical tier: opens bans, kicks and purges.
-7. **`automod_expiry`.** Clear `automod`, then set `TWO_AUTOMOD=1`. Critical tier:
-   the gateway only fills the job's slot once `automod` is permitted.
+7. **`automod_expiry`.** First confirm that the deployed bot's `DATABASE_URL` is
+   direct, with [the check that never prints it](automod-operator-guide.md#crash-recovery-needs-a-direct-connection).
+   Behind a transaction pooler, crash recovery can miss messages. Then clear
+   `automod` and set `TWO_AUTOMOD=1`. Critical tier: the gateway only fills the
+   job's slot once `automod` is permitted.

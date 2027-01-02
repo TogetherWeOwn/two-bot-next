@@ -9,7 +9,6 @@ use super::{ActivityOutcome, CHANNEL_S, GUILD_S};
 use crate::discord_test_common::ScriptedResponse;
 use sqlx::PgPool;
 use std::time::Duration;
-use tokio::task::JoinSet;
 use two_bot_core::funnel::now_millis_for_test;
 use two_bot_core::sticky::store;
 
@@ -97,6 +96,7 @@ async fn a_new_process_ends_the_lock_that_the_old_one_left() {
     })
     .await;
     old.abort();
+    assert!(old.await.unwrap_err().is_cancelled());
     drop(world.bot.dispatch_guard());
     assert_eq!(world.live(), [FIRST, post]);
     assert!(lock(world.pool()).await.unwrap().0);
@@ -114,10 +114,11 @@ async fn a_clean_up_never_ends_the_lock_of_something_else() {
     let open = || Some((false, None));
     let unknown = || Some((true, None));
     let newer = || Some((true, Some("newer".to_owned())));
-    let cases: [(&[Step], &[Step], _); 13] = [
+    let cases: [(&[Step], &[Step], _); 14] = [
         (&[Text], &[], open()),
         (&[Text], &[Text], open()),
         (&[Text], &[Unknown], unknown()),
+        (&[Text], &[Unknown, Unknown], unknown()),
         (&[Text], &[Unknown, Text], open()),
         (&[Text], &[Text, Claim], newer()),
         (&[Text], &[Remove], None),
@@ -129,26 +130,24 @@ async fn a_clean_up_never_ends_the_lock_of_something_else() {
         (&[Remove, Text], &[], open()),
         (&[Remove, Text, Claim], &[], newer()),
     ];
-    let mut worlds = JoinSet::new();
+    // Run sequentially so 14 concurrent databases do not delay `take(*step)`
+    // past the 100 ms mock POST response window.
     for (during_the_post, during_the_wait, expected) in cases {
-        worlds.spawn(async move {
-            let world = World::new([rate_limited(0.05)]).await;
-            let post = post_that_loses_its_claim(&world, during_the_post).await;
-            for step in during_the_wait {
-                take(*step, world.pool()).await;
+        let world = World::new([rate_limited(0.05)]).await;
+        let post = post_that_loses_its_claim(&world, during_the_post).await;
+        for step in during_the_wait {
+            take(*step, world.pool()).await;
+        }
+        assert!(world.live().contains(&post));
+        world.pass(10).await;
+        soon(async {
+            while world.live().contains(&post) || !world.kept().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert!(world.live().contains(&post));
-            world.pass(10).await;
-            soon(async {
-                while world.live().contains(&post) || !world.kept().await.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await;
-            let lock = lock(world.pool()).await;
-            assert_eq!(lock, expected, "{during_the_post:?} {during_the_wait:?}");
-            world.end().await;
-        });
+        })
+        .await;
+        let lock = lock(world.pool()).await;
+        assert_eq!(lock, expected, "{during_the_post:?} {during_the_wait:?}");
+        world.end().await;
     }
-    worlds.join_all().await;
 }
