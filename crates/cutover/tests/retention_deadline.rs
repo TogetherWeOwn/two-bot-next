@@ -5,7 +5,7 @@
 //! passed.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use sqlx::PgPool;
@@ -23,6 +23,15 @@ const SOON: Duration = Duration::from_secs(5);
 /// A run has this long until its commit for the 25 deletions of [`many_requests`], also on a
 /// busy machine. The commit lasts until then, and the database allows it 15 seconds.
 const UNTIL_THE_COMMIT_ENDS: Duration = Duration::from_secs(8);
+/// Retries a timed window when a stall before the first look uses up its budget.
+const START_ATTEMPTS: usize = 3;
+
+fn retry_late(case: &str, attempt: usize) {
+    eprintln!(
+        "RETRY retention deadline {case} ({}/{START_ATTEMPTS}): started late",
+        attempt + 1
+    );
+}
 
 async fn database() -> Option<TestDatabase> {
     database_at(&sqlx::migrate!("./migrations")).await
@@ -77,16 +86,21 @@ async fn due_in(pool: &PgPool, sql: &'static str, guild: &str, left: Duration) -
     (before + left, Instant::now() + left)
 }
 
-/// A run that starts before `due` and commits after it.
-async fn run_across(pool: &PgPool, due: Due, bot_is_out: bool) -> RetentionReport {
+/// A run that starts before `due` and commits after it, or `None` if it had already
+/// reached its deadline by the first look so the caller can set a fresh deadline and retry.
+async fn try_run_across(pool: &PgPool, due: Due, bot_is_out: bool) -> Option<RetentionReport> {
     let looks = AtomicUsize::new(0);
+    let on_time = AtomicBool::new(true);
     let look = |guilds: &[String]| -> HashSet<String> {
         if looks.fetch_add(1, Ordering::SeqCst) == 0 {
-            assert!(Instant::now() < due.0, "the run started on time");
-            // A run gives up three seconds after its last look, so most of the wait is here.
-            let spare = due.0 - Duration::from_secs(2);
-            std::thread::sleep(spare.saturating_duration_since(Instant::now()));
-        } else {
+            if Instant::now() >= due.0 {
+                on_time.store(false, Ordering::SeqCst);
+            } else {
+                // A run gives up three seconds after its last look, so most of the wait is here.
+                let spare = due.0 - Duration::from_secs(2);
+                std::thread::sleep(spare.saturating_duration_since(Instant::now()));
+            }
+        } else if on_time.load(Ordering::SeqCst) {
             std::thread::sleep(due.1.saturating_duration_since(Instant::now()));
         }
         guilds.iter().filter(|_| bot_is_out).cloned().collect()
@@ -95,8 +109,11 @@ async fn run_across(pool: &PgPool, due: Due, bot_is_out: bool) -> RetentionRepor
         run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), look)
             .await
             .unwrap();
+    if !on_time.into_inner() {
+        return None;
+    }
     assert_eq!(looks.into_inner(), 2);
-    report
+    Some(report)
 }
 
 /// Member rows and queued purges that are left.
@@ -122,41 +139,57 @@ async fn alerts(pool: &PgPool) -> Vec<(i64, i64, bool)> {
 
 #[tokio::test]
 async fn a_purge_that_finishes_late_is_reported_and_one_on_time_is_not() {
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    removed(pool, LATE).await;
-    removed(pool, ON_TIME).await;
-    due_in(pool, PURGE_DUE_IN, ON_TIME, Duration::from_secs(60)).await;
-    let due = due_in(pool, PURGE_DUE_IN, LATE, SOON).await;
-    let report = run_across(pool, due, true).await;
-    assert_eq!(report.guild_rows_purged, 2);
-    assert_eq!(left(pool).await, (0, 0));
-    assert_eq!(report.guild_purges_overdue, 1, "no later run can see it");
-    assert_eq!(alerts(pool).await, [(0, 1, true)]);
-    db.close().await.unwrap();
+    for attempt in 0..START_ATTEMPTS {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        removed(pool, LATE).await;
+        removed(pool, ON_TIME).await;
+        due_in(pool, PURGE_DUE_IN, ON_TIME, Duration::from_secs(60)).await;
+        let due = due_in(pool, PURGE_DUE_IN, LATE, SOON).await;
+        let Some(report) = try_run_across(pool, due, true).await else {
+            retry_late("purge", attempt);
+            db.close().await.unwrap();
+            continue;
+        };
+        assert_eq!(report.guild_rows_purged, 2);
+        assert_eq!(left(pool).await, (0, 0));
+        assert_eq!(report.guild_purges_overdue, 1, "no later run can see it");
+        assert_eq!(alerts(pool).await, [(0, 1, true)]);
+        db.close().await.unwrap();
+        return;
+    }
+    panic!("the run started on time");
 }
 
 #[tokio::test]
 async fn a_held_purge_is_reported_by_the_run_in_which_its_deadline_passes() {
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
     const SINCE: &str = "SELECT enqueued_at::text FROM retention_guild_purge_queue";
-    removed(pool, LATE).await;
-    let due = due_in(pool, PURGE_DUE_IN, LATE, SOON).await;
-    let since: String = sqlx::query_scalar(SINCE).fetch_one(pool).await.unwrap();
-    let report = run_across(pool, due, false).await;
-    assert_eq!(report.guild_purges_unconfirmed, 1);
-    assert_eq!(left(pool).await, (1, 1));
-    let still: String = sqlx::query_scalar(SINCE).fetch_one(pool).await.unwrap();
-    assert_eq!(still, since, "the original time is kept");
-    assert_eq!(report.guild_purges_overdue, 1);
-    assert_eq!(alerts(pool).await, [(1, 1, true)]);
-    let held = |_: &[String]| HashSet::new();
-    run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), held)
-        .await
-        .unwrap();
-    assert_eq!(alerts(pool).await, [(1, 1, true)], "no repeat");
-    db.close().await.unwrap();
+    for attempt in 0..START_ATTEMPTS {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        removed(pool, LATE).await;
+        let due = due_in(pool, PURGE_DUE_IN, LATE, SOON).await;
+        let since: String = sqlx::query_scalar(SINCE).fetch_one(pool).await.unwrap();
+        let Some(report) = try_run_across(pool, due, false).await else {
+            retry_late("held purge", attempt);
+            db.close().await.unwrap();
+            continue;
+        };
+        assert_eq!(report.guild_purges_unconfirmed, 1);
+        assert_eq!(left(pool).await, (1, 1));
+        let still: String = sqlx::query_scalar(SINCE).fetch_one(pool).await.unwrap();
+        assert_eq!(still, since, "the original time is kept");
+        assert_eq!(report.guild_purges_overdue, 1);
+        assert_eq!(alerts(pool).await, [(1, 1, true)]);
+        let held = |_: &[String]| HashSet::new();
+        run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), held)
+            .await
+            .unwrap();
+        assert_eq!(alerts(pool).await, [(1, 1, true)], "no repeat");
+        db.close().await.unwrap();
+        return;
+    }
+    panic!("the run started on time");
 }
 
 /// Nothing is due while the bot is in the server. Once it may be out again, or is, the
@@ -200,19 +233,27 @@ async fn a_purge_is_not_late_while_the_bot_is_known_to_be_in_the_server() {
 
 #[tokio::test]
 async fn a_member_request_that_finishes_late_is_reported_and_one_on_time_is_not() {
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    for guild in [LATE, ON_TIME] {
-        member_of(pool, guild).await;
-        request_user_deletion(pool, guild, MEMBER).await.unwrap();
+    for attempt in 0..START_ATTEMPTS {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        for guild in [LATE, ON_TIME] {
+            member_of(pool, guild).await;
+            request_user_deletion(pool, guild, MEMBER).await.unwrap();
+        }
+        due_in(pool, REQUEST_DUE_IN, ON_TIME, Duration::from_secs(60)).await;
+        let due = due_in(pool, REQUEST_DUE_IN, LATE, SOON).await;
+        let Some(report) = try_run_across(pool, due, true).await else {
+            retry_late("member request", attempt);
+            db.close().await.unwrap();
+            continue;
+        };
+        assert_eq!(report.deletions_completed, 2);
+        assert_eq!(left(pool).await, (0, 0));
+        assert_eq!(report.deletions_overdue, 1, "no later run can see it");
+        db.close().await.unwrap();
+        return;
     }
-    due_in(pool, REQUEST_DUE_IN, ON_TIME, Duration::from_secs(60)).await;
-    let due = due_in(pool, REQUEST_DUE_IN, LATE, SOON).await;
-    let report = run_across(pool, due, true).await;
-    assert_eq!(report.deletions_completed, 2);
-    assert_eq!(left(pool).await, (0, 0));
-    assert_eq!(report.deletions_overdue, 1, "no later run can see it");
-    db.close().await.unwrap();
+    panic!("the run started on time");
 }
 
 /// 35 member requests in the order in which a run takes them, 25 at a time. Of the first 25
@@ -262,14 +303,34 @@ async fn every_deadline_that_passes_during_a_run_is_counted() {
     let pool = db.pool();
     let mut counted = Vec::new();
 
-    let due = many_requests(pool, Duration::from_secs(2)).await;
-    let look = |guilds: &[String]| -> HashSet<String> {
-        assert!(Instant::now() < due.0, "the run started on time");
-        std::thread::sleep(due.1.saturating_duration_since(Instant::now()));
-        guilds.iter().cloned().collect()
+    let report = {
+        let mut dry_report = None;
+        for attempt in 0..START_ATTEMPTS {
+            let due = many_requests(pool, Duration::from_secs(2)).await;
+            let on_time = AtomicBool::new(true);
+            let look = |guilds: &[String]| -> HashSet<String> {
+                if Instant::now() >= due.0 {
+                    on_time.store(false, Ordering::SeqCst);
+                } else {
+                    std::thread::sleep(due.1.saturating_duration_since(Instant::now()));
+                }
+                guilds.iter().cloned().collect()
+            };
+            let dry = run_retention_with_cutover(
+                pool,
+                RetentionMode::DryRun,
+                V12Cutover::default(),
+                look,
+            );
+            let report = dry.await.unwrap();
+            if on_time.into_inner() {
+                dry_report = Some(report);
+                break;
+            }
+            retry_late("dry run", attempt);
+        }
+        dry_report.expect("the run started on time")
     };
-    let dry = run_retention_with_cutover(pool, RetentionMode::DryRun, V12Cutover::default(), look);
-    let report = dry.await.unwrap();
     counted.push((report.deletions_completed, report.deletions_overdue));
 
     for in_the_commit in [false, true] {
@@ -289,8 +350,16 @@ async fn every_deadline_that_passes_during_a_run_is_counted() {
             assert_eq!(in_time_by_its_own_times, 22, "only the commit was late");
             report
         } else {
-            let due = many_requests(pool, SOON).await;
-            run_across(pool, due, true).await
+            let mut execute_report = None;
+            for attempt in 0..START_ATTEMPTS {
+                let due = many_requests(pool, SOON).await;
+                if let Some(report) = try_run_across(pool, due, true).await {
+                    execute_report = Some(report);
+                    break;
+                }
+                retry_late("execute run", attempt);
+            }
+            execute_report.expect("the run started on time")
         };
         assert!(report.pending_truncated);
         counted.push((report.deletions_completed, report.deletions_overdue));
