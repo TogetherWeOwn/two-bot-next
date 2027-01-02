@@ -1561,8 +1561,13 @@ mod tests {
         let returned_ids: Vec<&str> = feed.data.iter().map(|g| g.id.as_str()).collect();
         assert_eq!(returned_ids, ["lfg-open-full", "lfg-open-ok"]);
         let raw_json = serde_json::to_string(&feed).expect("serialize");
-        for secret in ["member-1", "member-2", "member-3", "444444444444444444"] {
-            assert!(!raw_json.contains(secret), "leaked identity {secret}");
+        for (label, forbidden) in [
+            ("signup_1", "member-1"),
+            ("signup_2", "member-2"),
+            ("signup_3", "member-3"),
+            ("creator", "444444444444444444"),
+        ] {
+            assert!(!raw_json.contains(forbidden), "leaked {label} identity");
         }
 
         // Open group wins over earlier full group.
