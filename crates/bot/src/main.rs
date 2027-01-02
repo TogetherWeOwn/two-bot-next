@@ -686,8 +686,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let _ = latch_rx.wait_for(|latched| *latched).await;
         *lock_latch_mark(&latch_mark_task) = Some(Instant::now());
     });
-    let worker_supervisors: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worker_supervisors: WorkerSupervisors = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let automod_slot: automod_gateway::Slot = Arc::default();
     let gateway_task = if let Ok((token, _, guild_id)) = gateway_prerequisites(&config) {
@@ -935,14 +934,18 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     )
                     .map(|feed| feed.start(worker_shutdown.subscribe()));
                     let feeds_site = live_feed.is_some();
-                    lock_worker_supervisors(&worker_supervisors_task).extend(live_feed);
+                    if let Some(supervisor) = live_feed {
+                        lock_worker_supervisors(&worker_supervisors_task)
+                            .push(("live_feed", supervisor));
+                    }
                     let (raid, raid_supervisor) = raid_runtime::start_from_env(
                         pool.clone(),
                         raid_executor.clone(),
                         guild_id,
                         worker_shutdown.subscribe(),
                     );
-                    lock_worker_supervisors(&worker_supervisors_task).push(raid_supervisor);
+                    lock_worker_supervisors(&worker_supervisors_task)
+                        .push(("raid_runtime", raid_supervisor));
                     let (join_chain, risk_supervisor) = join_risk_runtime::chain_from_env(
                         pool.clone(),
                         raid_executor.clone(),
@@ -952,7 +955,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     );
                     pipeline.set_join_observer(join_chain);
                     if let Some(supervisor) = risk_supervisor {
-                        lock_worker_supervisors(&worker_supervisors_task).push(supervisor);
+                        lock_worker_supervisors(&worker_supervisors_task)
+                            .push(("join_risk_runtime", supervisor));
                     }
                     if let Some((containment, supervisor)) = containment_runtime::start_from_env(
                         pool.clone(),
@@ -960,7 +964,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         guild_id,
                         worker_shutdown.subscribe(),
                     ) {
-                        lock_worker_supervisors(&worker_supervisors_task).push(supervisor);
+                        lock_worker_supervisors(&worker_supervisors_task)
+                            .push(("containment_runtime", supervisor));
                         pipeline.set_audit_entry_observer(containment);
                     }
                     let vars: std::collections::HashMap<String, String> =
@@ -1196,9 +1201,30 @@ async fn run(cli_args: &[String], row_staging: bool) {
         .drain(..)
         .collect::<Vec<_>>();
     join_worker_supervisors(supervisors, &latch_mark).await;
-    join_worker_supervisors(flush_task.into_iter().collect(), &latch_mark).await;
-    join_worker_supervisors(capture_task.into_iter().collect(), &latch_mark).await;
-    join_worker_supervisors(sizing_task.into_iter().collect(), &latch_mark).await;
+    join_worker_supervisors(
+        flush_task
+            .into_iter()
+            .map(|task| ("game_activity_flush", task))
+            .collect(),
+        &latch_mark,
+    )
+    .await;
+    join_worker_supervisors(
+        capture_task
+            .into_iter()
+            .map(|task| ("event_capture", task))
+            .collect(),
+        &latch_mark,
+    )
+    .await;
+    join_worker_supervisors(
+        sizing_task
+            .into_iter()
+            .map(|task| ("event_store_sizing", task))
+            .collect(),
+        &latch_mark,
+    )
+    .await;
     if result.is_err() {
         tracing::error!(
             msg = "shutdown_failed",
@@ -1451,9 +1477,12 @@ fn lock_latch_mark(
     latch_mark.lock().expect("latch mark")
 }
 
+type NamedSupervisor = (&'static str, tokio::task::JoinHandle<()>);
+type WorkerSupervisors = Arc<std::sync::Mutex<Vec<NamedSupervisor>>>;
+
 fn lock_worker_supervisors(
-    supervisors: &std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
-) -> std::sync::MutexGuard<'_, Vec<tokio::task::JoinHandle<()>>> {
+    supervisors: &std::sync::Mutex<Vec<NamedSupervisor>>,
+) -> std::sync::MutexGuard<'_, Vec<NamedSupervisor>> {
     #[expect(
         clippy::expect_used,
         reason = "worker supervisor list critical sections perform only Vec push, extend and drain"
@@ -1468,10 +1497,10 @@ fn lock_worker_supervisors(
 /// budget still reaps an already-finished supervisor and only aborts one
 /// that outlived the deadline it already had concurrently.
 async fn join_worker_supervisors(
-    supervisors: Vec<tokio::task::JoinHandle<()>>,
+    supervisors: Vec<NamedSupervisor>,
     latch_mark: &std::sync::Mutex<Option<Instant>>,
 ) {
-    for mut supervisor in supervisors {
+    for (task_name, mut supervisor) in supervisors {
         let elapsed = lock_latch_mark(latch_mark)
             .map(|latched_at| latched_at.elapsed())
             .unwrap_or_default();
@@ -1480,6 +1509,7 @@ async fn join_worker_supervisors(
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::error!(
+                    task = task_name,
                     panicked = error.is_panic(),
                     "worker supervisor ended abnormally during shutdown join"
                 );
@@ -1488,6 +1518,8 @@ async fn join_worker_supervisors(
                 tracing::error!(
                     event = "worker_supervisor",
                     error_class = "worker_shutdown_join_exceeded",
+                    task = task_name,
+                    elapsed_ms = elapsed.as_millis() as u64,
                     budget_ms = budget.as_millis() as u64,
                     "worker supervisor did not finish within the remaining shutdown deadline; aborting it, so its worker drain is cut short"
                 );

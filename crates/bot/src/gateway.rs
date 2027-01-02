@@ -492,12 +492,14 @@ struct CheckpointState {
 /// restoration. Never overwrite Draining, a new generation or a newer Ready
 /// with a saved snapshot.
 async fn checkpoint_io<T>(
+    operation: &'static str,
     state: &RwLock<GatewayState>,
     generation: &AtomicU64,
     checkpoints: &std::sync::Mutex<CheckpointState>,
     deadline: std::time::Duration,
-    operation: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+    future: impl std::future::Future<Output = Result<T, sqlx::Error>>,
 ) -> Result<T, sqlx::Error> {
+    let started = tokio::time::Instant::now();
     let (observed_generation, may_arm) = {
         let state = state.read().await;
         let current = generation.load(Ordering::Acquire);
@@ -536,7 +538,7 @@ async fn checkpoint_io<T>(
         true
     };
     let (result, slow) = {
-        let save = tokio::time::timeout(deadline, operation);
+        let save = tokio::time::timeout(deadline, future);
         tokio::pin!(save);
         tokio::select! {
             biased;
@@ -546,9 +548,19 @@ async fn checkpoint_io<T>(
     };
     let result = match result {
         Ok(result) => result,
-        Err(_) => Err(sqlx::Error::InvalidArgument(
-            "gateway checkpoint deadline exceeded".into(),
-        )),
+        Err(_) => {
+            tracing::warn!(
+                operation,
+                deadline_ms = deadline.as_millis() as u64,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                slow,
+                observed_generation,
+                "gateway checkpoint deadline exceeded"
+            );
+            Err(sqlx::Error::InvalidArgument(format!(
+                "gateway checkpoint deadline exceeded: {operation}"
+            )))
+        }
     };
     if !slow && result.is_ok() {
         return result;
@@ -1865,6 +1877,7 @@ fn apply_dispatch<I: InviteSource>(
             ) {
                 handle
                     .block_on(checkpoint_io(
+                        "self_role_reaction",
                         worker_state,
                         generation,
                         checkpoints,
@@ -1968,6 +1981,7 @@ fn apply_dispatch<I: InviteSource>(
         }
         if dispatch_error.is_none() {
             let retention_result = handle.block_on(checkpoint_io(
+                "retention_lifecycle",
                 worker_state,
                 generation,
                 checkpoints,
@@ -1997,6 +2011,7 @@ fn apply_dispatch<I: InviteSource>(
         if !requests.is_empty() {
             let guard = record_guard.as_ref();
             let drain_outcome = handle.block_on(checkpoint_io(
+                "leveling_drain",
                 worker_state,
                 generation,
                 checkpoints,
@@ -2211,6 +2226,7 @@ fn apply_dispatch<I: InviteSource>(
         }
         (
             handle.block_on(checkpoint_io(
+                "commit_dispatch",
                 worker_state,
                 generation,
                 checkpoints,
@@ -2473,6 +2489,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let (saved, replay_limit) = crate::logging::time_startup(
         "checkpoint_runner_state",
         checkpoint_io(
+            "load_runner_state",
             &state,
             &generation,
             &checkpoints,
@@ -3405,6 +3422,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         ));
                     }
                     let committed = handle.block_on(checkpoint_io(
+                        "commit_activity",
                         &worker_state,
                         &generation,
                         &checkpoints,
@@ -3435,6 +3453,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         return Ok(());
                     }
                     let advanced = handle.block_on(checkpoint_io(
+                        "advance",
                         &worker_state,
                         &generation,
                         &checkpoints,
@@ -3454,6 +3473,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 }
                 ReceivedWork::Clear(deadline, cursor, activity) => {
                     let cleared = handle.block_on(checkpoint_io(
+                        "session_ended",
                         &worker_state,
                         &generation,
                         &checkpoints,
@@ -3498,6 +3518,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     if unverified {
                         handle
                             .block_on(checkpoint_io(
+                                "unverify",
                                 &worker_state,
                                 &generation,
                                 &checkpoints,
@@ -3515,6 +3536,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     if let Some(event) = foreign_return {
                         handle
                             .block_on(checkpoint_io(
+                                "foreign_return_retention",
                                 &worker_state,
                                 &generation,
                                 &checkpoints,
@@ -3634,6 +3656,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     .map(|pending| (pending.write, pending.timer))
                     .unzip();
                 let committed = handle.block_on(checkpoint_io(
+                    "commit_funnel_group",
                     &worker_state,
                     &generation,
                     &checkpoints,
@@ -3881,6 +3904,7 @@ async fn onboarding_queue(
     let mut queue_tick = tokio::time::interval(std::time::Duration::from_millis(50));
     queue_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     checkpoint_io(
+        "recover_onboarding_jobs",
         &state,
         &generation,
         &checkpoints,
@@ -3897,13 +3921,20 @@ async fn onboarding_queue(
             }
         }
         if queue_dirty && feature_jobs.len() < ONBOARDING_WORKER_LIMIT {
-            if let Some(saved) = checkpoint_io(&state, &generation, &checkpoints, deadline, async {
-                if delivery.is_some() {
-                    store.claim_onboarding_interaction().await
-                } else {
-                    store.claim_onboarding_job().await
-                }
-            })
+            if let Some(saved) = checkpoint_io(
+                "claim_onboarding_job",
+                &state,
+                &generation,
+                &checkpoints,
+                deadline,
+                async {
+                    if delivery.is_some() {
+                        store.claim_onboarding_interaction().await
+                    } else {
+                        store.claim_onboarding_job().await
+                    }
+                },
+            )
             .await?
             {
                 let live = live_interactions.lock().await.remove(&saved.id);
@@ -4126,6 +4157,7 @@ async fn onboarding_queue(
                     });
                 } else {
                     checkpoint_io(
+                        "finish_interrupted_onboarding_job",
                         &state,
                         &generation,
                         &checkpoints,
@@ -4157,6 +4189,7 @@ async fn onboarding_queue(
                     )))) => {
                         if let Some(id) = delivery.take() {
                             checkpoint_io(
+                                "release_onboarding_job",
                                 &state,
                                 &generation,
                                 &checkpoints,
@@ -4171,6 +4204,7 @@ async fn onboarding_queue(
                     _ => return Err(onboarding_worker_failure(OnboardingWorkerFailure::Join)),
                 };
                 checkpoint_io(
+                    "finish_onboarding_job",
                     &state,
                     &generation,
                     &checkpoints,
@@ -4664,6 +4698,7 @@ mod tests {
         async fn checkpoint_io_quick_save_stays_connected() {
             let state = RwLock::new(GatewayState::Connected);
             checkpoint_io(
+                "test_quick_save",
                 &state,
                 &AtomicU64::new(0),
                 &Default::default(),
@@ -4684,13 +4719,20 @@ mod tests {
             let state = RwLock::new(GatewayState::Connected);
             let generation = AtomicU64::new(0);
             let saves = Default::default();
-            checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
-                sleep(CHECKPOINT_IO_GRACE / 2).await;
-                assert_eq!(*state.read().await, GatewayState::Connected);
-                sleep(CHECKPOINT_IO_GRACE).await;
-                assert_eq!(*state.read().await, GatewayState::Armed);
-                Ok(())
-            })
+            checkpoint_io(
+                "test_slow_save",
+                &state,
+                &generation,
+                &saves,
+                CHECKPOINT_IO_MAX,
+                async {
+                    sleep(CHECKPOINT_IO_GRACE / 2).await;
+                    assert_eq!(*state.read().await, GatewayState::Connected);
+                    sleep(CHECKPOINT_IO_GRACE).await;
+                    assert_eq!(*state.read().await, GatewayState::Armed);
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
             assert_eq!(*state.read().await, GatewayState::Connected);
@@ -4702,6 +4744,7 @@ mod tests {
             let saves = Default::default();
             let start = Instant::now();
             let result = checkpoint_io::<()>(
+                "test_timeout",
                 &state,
                 &AtomicU64::new(0),
                 &saves,
@@ -4709,7 +4752,11 @@ mod tests {
                 std::future::pending(),
             )
             .await;
-            assert!(matches!(result, Err(sqlx::Error::InvalidArgument(_))));
+            assert!(matches!(
+                result,
+                Err(sqlx::Error::InvalidArgument(ref message))
+                    if message == "gateway checkpoint deadline exceeded: test_timeout"
+            ));
             assert_eq!(start.elapsed(), CHECKPOINT_IO_MAX);
             assert_eq!(saves.lock().unwrap().failures, 1);
             assert_eq!(*state.read().await, GatewayState::Armed);
@@ -4721,10 +4768,17 @@ mod tests {
             let generation = AtomicU64::new(0);
             let saves = Default::default();
             let save = |duration| {
-                checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async move {
-                    sleep(duration).await;
-                    Ok(())
-                })
+                checkpoint_io(
+                    "test_last_slow_success",
+                    &state,
+                    &generation,
+                    &saves,
+                    CHECKPOINT_IO_MAX,
+                    async move {
+                        sleep(duration).await;
+                        Ok(())
+                    },
+                )
             };
             let first = async {
                 save(CHECKPOINT_IO_GRACE * 4).await.unwrap();
@@ -4744,16 +4798,28 @@ mod tests {
             let state = RwLock::new(GatewayState::Connected);
             let generation = AtomicU64::new(0);
             let saves = Default::default();
-            checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
-                sleep(CHECKPOINT_IO_GRACE * 2).await;
-                assert_eq!(*state.read().await, GatewayState::Armed);
-                let failed = checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
-                    Err::<(), _>(sqlx::Error::Protocol("test failure".into()))
-                })
-                .await;
-                assert!(failed.is_err());
-                Ok(())
-            })
+            checkpoint_io(
+                "test_slow_success",
+                &state,
+                &generation,
+                &saves,
+                CHECKPOINT_IO_MAX,
+                async {
+                    sleep(CHECKPOINT_IO_GRACE * 2).await;
+                    assert_eq!(*state.read().await, GatewayState::Armed);
+                    let failed = checkpoint_io(
+                        "test_quick_failure",
+                        &state,
+                        &generation,
+                        &saves,
+                        CHECKPOINT_IO_MAX,
+                        async { Err::<(), _>(sqlx::Error::Protocol("test failure".into())) },
+                    )
+                    .await;
+                    assert!(failed.is_err());
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
             assert_eq!(saves.lock().unwrap().failures, 1);
@@ -4765,11 +4831,18 @@ mod tests {
             let state = RwLock::new(GatewayState::Connected);
             let generation = AtomicU64::new(0);
             let saves = Default::default();
-            checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
-                sleep(CHECKPOINT_IO_GRACE * 2).await;
-                transport_disconnected(&state, &generation, &ConnectionLoss::default()).await;
-                Ok(())
-            })
+            checkpoint_io(
+                "test_slow_success_disconnect",
+                &state,
+                &generation,
+                &saves,
+                CHECKPOINT_IO_MAX,
+                async {
+                    sleep(CHECKPOINT_IO_GRACE * 2).await;
+                    transport_disconnected(&state, &generation, &ConnectionLoss::default()).await;
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
             assert_eq!(*state.read().await, GatewayState::Armed);
@@ -4780,12 +4853,19 @@ mod tests {
             let state = RwLock::new(GatewayState::Armed);
             let generation = AtomicU64::new(0);
             let saves = Default::default();
-            checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
-                *state.write().await = GatewayState::Connected;
-                sleep(CHECKPOINT_IO_GRACE * 2).await;
-                assert_eq!(*state.read().await, GatewayState::Connected);
-                Ok(())
-            })
+            checkpoint_io(
+                "test_newer_ready",
+                &state,
+                &generation,
+                &saves,
+                CHECKPOINT_IO_MAX,
+                async {
+                    *state.write().await = GatewayState::Connected;
+                    sleep(CHECKPOINT_IO_GRACE * 2).await;
+                    assert_eq!(*state.read().await, GatewayState::Connected);
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
             assert_eq!(*state.read().await, GatewayState::Connected);
@@ -4802,22 +4882,36 @@ mod tests {
             let (first_finished, first_finishing) = tokio::sync::oneshot::channel();
             let (fail_second, second_failed) = tokio::sync::oneshot::channel();
             let first = async {
-                checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
-                    first_entered.send(()).unwrap();
-                    first_released.await.unwrap();
-                    Ok(())
-                })
+                checkpoint_io(
+                    "test_overlap_first",
+                    &state,
+                    &generation,
+                    &saves,
+                    CHECKPOINT_IO_MAX,
+                    async {
+                        first_entered.send(()).unwrap();
+                        first_released.await.unwrap();
+                        Ok(())
+                    },
+                )
                 .await
                 .expect("first healthy IO");
                 first_finished.send(()).unwrap();
             };
             let second = async {
                 first_entering.await.unwrap();
-                let result = checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
-                    second_entered.send(()).unwrap();
-                    second_failed.await.unwrap();
-                    Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
-                })
+                let result = checkpoint_io(
+                    "test_overlap_second",
+                    &state,
+                    &generation,
+                    &saves,
+                    CHECKPOINT_IO_MAX,
+                    async {
+                        second_entered.send(()).unwrap();
+                        second_failed.await.unwrap();
+                        Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
+                    },
+                )
                 .await;
                 assert!(result.is_err());
             };
@@ -4844,11 +4938,18 @@ mod tests {
             let saves = Default::default();
             let (entered, entering) = tokio::sync::oneshot::channel();
             let (fail, failed) = tokio::sync::oneshot::channel();
-            let operation = checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
-                entered.send(()).unwrap();
-                failed.await.unwrap();
-                Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
-            });
+            let operation = checkpoint_io(
+                "test_stale_failure",
+                &state,
+                &generation,
+                &saves,
+                CHECKPOINT_IO_MAX,
+                async {
+                    entered.send(()).unwrap();
+                    failed.await.unwrap();
+                    Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
+                },
+            );
             let reconnect = async {
                 entering.await.unwrap();
                 let loss = ConnectionLoss::default();
@@ -4877,11 +4978,18 @@ mod tests {
             let saves = Default::default();
             let (entered, entering) = tokio::sync::oneshot::channel();
             let (fail, failed) = tokio::sync::oneshot::channel();
-            let operation = checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
-                entered.send(()).unwrap();
-                failed.await.unwrap();
-                Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
-            });
+            let operation = checkpoint_io(
+                "test_pending_failure",
+                &state,
+                &generation,
+                &saves,
+                CHECKPOINT_IO_MAX,
+                async {
+                    entered.send(()).unwrap();
+                    failed.await.unwrap();
+                    Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
+                },
+            );
             let observe = async {
                 entering.await.unwrap();
                 assert_eq!(state.read().await.status(), ComponentStatus::Ready);
@@ -4959,6 +5067,7 @@ mod tests {
     async fn checkpoint_completion_cannot_restore_readiness_after_reception_stops() {
         let state = RwLock::new(GatewayState::Connected);
         checkpoint_io(
+            "test_draining",
             &state,
             &AtomicU64::new(0),
             &Default::default(),
