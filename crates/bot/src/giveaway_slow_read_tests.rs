@@ -281,7 +281,12 @@ async fn three_clicks(read: Read, pages: Vec<Answer>) {
     let first = world.click(1).await;
     let still_reading = !reading.is_finished();
     // A search sends its next page. The member clicks again during it.
-    assert!(world.pass_until(SLOW, || world.reads() == all_pages).await);
+    // Page 1 itself takes SLOW, so allow time for page 2 to arrive (matching line 286).
+    assert!(
+        world
+            .pass_until(SLOW * 2, || world.reads() == all_pages)
+            .await
+    );
     let during = world.click(2).await;
     assert!(world.pass_until(SLOW * 2, || reading.is_finished()).await);
     let found = reading.await.unwrap();
