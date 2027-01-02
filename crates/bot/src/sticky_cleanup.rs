@@ -236,7 +236,8 @@ impl StickyCleanup {
                 .await?;
             if settled == Ok(true) {
                 if let Some(runtime) = runtime.upgrade() {
-                    runtime.sticky_cleaned_up(&old.channel_id, &old.message_id);
+                    // This message never became the sticky, which can still be above it.
+                    runtime.repost_sticky_below(&old.channel_id, &old.message_id);
                 }
             }
             if settled == Err(CleanupFailure::NotTaken) {

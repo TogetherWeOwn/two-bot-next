@@ -371,19 +371,30 @@ enum AttemptPolicy {
     StartBy(Instant),
     /// See [`ActionExecutor::sending_if`].
     If(Wanted),
+    /// See [`ActionExecutor::sending_if_async`].
+    IfAsync(LaneStep<bool>),
     /// The replay is a single idempotent role PUT. Even an uncertain result
     /// ends this attempt. A future replay checks membership before granting.
     ReplayGrant,
 }
 
-impl AttemptPolicy {
-    /// Whether an attempt that just got the send lane may still go out.
-    fn may_start(&self) -> bool {
-        match self {
-            Self::StartBy(end) => Instant::now() < *end,
-            Self::If(Wanted(wanted)) => wanted(),
-            Self::RecoverReady | Self::CheckOnly { .. } | Self::ReplayGrant => true,
-        }
+/// What a call does besides its request while it has the send lane.
+#[derive(Clone)]
+struct LaneStep<T>(Arc<dyn Fn() -> LaneStepFuture<T> + Send + Sync>);
+type LaneStepFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+impl<T> LaneStep<T> {
+    fn new<F>(step: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(step())))
+    }
+}
+
+impl<T> std::fmt::Debug for LaneStep<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LaneStep")
     }
 }
 
@@ -1046,11 +1057,26 @@ impl HyperTransport {
                 })
             }
         };
-        if !policy.may_start() {
+        let refusal = match &policy {
+            AttemptPolicy::StartBy(at) if Instant::now() >= *at => Some((
+                two_bot_core::send_admission::AdmissionError::Blocked,
+                "start_by",
+            )),
+            AttemptPolicy::If(Wanted(wanted)) if !wanted() => Some((
+                two_bot_core::send_admission::AdmissionError::Blocked,
+                "start_by",
+            )),
+            AttemptPolicy::IfAsync(LaneStep(wanted)) if !wanted().await => Some((
+                two_bot_core::send_admission::AdmissionError::StaleClaim,
+                "not_wanted",
+            )),
+            _ => None,
+        };
+        if let Some((refusal, site)) = refusal {
             if let Some(permit) = permit {
-                complete_early_release(permit, "start_by").await;
+                complete_early_release(permit, site).await;
             }
-            return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
+            return Err(refusal.into());
         }
         drop(turn);
         let mut unsent = UnsentStrict(if strict {
@@ -1608,6 +1634,8 @@ pub struct ActionExecutor {
     /// See [`ActionExecutor::giving_way`].
     way: Option<crate::give_way::GiveWay>,
     wanted: Option<Wanted>,
+    send_if_async: Option<LaneStep<bool>>,
+    before_release: Option<LaneStep<()>>,
     dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
     listeners: Option<Listeners>,
     /// See [`ActionExecutor::self_roles_waiting_until`].
@@ -1780,6 +1808,8 @@ impl ActionExecutor {
             start_by: None,
             way: None,
             wanted: None,
+            send_if_async: None,
+            before_release: None,
             dispatched: None,
             listeners: None,
             self_roles_wait_until: None,
@@ -1841,6 +1871,19 @@ impl ActionExecutor {
         }
     }
 
+    /// For a call that can become unwanted while it waits for the send lane. Once it has the
+    /// lane, it asks `wanted`. If the answer is no, it gives the lane back, sends nothing and
+    /// fails with [`two_bot_core::send_admission::AdmissionError::StaleClaim`].
+    pub(crate) fn sending_if_async<F>(&self, wanted: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = bool> + Send + 'static,
+    {
+        Self {
+            send_if_async: Some(LaneStep::new(wanted)),
+            ..self.clone()
+        }
+    }
+
     /// For a read whose answer decides about other calls. `listener_for` makes a listener each
     /// time a request is about to be sent, with that time. The listener gets the body of a
     /// successful answer, before the read gives the send lane back and also when nobody waits
@@ -1863,6 +1906,18 @@ impl ActionExecutor {
     pub fn recording_dispatch(&self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self {
             dispatched: Some(flag),
+            ..self.clone()
+        }
+    }
+
+    /// For the answer to an interaction. Between Discord's receipt and `step`, no other call
+    /// gets the send lane.
+    pub(crate) fn before_release<F>(&self, step: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            before_release: Some(LaneStep::new(step)),
             ..self.clone()
         }
     }
@@ -2144,7 +2199,13 @@ impl ActionExecutor {
                     .min(self.turn_wait()),
                 AttemptPolicy::StartBy(end),
             ),
-            (None, None) => (self.turn_wait(), AttemptPolicy::RecoverReady),
+            (None, None) => {
+                let send_if = self.send_if_async.clone().map(AttemptPolicy::IfAsync);
+                (
+                    self.turn_wait(),
+                    send_if.unwrap_or(AttemptPolicy::RecoverReady),
+                )
+            }
         };
         let attempt = || {
             let deadline = Instant::now() + self.inner.moderation_timeout;
@@ -4722,6 +4783,7 @@ impl ActionExecutor {
             AttemptPolicy::RecoverReady
             | AttemptPolicy::CheckOnly { .. }
             | AttemptPolicy::If(_)
+            | AttemptPolicy::IfAsync(_)
             | AttemptPolicy::ReplayGrant => deadline,
         };
         let turns = &self.inner.transport.turns;
@@ -4745,6 +4807,9 @@ impl ActionExecutor {
         InteractionAck::confirmed(interaction_id.get());
         if let Some((kind, elapsed)) = discovery_ack {
             kind.record_accepted(&response, elapsed);
+        }
+        if let Some(LaneStep(step)) = &self.before_release {
+            step().await;
         }
         res.complete().await;
         Ok(())

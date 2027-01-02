@@ -44,7 +44,7 @@ impl State {
         if request.path.ends_with("/callback") {
             return ScriptedResponse::status(204);
         }
-        if request.path.contains("/webhooks/") {
+        if request.path.contains("/webhooks/") || !request.path.contains("/channels/") {
             return ScriptedResponse::json(200, json!({"id": "99"}));
         }
         if request.method == "DELETE" {
@@ -126,6 +126,13 @@ impl World {
         self.bot.on_message(&chat).await
     }
 
+    pub(super) async fn other_bot_says(&self, text: &str) {
+        let id = self.state.lock().unwrap().add(text);
+        let mut chat = message(1, CHANNEL, true, Some(GUILD));
+        chat.id = Id::new(id);
+        assert_eq!(self.bot.on_message(&chat).await, ActivityOutcome::None);
+    }
+
     /// The bot's repost of a sticky whose cooldown is over gets the first answer.
     async fn say_when_due(&self) {
         due_again(self.pool()).await;
@@ -133,7 +140,7 @@ impl World {
         assert_eq!(self.posts().len(), 1);
     }
 
-    fn texts(&self) -> Vec<String> {
+    pub(super) fn texts(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
         state.channel.iter().map(|sent| sent.1.clone()).collect()
     }
@@ -148,7 +155,7 @@ impl World {
         wait_for_timeout(done, "the sticky below the last message", 2 * SETTLED).await;
     }
 
-    async fn audit(&self) -> Vec<String> {
+    pub(super) async fn audit(&self) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT outcome FROM automation_audit_log WHERE action = 'sticky.run'
               ORDER BY created_at",
