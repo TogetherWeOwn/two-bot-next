@@ -43,85 +43,39 @@ history in staging or production.
 <a id="risky-statement-lint-required-with-one-advisory-rule"></a>
 ## SQL migration lint
 
-`scripts/check-migrations.py` runs `scripts/lint_migrations.py` on every new or
-changed migration and every changed non-migration contract SQL file. The same
-check runs at commit through `make staged-migrations` (invoked by
-`.githooks/pre-commit`) and in CI (`migration-safety`, with `--base-ref`).
+`scripts/check-migrations.py` checks numbering, filename format, symlink safety,
+and the `migrations.lock` checksum guard. The shared database check
+(`scripts/shared-check migrations`, configured in `.migration-check.toml` and
+pinned to `TogetherWeOwn/mausbot-tools`) runs migrations in an empty
+PostgreSQL 18.6 container and enforces SQL lint, large-table safety, unapplied
+schema-file detection, and expand/contract rollback compatibility. Both run at
+commit through `make staged-migrations` (invoked by `.githooks/pre-commit`) and
+in the CI `migration safety` job.
 
-It combines pinned `squawk` 2.69.0 (configured in `.squawk.toml` with
-`pg_version = "18.0"` and `assume_in_transaction = true`) with three custom
-rules:
+See the [shared database check README](https://github.com/TogetherWeOwn/mausbot-tools/blob/main/checks/migrations/README.md)
+for the full rule list, configuration keys, and limits:
 
-- **Kept squawk rules (14):** `adding-required-field`, `adding-not-nullable-field`,
-  `adding-foreign-key-constraint`, `adding-serial-primary-key-field`,
-  `ban-concurrent-index-creation-in-transaction`, `ban-drop-database`,
-  `ban-truncate-cascade`, `ban-uncommitted-transaction`, `changing-column-type`,
-  `constraint-missing-not-valid`, `require-concurrent-index-deletion`,
-  `require-concurrent-reindex`, `transaction-nesting`, and `unused-ignore`.
-  Style, timeout, Postgres 19-only, and blanket drop/rename rules are excluded
-  in `.squawk.toml` because they produced no historical fixes or conflicted with
-  expand/contract steps.
-- **`DO` blocks:** the squawk and large-table rules also read the statements
-  inside a `DO` block, in every branch, whether or not a guard would skip them.
-  They read `EXECUTE` text built from constants with `||`, `format`, `concat`,
-  `concat_ws`, `replace`, `quote_ident`, `quote_literal`, `quote_nullable` and
-  `chr`; an unknown table or column name does not hide the statement. A block
-  they cannot read fails as `unreadable-do-block`: write its SQL as plain
-  statements, or put the text directly in the `EXECUTE`. SQL inside a function
-  that a migration creates and calls is not read.
-- **Unapplied SQL file (`unapplied-sql-file`):** editing or deleting DDL, grants or
-  `web_contract_meta.contract_version` updates in `sql/web_v1.sql`,
-  `crates/store/sql/web_v1.sql`, or any non-exempt file under `sql/` or
-  `crates/*/sql/` fails unless the change's migrations provably produce the
-  exact final definition. The lint runs the migrations in production order (all
-  of `crates/cutover`, then all of `crates/store`) on top of the old file and
-  compares the result with the new file, preserving whitespace inside SQL
-  literals and quoted identifiers. What it cannot prove, it refuses:
-  - Views, functions (with every option and argument type), tables, indexes and
-    comments must end up equal to the file. A later rename, drop, `ROLLBACK` or
-    stale replacement undoes an earlier match.
-  - In a `DO` block, only statements that certainly run count. `IF`, `CASE`,
-    loops, `EXCEPTION` blocks and anything after `RETURN` or `EXIT` do not. The
-    exceptions are a loop over literal `VALUES` rows and the existence guards
-    below. `EXECUTE` counts when its text is built from constants with `||`,
-    `format`, `concat`, `concat_ws`, `replace`, `quote_ident`, `quote_literal`,
-    `quote_nullable` and `chr`.
-  - A `contract_version` update must match the version before it.
-  - A new `GRANT` needs the same privilege, object and grantee in a migration.
-    Removing a `GRANT` from the file needs the matching `REVOKE`.
-  - A view that selects `*` from a view with new columns must be replaced after
-    it, because PostgreSQL expands `*` when it creates the view.
-  - Any other changed statement must be in a migration word for word.
-  - When a change edits such a file, CI also refuses migrations that change a
-    definition the edit leaves alone. The commit hook skips this, because the
-    matching file edit may follow in a later commit.
-  - A file whose definitions the migrations drop can be deleted. Neither
-    `web_v1.sql` mirror can.
-- **Supported commit workflows:** stage the watched SQL edit and its applying
-  migration in the same commit (works on every branch, including a standalone
-  local `main`). On a feature branch ahead of `origin/main` or `main`,
-  migration-first split commits (migration in an earlier commit, matching
-  watched SQL in a later commit) and `git commit --amend` also align with CI
-  because the hook folds unmerged branch migrations against the branch base.
-  SQL-first split commits (editing watched SQL without an applying migration)
-  are always refused at commit.
-- **Large-table index (`large-table-index-not-concurrent`):** `CREATE [UNIQUE]
-  INDEX` without `CONCURRENTLY` on an existing table listed in `LARGE_TABLES` in
-  `scripts/lint_migrations.py` fails. Indexes on brand-new tables created for
-  the first time in the same migration pass. For existing large tables, start
-  a standalone **single-statement** migration at byte 0 with
-  `-- no-transaction` (exact lowercase prefix required by `sqlx`) and use
-  `CREATE INDEX CONCURRENTLY`. Multi-statement `-- no-transaction` files are
-  refused because `sqlx` sends the file in one PostgreSQL simple-protocol query,
-  which executes inside an implicit transaction block.
-- **Large-table volatile default (`large-table-volatile-default`):** adding a
-  column with a volatile `DEFAULT` (including nested calls after commas such as
-  `DEFAULT concat('evt_', gen_random_uuid())`), `SERIAL`/`IDENTITY`, or
-  `GENERATED ... STORED` to an existing table in `LARGE_TABLES` fails because
-  PostgreSQL rewrites the table under an `ACCESS EXCLUSIVE` lock.
-- **Production-read compatibility (`production-read-incompatible`):** runs
-  `scripts/check_migration_rollback_safe.py` on new and changed migrations
-  against `HEAD` at commit and against the PR base in CI.
+- **Unapplied schema files (`unapplied-sql-file`):** editing or deleting DDL or
+  definitions in `sql/` or `crates/store/sql/` (outside `not-schema` in
+  `.migration-check.toml`) fails unless the migrations leave the same result in
+  PostgreSQL.
+- **Large-table index and rewrite checks (`large-table-index-not-concurrent`,
+  `large-table-rewrite`, `drop-index-not-predropped`,
+  `ban-concurrent-index-creation-in-transaction`):** tables in `large-tables`
+  in `.migration-check.toml` must not be locked by non-concurrent index builds
+  or table rewrites. For existing large tables, start a standalone
+  **single-statement** migration at byte 0 with `-- no-transaction` (exact
+  lowercase prefix required by `sqlx`) and use `CREATE INDEX CONCURRENTLY`.
+  Multi-statement `-- no-transaction` files are refused because `sqlx` sends the
+  file in one PostgreSQL simple-protocol query, which executes inside an
+  implicit transaction block.
+- **Production-read compatibility (`production-read-incompatible`):** refuses
+  changes that drop, rename, move, change the type of, or tighten objects that
+  the live release code still references.
+- **Squawk rules:** runs the shared check's curated Squawk rules on plain SQL
+  and statements executed by `DO` blocks (`-- squawk-ignore RULE` works).
+- **Unreadable `DO` blocks (`unreadable-do-block`):** refuses schema changes in
+  a `DO` block that an empty database skips; write them as plain SQL.
 
 ### LFG index rollout for migration 0520
 
@@ -164,15 +118,13 @@ Write migrations that stay silent:
 ## Rollback compatibility
 
 A production rollback restores the previous Worker version and container
-image, never the schema. `scripts/check_migration_rollback_safe.py` runs both
-at commit (through `scripts/check-migrations.py`) and in the `migration-safety`
-CI job. It refuses a new or changed migration that drops, renames, or tightens
-a table, column, view, materialized view, function, type, or enum value that
-the live source still references, or adds a `NOT NULL` column without a default.
-It also checks `DO` blocks, function and procedure bodies, and SQL strings
-passed to calls, and refuses dynamic `EXECUTE` SQL that it cannot read,
-including raw `%s` interpolation, reassigned variables, and drops, renames, or
-type changes with a dynamic target name.
+image, never the schema. `scripts/shared-check migrations` runs both
+at commit (through `make staged-migrations`) and in the `migration safety`
+CI job, as well as in `deploy-production.yml` (`live_check`) against the
+serving release. It refuses a new or changed migration that drops, renames, or
+tightens a table, column, view, materialized view, function, type, or enum value
+that the live source still references, or adds a `NOT NULL` column without a
+default.
 Ship expand first, contract later. When the check matches an unrelated use of a
 generic name, acknowledge it in the migration with `-- rollback-safe-drop: <name>`.
 The check reads only this repository; a column `two-web-next` still reads needs
@@ -223,8 +175,8 @@ they use `PAPERCLIP_RUN_SCRATCH_DIR` when supplied; no database, Rust compilatio
 or network access is involved. The checker defaults to the repository containing
 the script; `--root` is available for fixtures/other checkouts.
 
-The `migration safety` job runs these fixtures, `scripts/test_lint_migrations.py`,
-`scripts/test_check_migration_rollback_safe.py` and the checker on every CI run.
+The `migration safety` job runs these fixtures, `scripts/check-migrations.py`,
+and `scripts/shared-check migrations` on every CI run.
 The checker uses the PR base SHA on pull requests and the push-before SHA on
 `main` pushes. Git history is fetched with
 `fetch-depth: 0`, as documented by

@@ -411,7 +411,7 @@ function liveCheckProblems(text) {
   const ledger = check.indexOf('python3 scripts/live_ledger.py "$RUNNER_TEMP/plan/production-migrate-manifest.json" "$RUNNER_TEMP"\n');
   expect(ledger > 0 && ledger < check.indexOf("shared-check live-base"), "nothing reads the ledgers of the plan");
   for (const chain of ["cutover", "store"]) expect(check.includes(`--pg "crates/${chain}/migrations/=$RUNNER_TEMP/${chain}.json" \\\n`), `the ${chain} migrations are not checked`);
-  expect(/ -- python3 scripts\/check_migration_rollback_safe\.py --base \{base\}\n/.test(check), "the pending migrations are not checked");
+  expect(/ -- scripts\/shared-check migrations --base \{base\}\n/.test(check), "the pending migrations are not checked");
   const upload = steps(all["migrate_plan"]).find((step) => step.includes("name: production-migrate-plan")) ?? "";
   expect(upload && !/^ {8}["']?if["']?\s*:/m.test(upload), "a plan without pending migrations is not uploaded");
   expect(/^ {10}command: deploy .* --tag \$\{\{ github\.sha \}\} --var RELEASE_SHA:\$\{\{ github\.sha \}\} /m.test(all["deploy"]), "the version has no mark");

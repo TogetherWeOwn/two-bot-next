@@ -773,20 +773,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Added migrations are expand/contract and rollback-safe
+      - name: Check migrations with the shared database check
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: python3 scripts/check_migration_rollback_safe.py --base "$BASE_SHA"
+        run: scripts/shared-check migrations --base "$BASE_SHA"
       - name: Applied migrations are unchanged and locked
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 scripts/check-migrations.py --base-ref "$BASE_SHA"
-      - name: Offline fixtures for the migration safety check
-        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_migration_rollback_safe.py
       - name: Offline fixtures for the migration lock check
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-check-migrations.py
-      - name: Fixtures for the SQL lint
-        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_lint_migrations.py
 
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.

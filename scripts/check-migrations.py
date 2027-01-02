@@ -11,7 +11,6 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lint_migrations
 from script_intake import decode_legacy_json, unique_object
 sys.path.pop(0)
 
@@ -161,12 +160,7 @@ def main(argv=None):
         lock = read_lock(lock_path.read_bytes())
         previous, previous_lock = baseline(args.root, args.base_ref) if args.base_ref else (None, None)
         validate(migrations, lock, previous, previous_lock)
-        lint_problems = lint_migrations.lint_changed_files(args.root.resolve(), base_ref=args.base_ref)
-        if lint_problems:
-            for problem in lint_problems:
-                print(f"Migration lint failed: {problem}", file=sys.stderr)
-            return 1
-    except (MigrationError, lint_migrations.LintError, OSError) as error:
+    except (MigrationError, OSError) as error:
         print(f"Migration check failed: {error}", file=sys.stderr)
         return 1
     print(f"Migration check OK: {len(migrations)} locked bot migrations" + (f"; baseline {args.base_ref}" if args.base_ref else ""))

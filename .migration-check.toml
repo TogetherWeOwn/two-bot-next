@@ -1,0 +1,55 @@
+# In the order production applies them.
+migrations = ["crates/cutover/migrations", "crates/store/migrations"]
+release-code = ["crates", "wrangler/src", "sql"]
+# Definitions that need a migration when they change, except the operators' own files.
+schema = ["sql/", "crates/store/sql/"]
+not-schema = [
+  "sql/attendance_0475_readback.sql",
+  "sql/database_role_matrix.sql",
+  "sql/database_roles.sql",
+  "sql/release_schema_0482_matrix.sql",
+  "sql/release_schema_0502_grants.sql",
+  "sql/release_schema_0502_matrix.sql",
+  "sql/release_schema_inverse.sql",
+  "sql/steam_activity_rollup.sql",
+  "sql/ticket_transcript_preflight.sql",
+  "sql/verify_database_roles.sql",
+  "sql/verify_read_only_login.sql",
+  "sql/verify_runtime_login.sql",
+  "sql/verify_send_admission_login.sql",
+  "sql/voice_heat_staging_backout.sql",
+]
+# SQLx sends such a file as one query.
+no-transaction = "-- no-transaction"
+one-statement = true
+acknowledged-drops = true
+large-tables = [
+  "automod_processed_messages",
+  "backfill_history_counts",
+  "backfill_history_messages",
+  "backfill_metadata_daily_counts",
+  "community_facts",
+  "event_store",
+  "event_voice_presence",
+  "event_voice_sessions",
+  "events",
+  "internal_action_log",
+  "internal_discord_events",
+  "invite_clicks",
+  "invite_snapshots",
+  "member_levels",
+  "member_ranks",
+  "member_season_xp",
+  "members",
+  "moderation_audit",
+  "moderation_warnings",
+  "music_favorites",
+  "music_play_history",
+  "music_playlist_items",
+  "operational_audit_log",
+  "rollback_journal",
+  "steam_member_games",
+  "ticket_transcripts",
+  "tickets",
+  "xp_awards",
+]

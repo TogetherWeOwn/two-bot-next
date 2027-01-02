@@ -151,7 +151,7 @@ jobs:
             --known d079dc2a-b659-43bc-a4ee-4b4934f34dbc=17741dc0b51c4163811f27f8d2cc01fa9af60c50 \
             --pg "crates/cutover/migrations/=$RUNNER_TEMP/cutover.json" \
             --pg "crates/store/migrations/=$RUNNER_TEMP/store.json" \
-            -- python3 scripts/check_migration_rollback_safe.py --base {base}
+            -- scripts/shared-check migrations --base {base}
 
   migrate_apply:
     name: Apply production migrations

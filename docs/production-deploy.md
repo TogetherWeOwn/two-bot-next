@@ -328,8 +328,8 @@ workflows. It is not proof of an exit, and `promote` does not read it.
 ## Migration rules
 
 Migrations must be expand/contract and rollback-safe: the previous release
-must still run against the new schema. `scripts/check_migration_rollback_safe.py`
-runs in the `Check` workflow on every PR and fails a PR whose migration drops
+must still run against the new schema. `scripts/shared-check migrations`
+runs in the `migration safety` job on every PR and fails a PR whose migration drops
 or renames a column or table, or adds a `NOT NULL` column with no `DEFAULT`.
 Ship a contract (drop) migration only in a later release, after no code path
 still reads the dropped column. Migration 0511 is a deliberate exception: it
