@@ -555,14 +555,29 @@ async fn take_non_strict_permit(
     reply: bool,
     deadline: Option<Instant>,
 ) -> Result<Result<UnsentStrict, two_bot_core::send_admission::AdmissionError>, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
+    let mut take = Box::pin(async move {
         let result = if reply {
             admission.admit_reply().await
         } else {
             admission.admit().await
         };
-        let result = result.map(|permit| UnsentStrict::new(permit, "unsent_cancelled"));
+        result.map(|permit| UnsentStrict::new(permit, "unsent_cancelled"))
+    });
+    // Poll once inline before spawning so synchronous refusals keep exact
+    // caller/lookup-queue ordering (and avoid spawning when already ready).
+    if let Some(ready) = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(match take.as_mut().poll(cx) {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
+    {
+        return Ok(ready);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = take.await;
         if let Err(Ok(mut unsent)) = tx.send(result) {
             unsent.settle().await;
         }
