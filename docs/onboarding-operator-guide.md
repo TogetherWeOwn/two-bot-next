@@ -440,12 +440,12 @@ the bot does not resume its session, and what Discord held for it is lost.
   received since. `/readyz` reports the failure for 75 seconds, then the program exits
   with code 1. The next start does the same as after a pause. Rows that do not wait
   for the saved position are not written either: levels, activity, and what
-  `event_store` has about messages, threads, voice and presence. But automod violations,
-  Voice Seeding and what a command stores do not look at the saved position, so the bot
-  can still write those until the program exits (#3880). One that has never saved a
-  position does not notice the erasure, and a version from before #3507 writes all of
-  these. So stop the bot first. If one ran during an erasure, run `erase-member` again
-  before the next start.
+  `event_store` has about messages, threads, voice and presence. Automod violations
+  and Voice Seeding also stop once they check the saved position, though what a command
+  stores does not look at it, so the bot can still write that until the program exits.
+  One that has never saved a position does not notice the erasure, and a version from
+  before #3507 writes all of these. So stop the bot first. If one ran during an erasure,
+  run `erase-member` again before the next start.
 - If the pause was longer than 15 minutes, or Discord refuses to resume, the bot does
   not learn who left in it. They stay on record as here and their music data stays,
   until they join and leave again. The bot does not take a member's absence from a

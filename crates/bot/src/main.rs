@@ -755,6 +755,9 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     if let Some(capture) = &capture {
                         capture.follow(store.clone());
                     }
+                    if let Some(voice) = &voice {
+                        voice.follow_gateway(store.clone());
+                    }
                     let load_checkpoint = async {
                         logging::time_startup(
                             "checkpoint_boot_state",
@@ -998,6 +1001,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             };
                             let mode = resolved.mode();
                             let automod = automod_gateway::build(resolved, pool, executor);
+                            automod_gateway::follow(&automod, store.clone());
                             let _ = slot.set(Arc::clone(&automod));
                             if let Some(runtime) = &runtime {
                                 runtime.set_automod(Arc::clone(&automod));

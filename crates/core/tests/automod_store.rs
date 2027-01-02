@@ -129,6 +129,12 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../cutover/migrations/0438_retention_queues.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     let store = AutomodStore::new(pool.clone());
     let at = "2026-09-30T00:00:00.000Z";
 
