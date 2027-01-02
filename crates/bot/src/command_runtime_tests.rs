@@ -1829,7 +1829,8 @@ async fn a_ban_after_an_unconfirmed_ban_names_the_earlier_one() {
     for reply in &replies[1..] {
         assert!(
             reply.contains("An earlier ban or unban of this member is still unconfirmed")
-                && reply.contains("Ask an operator")
+                && reply.contains("Wait a few seconds and try again")
+                && reply.contains("ask an operator")
                 && !reply.contains("failed; try again"),
             "{replies:?}"
         );
