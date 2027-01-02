@@ -32,6 +32,122 @@ pub use crate::analytics_family::{
     category_of_event, community_category, toggle_column, AnalyticsCategory,
 };
 
+/// Message returned when a guild's gateway session record changed outside this
+/// process (erasure, restore, import, or takeover).
+pub const RECORD_CHANGED_MESSAGE: &str = "record changed from outside; checkpoint unchanged";
+
+/// Construct the typed error matching `GatewaySessionStore::record_changed`.
+#[must_use]
+pub fn record_changed_error() -> sqlx::Error {
+    sqlx::Error::InvalidArgument(RECORD_CHANGED_MESSAGE.into())
+}
+
+/// True when `error` is [`record_changed_error`].
+#[must_use]
+pub fn is_record_changed(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::InvalidArgument(message) if message == RECORD_CHANGED_MESSAGE)
+}
+
+/// Expected row state inside `gateway_sessions` that a side write must verify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedRecord {
+    pub session_id: String,
+    pub mark: Option<String>,
+    /// Own rows require an exact mark match; another bot's row may have moved
+    /// on as long as it does not carry a replay mark.
+    pub own: bool,
+}
+
+/// Snapshot of a guild's gateway session guard, carried into side writes so
+/// each write can take the shared `member_erasure` advisory lock and verify
+/// `gateway_sessions` inside its own transaction without a separate hold round trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayRecordGuard {
+    pub guild_id: String,
+    pub shard_id: i32,
+    pub stride: i32,
+    /// `None` corresponds to `Row::Unread` / `Row::Next(None)`.
+    pub expected: Option<ExpectedRecord>,
+}
+
+/// Take the shared guild `member_erasure` advisory lock until the transaction
+/// ends. Matches `member_erasure::hold_off` and must precede table locks.
+pub async fn hold_erasure_lock_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(format!("member_erasure:{guild_id}"))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Acquire the shared guild `member_erasure` advisory lock and the member
+/// privacy advisory lock in one statement, in canonical order (`member_erasure`
+/// before `privacy`, both before any table lock).
+pub async fn hold_erasure_and_member_lock_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0)),
+                pg_advisory_xact_lock(hashtextextended($2, 0))",
+    )
+    .bind(format!("member_erasure:{guild_id}"))
+    .bind(format!("privacy:{guild_id}:{member_id}"))
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// Verify that `gateway_sessions` still vouches for `guard`. Call in a fresh
+/// statement after [`hold_erasure_lock_in`] (or
+/// [`hold_erasure_and_member_lock_in`]) under `READ COMMITTED`.
+pub async fn record_vouches_in(
+    connection: &mut PgConnection,
+    guard: &GatewayRecordGuard,
+) -> Result<bool, sqlx::Error> {
+    match &guard.expected {
+        Some(expected) => {
+            sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM gateway_sessions
+                     WHERE guild_id = $1 AND shard_id % $3 = $2 AND session_id = $4
+                       AND (
+                           verified_checkpoint IS NOT DISTINCT FROM $5
+                           OR (NOT $6 AND (
+                               verified_checkpoint = $4 || ':' || seq::text
+                               OR verified_checkpoint = $4 || ':' || seq::text || ' gap'
+                           ))
+                       )
+                 )",
+            )
+            .bind(&guard.guild_id)
+            .bind(guard.shard_id)
+            .bind(guard.stride)
+            .bind(&expected.session_id)
+            .bind(expected.mark.as_deref())
+            .bind(expected.own)
+            .fetch_one(connection)
+            .await
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT NOT EXISTS (
+                     SELECT 1 FROM gateway_sessions
+                     WHERE guild_id = $1 AND shard_id = $2 AND verified_checkpoint IS NULL
+                 )",
+            )
+            .bind(&guard.guild_id)
+            .bind(guard.shard_id)
+            .fetch_one(connection)
+            .await
+        }
+    }
+}
+
 /// True when the pair holds a guild-scoped suppression row. Anonymous writes
 /// (`member_id = None`) are never suppressed: there is no member to match.
 pub async fn suppressed_in(
