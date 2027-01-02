@@ -6479,7 +6479,7 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
 
     let mut dm = privacy_interaction_in(PRIVACY_GUILD, MEMBER_A, Some("status"));
     dm.guild_id = None;
-    crate::privacy_command::privacy_command(db.pool(), &executor, &dm, None).await;
+    crate::privacy_command::privacy_command(db.pool(), &executor, &dm, None, None).await;
 
     let callbacks = mock.posts_to("/callback").await;
     assert_eq!(callbacks.len(), 5, "one defer per dispatched command");

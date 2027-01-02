@@ -113,6 +113,37 @@ impl GatewayFunnelBuffer {
         self.keys.lock().expect("buffer keys").clear();
         std::mem::take(&mut *self.pending.lock().expect("funnel buffer"))
     }
+
+    /// Forget one member's cached milestones and any still-buffered milestone
+    /// events for `(guild_id, member_id)`. Other members and guilds are untouched.
+    pub fn forget_member(&self, guild_id: Snowflake, member_id: Snowflake) {
+        self.ladders
+            .lock()
+            .expect("message ladders")
+            .remove(&(guild_id, member_id));
+        self.milestones.forget_member(guild_id, member_id);
+        let removed_keys: Vec<String> = {
+            let mut pending = self.pending.lock().expect("funnel buffer");
+            let mut keys = Vec::new();
+            pending.events.retain(|event| {
+                let drop = event.guild_id == guild_id
+                    && event.member_id == Some(member_id)
+                    && (MESSAGE_RUNGS.contains(&event.event_type)
+                        || event.event_type == EventType::FirstVoiceSession);
+                if drop {
+                    keys.push(crate::idempotency_key(event));
+                }
+                !drop
+            });
+            keys
+        };
+        if !removed_keys.is_empty() {
+            let mut keys = self.keys.lock().expect("buffer keys");
+            for key in removed_keys {
+                keys.remove(&key);
+            }
+        }
+    }
 }
 
 impl FunnelStore for GatewayFunnelBuffer {
@@ -328,6 +359,170 @@ mod tests {
             buffer.next_message_rung(1, 3, &at(50)),
             Some(EventType::FirstMessage),
             "another member"
+        );
+    }
+
+    #[test]
+    fn forget_member_resets_milestones_without_restart_and_across_restart() {
+        use crate::{ChannelClass, FunnelHandlers, MessageInput};
+
+        let at = |minute: u32| format!("2026-09-20T12:{minute:02}:00.000Z");
+        let message = |guild_id, member_id, minute| MessageInput {
+            guild_id,
+            member_id,
+            is_bot: false,
+            message_id: None,
+            webhook_id: None,
+            is_staff_automation: false,
+            channel_id: u64::from(minute),
+            channel_class: ChannelClass::Human,
+            capture_only: false,
+            occurred_at: Some(at(minute)),
+            content_length: None,
+            has_embed_or_attachment: false,
+        };
+        let send = |handlers: &FunnelHandlers<GatewayFunnelBuffer>, guild, member, minute| {
+            handlers.on_message(message(guild, member, minute));
+            handlers.store().take_batch().events
+        };
+        let event_types = |events: &[FunnelEvent]| {
+            events
+                .iter()
+                .map(|event| event.event_type)
+                .collect::<Vec<_>>()
+        };
+
+        let buffer = GatewayFunnelBuffer::default();
+        let handlers = FunnelHandlers::new(buffer.clone(), None, None);
+
+        // Five messages before opt-out fill the first three rungs; 4 and 5 emit nothing.
+        let mut before = Vec::new();
+        for minute in 1..=5 {
+            before.extend(send(&handlers, 1, 2, minute));
+        }
+        assert_eq!(
+            event_types(&before),
+            vec![
+                EventType::FirstMessage,
+                EventType::SecondMessage,
+                EventType::ThirdMessage,
+            ]
+        );
+        // Another member in the same guild and the same member in another guild.
+        assert_eq!(
+            event_types(&send(&handlers, 1, 3, 1)),
+            vec![EventType::FirstMessage]
+        );
+        assert_eq!(
+            event_types(&send(&handlers, 2, 2, 1)),
+            vec![EventType::FirstMessage]
+        );
+
+        // Opt-out forgets only (1, 2).
+        buffer.forget_member(1, 2);
+
+        // Untouched pairs advance from their existing rungs.
+        assert_eq!(
+            event_types(&send(&handlers, 1, 3, 2)),
+            vec![EventType::SecondMessage]
+        );
+        assert_eq!(
+            event_types(&send(&handlers, 2, 2, 2)),
+            vec![EventType::SecondMessage]
+        );
+
+        // After opt-in without restart, the next three messages are first, second, third.
+        let first = send(&handlers, 1, 2, 10);
+        let second = send(&handlers, 1, 2, 11);
+        let third = send(&handlers, 1, 2, 12);
+        let fourth = send(&handlers, 1, 2, 13);
+        assert_eq!(event_types(&first), vec![EventType::FirstMessage]);
+        assert_eq!(event_types(&second), vec![EventType::SecondMessage]);
+        assert_eq!(event_types(&third), vec![EventType::ThirdMessage]);
+        assert!(fourth.is_empty());
+
+        // Restarting after the first two stored messages produces third on the next one.
+        let mut stored = first;
+        stored.extend(second);
+        let restarted = GatewayFunnelBuffer::from_milestones(stored);
+        let restarted_handlers = FunnelHandlers::new(restarted, None, None);
+        assert_eq!(
+            event_types(&send(&restarted_handlers, 1, 2, 12)),
+            vec![EventType::ThirdMessage]
+        );
+        assert!(send(&restarted_handlers, 1, 2, 13).is_empty());
+    }
+
+    #[test]
+    fn forget_member_clears_pending_milestones_and_voice_milestone_only_for_target() {
+        let make = |guild_id, member_id, event_type, minute: u32| FunnelEvent {
+            guild_id,
+            member_id: Some(member_id),
+            event_type,
+            occurred_at: format!("2026-09-20T12:{minute:02}:00.000Z"),
+            source: "gateway".to_owned(),
+            metadata: None,
+            dedupe_token: None,
+        };
+        let buffer = GatewayFunnelBuffer::default();
+        assert!(
+            buffer
+                .record(make(1, 2, EventType::FirstMessage, 1))
+                .inserted
+        );
+        assert!(
+            buffer
+                .record(make(1, 2, EventType::FirstVoiceSession, 1))
+                .inserted
+        );
+        assert!(buffer.record(make(1, 2, EventType::MemberJoin, 1)).inserted);
+        assert!(
+            buffer
+                .record(make(1, 3, EventType::FirstMessage, 1))
+                .inserted
+        );
+        assert!(
+            buffer
+                .record(make(1, 3, EventType::FirstVoiceSession, 1))
+                .inserted
+        );
+        assert!(
+            buffer
+                .record(make(2, 2, EventType::FirstMessage, 1))
+                .inserted
+        );
+
+        buffer.forget_member(1, 2);
+
+        assert!(!buffer.has_event(1, 2, EventType::FirstMessage));
+        assert!(!buffer.has_event(1, 2, EventType::FirstVoiceSession));
+        assert!(buffer.has_event(1, 3, EventType::FirstMessage));
+        assert!(buffer.has_event(1, 3, EventType::FirstVoiceSession));
+        assert!(buffer.has_event(2, 2, EventType::FirstMessage));
+
+        let remaining = buffer.take_batch().events;
+        let summary: Vec<_> = remaining
+            .iter()
+            .map(|e| (e.guild_id, e.member_id, e.event_type))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1, Some(2), EventType::MemberJoin),
+                (1, Some(3), EventType::FirstMessage),
+                (1, Some(3), EventType::FirstVoiceSession),
+                (2, Some(2), EventType::FirstMessage),
+            ]
+        );
+        assert!(
+            buffer
+                .record(make(1, 2, EventType::FirstVoiceSession, 2))
+                .inserted
+        );
+        assert!(
+            !buffer
+                .record(make(1, 3, EventType::FirstVoiceSession, 2))
+                .inserted
         );
     }
 }

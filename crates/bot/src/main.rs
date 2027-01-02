@@ -1031,6 +1031,12 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         }
                         None => None,
                     };
+                    if let Some(runtime) = runtime.as_ref() {
+                        let funnel = pipeline.handlers().store().clone();
+                        runtime.set_member_milestone_reset(Arc::new(move |guild, member| {
+                            funnel.forget_member(guild, member);
+                        }));
+                    }
                     if let (Some(runtime), Some(voice)) = (runtime.as_ref(), voice.as_ref()) {
                         let beacons = Arc::clone(voice);
                         runtime.set_voice_beacon_dismissal(Arc::new(move |guild, member| {
