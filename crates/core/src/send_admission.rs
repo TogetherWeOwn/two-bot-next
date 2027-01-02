@@ -208,7 +208,7 @@ impl AdmissionPermit {
         }
     }
 
-    /// The headers of a 429 are here. Its body, and with it [`Self::complete`], can take
+    /// The headers of a 429 are here. Its body, and with it [`Self::finish`], can take
     /// seconds more.
     pub fn limited(&mut self, header: SendCooldown) {
         self.0.limited(header);
