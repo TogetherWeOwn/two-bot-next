@@ -266,7 +266,7 @@ impl Process {
     async fn identify(&mut self, at_ms: i64) {
         static SESSIONS: AtomicU64 = AtomicU64::new(0);
         self.commit_backlog().await;
-        self.store.clear().await.unwrap();
+        self.store.session_ended().await.unwrap();
         self.session = format!("session-{}", SESSIONS.fetch_add(1, Ordering::Relaxed));
         self.sequence = 0;
         let rows = match self.asked.take() {
