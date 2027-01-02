@@ -9,6 +9,7 @@ pub mod audit_mirror;
 mod automation_admission;
 pub mod automod;
 pub mod automod_activation;
+pub mod automod_lane;
 pub mod automod_preview_handler;
 pub mod brand;
 pub mod channel_access;
@@ -24,9 +25,15 @@ mod custom_command_prefix_render;
 pub mod custom_commands;
 #[cfg(test)]
 mod drop_poison_test_serial;
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "deferred while open PR #4031 edits this module; audited 0 outside-data panics"
+)]
 pub mod executor;
 mod executor_metrics;
 pub mod flow;
+pub mod give_way;
 #[cfg(feature = "db")]
 pub mod giveaway;
 
@@ -45,25 +52,35 @@ pub mod internal_channel_moderation;
 pub mod internal_events;
 #[cfg(feature = "db")]
 pub mod internal_member_moderation;
+pub mod lane;
 #[cfg(feature = "db")]
 pub mod leveling_runtime;
 #[cfg(feature = "db")]
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #4025 edits this module; audited 0 outside-data panics"
+)]
 pub mod lfg_interactions;
 #[cfg(feature = "db")]
 mod lfg_list;
 pub mod lobby_beacon;
 pub mod lockdown_preview;
+mod lookup_turns;
 pub mod member_moderation;
 mod message_safety;
 pub mod onboarding_config;
 pub mod onboarding_messages;
 pub mod onboarding_permissions;
+#[cfg(feature = "db")]
+mod own_messages;
 pub mod pipeline;
 pub mod ratelimit_guard;
 pub mod realtime_baseline_join;
 pub mod realtime_gateway;
 pub mod realtime_member_baseline;
 pub mod realtime_roster;
+#[cfg(feature = "db")]
+pub mod repost;
 #[cfg(feature = "db")]
 pub mod rsvp;
 #[cfg(any(test, feature = "test-support"))]
@@ -78,6 +95,7 @@ pub mod test_wire;
 pub mod voice_rooms;
 #[cfg(feature = "db")]
 pub mod warning_history;
+pub mod website_hides;
 
 #[cfg(feature = "db")]
 pub use leveling_runtime::{
@@ -99,6 +117,7 @@ pub use interactions::{
     text_response, DispatchOptions, InteractionReplyTransport, RoutedInteraction,
 };
 pub use internal_events::{event_status_name, scheduled_event_body, EventActionError, EventCall};
+pub use lane::{LanePolicy, LaneVerdict, SettledExchange};
 pub use pipeline::{
     build_cache, AuditEntryObserver, AuditLogObservation, ChannelClassifier, InviteSource,
     JoinObservation, JoinObserver, MemPipeline, MessageEligibility, NoClassification, NoInvites,

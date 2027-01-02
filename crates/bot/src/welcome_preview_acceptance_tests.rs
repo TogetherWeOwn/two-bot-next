@@ -462,7 +462,6 @@ fn assert_no_welcome_body(content: &str, mode: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn preview_rendered_picker_clicks_are_read_only_before_config_lookup() {
     for mode in ["legacy", "session"] {
         for broken_config in [false, true] {
@@ -533,7 +532,6 @@ async fn preview_rendered_picker_clicks_are_read_only_before_config_lookup() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn preview_broken_stored_config_fails_privately_with_retry_guidance() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -653,7 +651,6 @@ async fn preview_broken_stored_config_fails_privately_with_retry_guidance() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn preview_non_admin_refused_privately_with_zero_writes() {
     for member in [admin_member("44", Some("0")), admin_member("44", None)] {
         let db = TestSchema::new().await;
@@ -686,7 +683,6 @@ async fn preview_non_admin_refused_privately_with_zero_writes() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn preview_wrong_guild_bot_and_memberless_stay_silent() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

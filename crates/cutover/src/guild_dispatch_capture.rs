@@ -3,15 +3,17 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgConnection};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use twilight_model::id::{marker::GenericMarker, Id};
 use two_bot_core::gateway_session::GatewaySession;
 
-use crate::retention::{CAPTURE_VOICE, PRESENCE_RAW_RETENTION_DAYS};
+use crate::retention::CAPTURE_VOICE;
+use event_identity::{EventIdentity, Incoming};
 
 mod activity;
+pub mod event_identity;
+
 const MAX_FRAME_BYTES: usize = 256 * 1024;
-const TYPING_ROLLUP: &str = "TYPING_START_ROLLUP";
 
 type Snowflake = Id<GenericMarker>;
 
@@ -66,13 +68,19 @@ pub struct GuildDispatchCapture {
     user: Option<Snowflake>,
     channel: Option<Snowflake>,
     metadata: Metadata,
-    typing_seconds: Option<i64>,
+    identity: Option<EventIdentity>,
 }
 
 impl GuildDispatchCapture {
     /// Read only the supported dispatches, with a byte cap before allocating
     /// inventories. Unknown fields are skipped by serde.
     pub fn project(guild: u64, kind: &str, text: &str) -> Option<Box<Self>> {
+        let mut row = Self::project_metadata(guild, kind, text)?;
+        row.identity = EventIdentity::of_dispatch(kind, text);
+        Some(row)
+    }
+
+    fn project_metadata(guild: u64, kind: &str, text: &str) -> Option<Box<Self>> {
         let project: fn(Payload) -> Option<(Option<Snowflake>, Metadata)> = match kind {
             "GUILD_EMOJIS_UPDATE" => |d| Some((None, inventory(d.emojis?))),
             "GUILD_STICKERS_UPDATE" => |d| Some((None, inventory(d.stickers?))),
@@ -132,12 +140,25 @@ impl GuildDispatchCapture {
             user,
             channel,
             metadata,
-            typing_seconds: None,
+            identity: None,
         }))
+    }
+
+    /// Discord can omit unbans while the bot lacks moderation permissions.
+    pub fn limit_ban_history(&mut self, since: u64) {
+        if matches!(self.kind.as_str(), "GUILD_BAN_ADD" | "GUILD_BAN_REMOVE") {
+            if let Some(identity) = &mut self.identity {
+                identity.visible_since = since;
+            }
+        }
     }
 
     pub(crate) fn is_voice(&self) -> bool {
         CAPTURE_VOICE.contains(&self.kind.as_str())
+    }
+
+    pub(crate) fn is_activity(&self) -> bool {
+        is_activity(&self.kind)
     }
 
     pub(crate) async fn insert(
@@ -145,12 +166,24 @@ impl GuildDispatchCapture {
         tx: &mut PgConnection,
         guild: &str,
         session: &GatewaySession,
+        since: u64,
     ) -> Result<(), sqlx::Error> {
         if self.guild.to_string() != guild {
             return Ok(());
         }
         let session_hash = session_hash(&session.session_id);
-        let dedup = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
+        let delivery = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
+        let incoming = Incoming {
+            event_type: &self.kind,
+            identity: self.identity.as_ref(),
+            at_us: session.updated_at_ms * 1_000,
+            session: &session_hash,
+            sequence: session.sequence,
+            since,
+        };
+        if event_identity::repeats(tx, guild, &[incoming]).await? == [true] {
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
                                       dedup_key, dispatch_ids, dispatch_trigger_type, action_type,
@@ -164,7 +197,7 @@ impl GuildDispatchCapture {
         .bind(self.user.map(|id| id.to_string()))
         .bind(self.channel.map(|id| id.to_string()))
         .bind(session.updated_at_ms)
-        .bind(dedup)
+        .bind(event_identity::dedup_key(delivery, self.identity.as_ref()))
         .bind(
             self.metadata
                 .ids
@@ -197,10 +230,7 @@ fn resource(id: Snowflake) -> Metadata {
 }
 
 pub fn is_activity(kind: &str) -> bool {
-    matches!(
-        kind,
-        "TYPING_START" | "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE"
-    )
+    matches!(kind, "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE")
 }
 
 fn session_hash(session_id: &str) -> String {
@@ -221,10 +251,18 @@ pub struct ActivityRow {
     at: i64,
     key: String,
     answer: Option<i64>,
-    count: Option<i64>,
+    #[serde(skip)]
+    identity: Option<EventIdentity>,
 }
 
 impl ActivityRow {
+    /// A poll vote may have been withdrawn while the channel was hidden.
+    pub fn limit_history(&mut self, since: u64) {
+        if let Some(identity) = &mut self.identity {
+            identity.visible_since = since;
+        }
+    }
+
     pub fn project(guild: u64, kind: &str, text: &str, session: &GatewaySession) -> Option<Self> {
         if !is_activity(kind) {
             return None;
@@ -232,15 +270,10 @@ impl ActivityRow {
         let row = GuildDispatchCapture::project(guild, kind, text)?;
         let (channel, user) = (row.channel?, row.user?);
         let hash = session_hash(&session.session_id);
-        let (at, key) = if let Some(seconds) = row.typing_seconds {
-            let at = typing_day(seconds, session.updated_at_ms)?;
-            (at, format!("typing-rollup:{guild}:{channel}:{user}:{at}"))
-        } else {
-            (
-                session.updated_at_ms,
-                format!("guild-dispatch:{guild}:{hash}:{}", session.sequence),
-            )
-        };
+        let key = event_identity::dedup_key(
+            format!("guild-dispatch:{guild}:{hash}:{}", session.sequence),
+            row.identity.as_ref(),
+        );
         Some(Self {
             guild,
             session: hash,
@@ -248,10 +281,10 @@ impl ActivityRow {
             kind: row.kind,
             channel,
             user,
-            at,
+            at: session.updated_at_ms,
             key,
             answer: row.metadata.answer_id,
-            count: row.typing_seconds.map(|_| 1),
+            identity: row.identity,
         })
     }
 }
@@ -259,46 +292,53 @@ impl ActivityRow {
 pub(crate) async fn insert_activity(
     connection: &mut PgConnection,
     guild: &str,
-    rows: Vec<ActivityRow>,
+    mut rows: Vec<ActivityRow>,
     saved: Option<(&str, u64)>,
+    since: &mut u64,
 ) -> Result<(), sqlx::Error> {
     let saved = saved.map(|(session_id, sequence)| (session_hash(session_id), sequence));
-    let mut combined = BTreeMap::<String, ActivityRow>::new();
     let guild_number = guild.parse().ok();
     let mut seen = BTreeSet::new();
-    for row in rows {
-        if guild_number != Some(row.guild) || !seen.insert((row.session.clone(), row.seq)) {
-            continue;
+    rows.retain(|row| {
+        guild_number == Some(row.guild)
+            && seen.insert((row.session.clone(), row.seq))
+            && saved
+                .as_ref()
+                .is_none_or(|(hash, seq)| row.session != *hash || row.seq > *seq)
+    });
+    // On the first commit or after a gap, the checkpoint can be the last vote
+    // of a batch. Consecutive sequences in that batch prove their own continuity.
+    // Keep the start of the final run for a copy arriving in the next batch.
+    let mut previous = None;
+    let mut start = 0;
+    let mut incoming = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if previous != Some((&row.session, row.seq)) {
+            start = row.seq;
         }
-        if saved
-            .as_ref()
-            .is_some_and(|(hash, seq)| row.session == *hash && row.seq <= *seq)
-        {
-            continue;
+        previous = row.seq.checked_add(1).map(|next| (&row.session, next));
+        if row.seq == *since {
+            *since = start;
         }
-        combined
-            .entry(row.key.clone())
-            .and_modify(|old| {
-                if let Some(count) = &mut old.count {
-                    *count += 1;
-                }
-            })
-            .or_insert(row);
+        incoming.push(Incoming {
+            event_type: &row.kind,
+            identity: row.identity.as_ref(),
+            at_us: row.at * 1_000,
+            session: &row.session,
+            sequence: row.seq,
+            since: start.min(*since),
+        });
     }
+    let mut repeated = event_identity::repeats(connection, guild, &incoming)
+        .await?
+        .into_iter();
+    rows.retain(|_| repeated.next() == Some(false));
     sqlx::query(r#"INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
-                 dedup_key, dispatch_answer_id, dispatch_count)
-         SELECT kind, $2, "user", channel, to_timestamp(at::double precision / 1000), key, answer, count
-         FROM jsonb_to_recordset($1) AS r(kind text, "user" text, channel text, at bigint, key text, answer bigint, count bigint)
-         ON CONFLICT (dedup_key) DO UPDATE SET dispatch_count = event_store.dispatch_count + EXCLUDED.dispatch_count
-         WHERE EXCLUDED.event_type = 'TYPING_START_ROLLUP' AND event_store.event_type = EXCLUDED.event_type"#)
-        .bind(Json(combined.into_values().collect::<Vec<_>>()))
+                 dedup_key, dispatch_answer_id)
+         SELECT kind, $2, "user", channel, to_timestamp(at::double precision / 1000), key, answer
+         FROM jsonb_to_recordset($1) AS r(kind text, "user" text, channel text, at bigint, key text, answer bigint)
+         ON CONFLICT (dedup_key) DO NOTHING"#)
+        .bind(Json(rows))
         .bind(guild).execute(connection).await?;
     Ok(())
-}
-
-fn typing_day(seconds: i64, observed_ms: i64) -> Option<i64> {
-    let sent = seconds.checked_mul(1_000)?;
-    let day = sent / 86_400_000 * 86_400_000;
-    let earliest = observed_ms - i64::from(PRESENCE_RAW_RETENTION_DAYS) * 86_400_000;
-    (day >= earliest && sent <= observed_ms).then_some(day)
 }

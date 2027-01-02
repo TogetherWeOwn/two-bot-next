@@ -7,7 +7,7 @@
 //!    resolution, gate short-circuits, router-refusal answers, the detached
 //!    `dispatch` path, and READY registry publication — all through a compact
 //!    mock REST double.
-//! 2. `#[ignore]` agent-testdb acceptance: burst coalescing to one re-post,
+//! 2. agent-testdb acceptance: burst coalescing to one re-post,
 //!    previous-sticky retirement, `/sticky-remove` clearing state + message,
 //!    claim collision, debounce hold, REST-failure cleanup, the feed slice's
 //!    CRUD + `announcements_audit_log` journeys, and the schedule slice's
@@ -17,6 +17,8 @@
 
 #![cfg(test)]
 
+#[path = "event_tools_reschedule_tests.rs"]
+mod event_tools_reschedule_tests;
 #[path = "feed_read_strict_decode_acceptance_tests.rs"]
 mod feed_read_strict_decode_acceptance_tests;
 #[path = "feed_sticky_strict_decode_acceptance_tests.rs"]
@@ -33,6 +35,8 @@ mod live_feed_command_consumer_acceptance_tests;
 #[path = "live_self_role_consumer_acceptance_tests.rs"]
 mod live_self_role_consumer_acceptance_tests;
 
+#[path = "lfg_deleted_message_tests.rs"]
+mod lfg_deleted_message_tests;
 #[path = "member_authority_cause_acceptance.rs"]
 mod member_authority_cause_acceptance;
 #[path = "member_dispatch_authority_acceptance.rs"]
@@ -41,15 +45,43 @@ mod member_dispatch_authority_acceptance;
 mod member_strict_decode_acceptance;
 #[path = "moderation_recent_acceptance.rs"]
 mod moderation_recent_acceptance;
+#[path = "sticky_change_tests.rs"]
+mod sticky_change_tests;
+#[path = "sticky_claim_tests.rs"]
+mod sticky_claim_tests;
+#[path = "sticky_cleanup_tests.rs"]
+mod sticky_cleanup_tests;
+#[path = "sticky_lane_tests.rs"]
+mod sticky_lane_tests;
+#[path = "sticky_lock_tests.rs"]
+mod sticky_lock_tests;
+#[path = "sticky_rate_limit_tests.rs"]
+mod sticky_rate_limit_tests;
+#[path = "sticky_restart_tests.rs"]
+mod sticky_restart_tests;
+#[path = "sticky_save_tests.rs"]
+mod sticky_save_tests;
+#[path = "sticky_stop_tests.rs"]
+mod sticky_stop_tests;
+#[path = "sticky_text_change_tests.rs"]
+mod sticky_text_change_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
+#[path = "sticky_under_answer_tests.rs"]
+mod sticky_under_answer_tests;
+#[path = "sticky_under_message_tests.rs"]
+mod sticky_under_message_tests;
 #[path = "sticky_unsaved_preview_acceptance_tests.rs"]
 mod sticky_unsaved_preview_acceptance_tests;
 #[path = "tempban_inventory_acceptance_tests.rs"]
 mod tempban_inventory_acceptance_tests;
+#[path = "text_command_burst_tests.rs"]
+mod text_command_burst_tests;
 
 #[path = "custom_command_list_pages_acceptance.rs"]
 mod custom_command_list_pages_acceptance;
+#[path = "help_delivery_lane_tests.rs"]
+mod help_delivery_lane_tests;
 #[path = "help_detail_acceptance.rs"]
 mod help_detail_acceptance;
 #[path = "help_focus_acceptance.rs"]
@@ -70,12 +102,16 @@ mod giveaway_admission_edge_acceptance_tests;
 mod giveaway_create_entry_acceptance_tests;
 #[path = "giveaway_list_facts_acceptance_tests.rs"]
 mod giveaway_list_facts_acceptance_tests;
+#[path = "giveaway_slow_read_tests.rs"]
+mod giveaway_slow_read_tests;
 #[path = "home_stats_acceptance_tests.rs"]
 mod home_stats_acceptance_tests;
 #[path = "mod_preflight_acceptance.rs"]
 mod mod_preflight_acceptance;
 #[path = "privacy_action_scope_acceptance_tests.rs"]
 mod privacy_action_scope_acceptance_tests;
+#[path = "privacy_opt_out_question_tests.rs"]
+mod privacy_opt_out_question_tests;
 #[path = "schedule_absolute_acceptance_tests.rs"]
 mod schedule_absolute_acceptance;
 #[path = "schedule_absolute_correction_tests.rs"]
@@ -84,6 +120,8 @@ mod schedule_absolute_correction_tests;
 mod schedule_delivery_truth_acceptance_tests;
 #[path = "schedule_preview_dispatch_acceptance.rs"]
 mod schedule_preview_dispatch_acceptance;
+#[path = "schedule_refused_run_tests.rs"]
+mod schedule_refused_run_tests;
 #[path = "schedule_strict_decode_acceptance_tests.rs"]
 mod schedule_strict_decode_acceptance_tests;
 
@@ -108,7 +146,7 @@ use twilight_model::application::interaction::{Interaction, InteractionData, Int
 use twilight_model::channel::message::component::ComponentType;
 use twilight_model::channel::message::{Message, MessageFlags, MessageType};
 use twilight_model::gateway::event::Event;
-use twilight_model::gateway::payload::incoming::{InteractionCreate, Ready};
+use twilight_model::gateway::payload::incoming::{BanRemove, InteractionCreate, Ready};
 use twilight_model::guild::{MemberFlags, Permissions, UnavailableGuild};
 use twilight_model::id::{AnonymizableId, Id};
 use twilight_model::oauth::{ApplicationFlags, ApplicationIntegrationMap, PartialApplication};
@@ -380,7 +418,7 @@ pub(crate) fn message(id: u64, channel: u64, bot: bool, guild: Option<u64>) -> M
         embeds: vec![],
         flags: Some(MessageFlags::empty()),
         guild_id: guild.map(Id::new),
-        id: Id::new(4_000_000_000_000_000_000 + id),
+        id: Id::new(9_100_000_000_000_000_000 + id),
         #[allow(deprecated)]
         interaction: None,
         interaction_metadata: None,
@@ -1524,7 +1562,6 @@ async fn member_refusal_database() -> two_bot_testsupport::TestDatabase {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_reach_executor_facts_then_fail_closed_with_audit() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1555,7 +1592,6 @@ async fn member_verbs_reach_executor_facts_then_fail_closed_with_audit() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_refuse_unknown_bot_hierarchy_before_claim_or_mutation() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1654,7 +1690,6 @@ fn timed_member_slash(name: &str) -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_effects() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1716,8 +1751,99 @@ async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_e
     db.close().await.expect("dispose fixture");
 }
 
+/// A saved warning whose completion could not be recorded must not ask for a
+/// retry: the next `/warn` is a new request and would add a second warning.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
+async fn a_saved_warning_with_a_failed_completion_does_not_ask_for_a_retry() {
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    sqlx::query(
+        "ALTER TABLE moderation_idempotency ADD CONSTRAINT refuse_done CHECK (state <> 'done')",
+    )
+    .execute(db.pool())
+    .await
+    .expect("refuse completion");
+    let mut script = vec![RestResponse::status(200)];
+    script.extend(authority_reads(true));
+    script.push(scripted_json(serde_json::json!(
+        {"user": {"id": "3333", "bot": false}, "roles": []}
+    )));
+    script.push(scripted_json(
+        serde_json::json!({"user": {"id": "4444", "bot": true}, "roles": ["103"]}),
+    ));
+    script.push(RestResponse::status(200));
+    let (mock, origin) = MockRest::start_script(script).await;
+    let runtime = runtime_with_member(member_gates(), origin, db.pool().clone());
+    runtime.on_interaction(&member_slash("warn")).await;
+    let warnings: i64 = sqlx::query_scalar("SELECT count(*) FROM moderation_warnings")
+        .fetch_one(db.pool())
+        .await
+        .expect("warning rows");
+    let reply = mock.deferred_reply()["content"].to_string();
+    mock.shutdown().await;
+    db.close().await.expect("dispose fixture");
+    assert_eq!(warnings, 1, "the warning is saved");
+    assert!(
+        reply.contains("may already") && !reply.contains("failed; try again"),
+        "{reply}"
+    );
+}
+
+/// Discord answers the first ban with 500, so its outcome is unknown and the
+/// store refuses every later ban. Those replies must name that cause: a retry
+/// can never work, and a second moderator did not see the first reply.
+#[tokio::test]
+async fn a_ban_after_an_unconfirmed_ban_names_the_earlier_one() {
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    let mut replies = Vec::new();
+    let mut bans_sent = Vec::new();
+    for (id, name) in [(9001, "ban"), (9002, "ban"), (9003, "tempban")] {
+        let mut script = vec![RestResponse::status(200)];
+        script.extend(authority_reads(true));
+        script.push(scripted_json(serde_json::json!(
+            {"user": {"id": "3333", "bot": false}, "roles": []}
+        )));
+        script.push(scripted_json(
+            serde_json::json!({"user": {"id": "4444", "bot": true}, "roles": ["103"]}),
+        ));
+        if id == 9001 {
+            script.push(RestResponse::status(500));
+        }
+        script.push(RestResponse::status(200));
+        let (mock, origin) = MockRest::start_script(script).await;
+        // A new runtime per command keeps the actor cooldown out of the test.
+        let runtime = runtime_with_member(member_gates(), origin, db.pool().clone());
+        let mut interaction = timed_member_slash(name);
+        interaction.id = Id::new(id);
+        runtime.on_interaction(&interaction).await;
+        bans_sent.push(
+            mock.requests()
+                .iter()
+                .filter(|r| r.method == "PUT" && r.path.contains("/bans/"))
+                .count(),
+        );
+        replies.push(mock.deferred_reply()["content"].to_string());
+        mock.shutdown().await;
+    }
+    db.close().await.expect("dispose fixture");
+    assert_eq!(bans_sent, [1, 0, 0], "only the first ban reaches Discord");
+    assert!(
+        replies[0].contains("Discord did not confirm the action."),
+        "{replies:?}"
+    );
+    for reply in &replies[1..] {
+        assert!(
+            reply.contains("An earlier ban or unban of this member is still unconfirmed")
+                && reply.contains("Wait a few seconds and try again")
+                && reply.contains("ask an operator")
+                && !reply.contains("failed; try again"),
+            "{replies:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_completed_kick_replays_after_its_target_left_without_a_denial() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1810,7 +1936,6 @@ async fn member_ban_refuses_without_ban_permission() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1892,6 +2017,281 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
         "an empty sweep succeeds, got {idle_result:?}"
     );
     idle_mock.shutdown().await;
+    db.close().await.expect("dispose fixture");
+}
+
+async fn temporary_ban(pool: &PgPool, server: u64, user: u64, state: &str, ends: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO moderation_member_bans (request_id, guild_id, user_id, state, created_at)
+         VALUES ('r{user}', '{server}', '{user}', 'accepted', now());
+         INSERT INTO moderation_scheduled_unbans
+           (request_id, guild_id, user_id, execute_at, reason, state, created_at)
+         VALUES ('r{user}', '{server}', '{user}', '{ends}', 'Temporary ban expired: staff text',
+                 '{state}', now());"
+    )))
+    .execute(pool)
+    .await
+    .expect("seed a temporary ban");
+}
+
+fn discord_error(status: u16, code: u64) -> RestResponse {
+    RestResponse {
+        status,
+        body: Some(serde_json::json!({ "message": "synthetic", "code": code }).to_string()),
+        delay: Duration::ZERO,
+    }
+}
+
+fn lift_runtime(
+    pool: &PgPool,
+    server: u64,
+    origin: String,
+    member: &Arc<MemberRuntime>,
+) -> Arc<CommandRuntime> {
+    CommandRuntime::new_with_member(
+        pool.clone(),
+        ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap(),
+        router_with_commands(member_gates()),
+        server,
+        member_gates().automations,
+        Arc::clone(member),
+    )
+}
+
+fn ban_remove(server: u64, id: u64) -> Event {
+    Event::BanRemove(BanRemove {
+        guild_id: Id::new(server),
+        user: user(id, false),
+    })
+}
+
+/// Discord says that a ban was lifted. The handle ends when the bot dealt with it.
+fn ban_lifted(runtime: &Arc<CommandRuntime>, server: u64, id: u64) -> JoinHandle<()> {
+    let event = ban_remove(server, id);
+    preview_callback_acceptance::dispatch_worker(|| assert!(runtime.dispatch(&event)))
+}
+
+/// A deletion keeps the unban of a temporary ban. Staff can lift the ban in Discord
+/// first, or the sweep does it when it is due. Either way the next retention run
+/// deletes the rest. An event alone proves nothing: it can be old, and the member can
+/// be banned again since. `STAYS` asked for no deletion, and nobody lifts their ban.
+#[tokio::test(flavor = "current_thread")]
+async fn a_kept_temporary_ban_is_released_by_a_manual_unban_or_the_sweep() {
+    use two_bot_core::member_moderation::MemberModerationStore as _;
+    use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
+    const SERVER: u64 = 1_550_102_030_405_060_801;
+    const LIFTED: u64 = 1_550_102_030_405_060_901;
+    /// The bot stopped between Discord's answer to the ban and the next step.
+    const STAGED: u64 = 1_550_102_030_405_060_902;
+    /// A restore brought it back.
+    const RESTORED: u64 = 1_550_102_030_405_060_903;
+    const DUE: u64 = 1_550_102_030_405_060_904;
+    const STAYS: u64 = 1_550_102_030_405_060_905;
+    const NOT_BANNED_BY_US: u64 = 1_550_102_030_405_060_906;
+
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    let server = SERVER.to_string();
+    for (user, state, ends) in [
+        (LIFTED, "pending", "2099-01-01"),
+        (STAGED, "staged", "2020-01-01"),
+        (RESTORED, "quarantined", "2099-01-01"),
+        (DUE, "pending", "2020-01-01"),
+        (STAYS, "pending", "2099-01-01"),
+    ] {
+        temporary_ban(db.pool(), SERVER, user, state, ends).await;
+        if user != STAYS {
+            request_user_deletion(db.pool(), &server, &user.to_string())
+                .await
+                .unwrap();
+        }
+    }
+    let report = run_retention(db.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(report.deletions_completed, 4);
+    let states = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM moderation_scheduled_unbans ORDER BY user_id",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+    };
+    let kept = ["pending", "staged", "quarantined", "pending", "pending"];
+    assert_eq!(states().await, kept);
+
+    let member = MemberRuntime::for_test(db.pool().clone(), &server);
+    let unknown_ban = || RestResponse {
+        delay: Duration::from_millis(300),
+        ..discord_error(404, 10026)
+    };
+    let (mock, origin) = MockRest::start_script(vec![
+        scripted_json(serde_json::json!({ "user": user(LIFTED, false), "reason": null })),
+        discord_error(404, 10004),
+        discord_error(500, 0),
+        unknown_ban(),
+        unknown_ban(),
+        unknown_ban(),
+    ])
+    .await;
+    let runtime = lift_runtime(db.pool(), SERVER, origin, &member);
+    let handled = |id: u64| ban_lifted(&runtime, SERVER, id);
+    assert!(
+        !runtime.dispatch(&ban_remove(GUILD, LIFTED)),
+        "another server"
+    );
+    handled(NOT_BANNED_BY_US).await.unwrap();
+    // A ban without its answer can still land, and then it needs its unban.
+    let ban = |state: &'static str| {
+        sqlx::query("UPDATE moderation_member_bans SET state = $1 WHERE user_id = $2")
+            .bind(state)
+            .bind(LIFTED.to_string())
+            .execute(db.pool())
+    };
+    ban("prepared").await.unwrap();
+    handled(LIFTED).await.unwrap();
+    ban("accepted").await.unwrap();
+    assert!(mock.requests().is_empty(), "nothing to ask Discord about");
+    for why in ["banned again", "the bot left", "no answer"] {
+        handled(LIFTED).await.unwrap();
+        assert_eq!(states().await, kept, "{why}");
+    }
+    assert_eq!(mock.requests().len(), 3);
+
+    // The next ban of this member starts only when the answer is used.
+    let lifted = handled(LIFTED);
+    wait_for(|| mock.requests().len() == 4, "the question").await;
+    let user_id = LIFTED.to_string();
+    let next_ban = member
+        .store()
+        .serialize_member(&server, &user_id, states)
+        .await;
+    assert_eq!(next_ban[0], "cancelled");
+    lifted.await.unwrap();
+    for id in [STAGED, RESTORED] {
+        handled(id).await.unwrap();
+    }
+    let path = format!("/guilds/{SERVER}/bans/{RESTORED}");
+    let last = mock.requests().pop().unwrap();
+    assert_eq!(last.method, "GET");
+    assert!(last.path.ends_with(&path), "{}", last.path);
+    mock.shutdown().await;
+    assert_eq!(
+        states().await,
+        ["cancelled", "cancelled", "cancelled", "pending", "pending"]
+    );
+
+    let (mock, origin) = MockRest::start_script(vec![
+        scripted_json(serde_json::to_value(user(4444, true)).unwrap()),
+        RestResponse::status(204),
+    ])
+    .await;
+    let rest = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
+    assert!((sweep_job(member, rest).action)().await.is_ok());
+    let deletes = mock.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].path.ends_with(&DUE.to_string()));
+    mock.shutdown().await;
+
+    run_retention(db.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(states().await, ["pending"], "an ordinary temporary ban");
+    let named: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM moderation_member_bans WHERE user_id <> $1)
+              + (SELECT count(*) FROM moderation_audit WHERE target_id <> $1)",
+    )
+    .bind(STAYS.to_string())
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(named, 0);
+    db.close().await.expect("dispose fixture");
+}
+
+/// Staff can also lift the ban before the member's data is deleted. No second event comes
+/// after the deletion, so the first one has to settle the saved unban. An event of
+/// somebody who is banned again settles nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_temporary_ban_lifted_before_the_deletion_leaves_nothing() {
+    use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
+    const SERVER: u64 = 1_550_102_030_405_060_801;
+    /// Discord still lists this ban.
+    const BANNED: u64 = 1_550_102_030_405_060_920;
+    /// Nobody asks for a deletion here.
+    const PARDONED: u64 = 1_550_102_030_405_060_921;
+    const LATER: &str = "2099-01-01";
+
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    let pool = db.pool();
+    let member = MemberRuntime::for_test(pool.clone(), &SERVER.to_string());
+    let mut script = vec![scripted_json(
+        serde_json::json!({ "user": user(BANNED, false), "reason": null }),
+    )];
+    script.extend((0..7).map(|_| discord_error(404, 10026)));
+    let (mock, origin) = MockRest::start_script(script).await;
+    let runtime = lift_runtime(pool, SERVER, origin, &member);
+    let ask = |id: u64| async move {
+        request_user_deletion(pool, &SERVER.to_string(), &id.to_string())
+            .await
+            .unwrap();
+    };
+    for id in [BANNED, PARDONED] {
+        temporary_ban(pool, SERVER, id, "pending", LATER).await;
+        ban_lifted(&runtime, SERVER, id).await.unwrap();
+    }
+    ask(BANNED).await;
+    for (n, state) in (0..).zip(["pending", "staged", "quarantined"]) {
+        let (lifted_first, asked_first) = (BANNED + 10 + n, BANNED + 20 + n);
+        for id in [lifted_first, asked_first] {
+            temporary_ban(pool, SERVER, id, state, LATER).await;
+        }
+        ban_lifted(&runtime, SERVER, lifted_first).await.unwrap();
+        ask(lifted_first).await;
+        ask(asked_first).await;
+        ban_lifted(&runtime, SERVER, asked_first).await.unwrap();
+    }
+    assert_eq!(mock.requests().len(), 8, "one question for each event");
+    mock.shutdown().await;
+
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(report.deletions_completed, 7);
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws(' ', user_id, 'unban', state, reason) FROM moderation_scheduled_unbans
+         UNION ALL SELECT concat_ws(' ', user_id, 'ban', state) FROM moderation_member_bans
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        [
+            format!("{BANNED} ban accepted"),
+            format!("{BANNED} unban pending The temporary ban has ended"),
+            format!("{PARDONED} ban accepted"),
+            format!("{PARDONED} unban cancelled Temporary ban expired: staff text"),
+        ]
+    );
+
+    // Staff can ban the pardoned member again by hand. The old unban must not lift that.
+    sqlx::query("UPDATE moderation_scheduled_unbans SET execute_at = '2020-01-01'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (mock, origin) = MockRest::start_script(vec![
+        scripted_json(serde_json::to_value(user(4444, true)).unwrap()),
+        RestResponse::status(204),
+    ])
+    .await;
+    let rest = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
+    assert!((sweep_job(member, rest).action)().await.is_ok());
+    let deletes = mock.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].path.ends_with(&BANNED.to_string()));
+    mock.shutdown().await;
     db.close().await.expect("dispose fixture");
 }
 
@@ -2891,13 +3291,17 @@ async fn staging_preview_survives_both_runtime_registry_publishers(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn shared_runtime_routes_leveling_once_with_legacy_visibility_and_guild_fence() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
     let db =
         two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
             .await
             .expect("migrated test database; no credential fallback");
+    sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .bind(GUILD_S)
+        .execute(db.pool())
+        .await
+        .expect("known website hides");
     let (mock, origin) = MockRest::start(vec![204, 200, 204, 200, 204, 200, 204, 200]).await;
     let executor = ActionExecutor::with_proxy("mock-only-token".into(), Some(origin)).unwrap();
     let runtime = CommandRuntime::new(
@@ -3211,7 +3615,6 @@ impl TestDb {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn channel_sticky_and_feed_commands_share_one_runtime_and_complete_registry() {
     let db = TestDb::new().await;
     let (mock, origin) = MockRest::start(Vec::new()).await;
@@ -3304,7 +3707,6 @@ async fn channel_sticky_and_feed_commands_share_one_runtime_and_complete_registr
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn disabled_channel_commands_defer_audit_and_refuse_without_channel_effects() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3352,7 +3754,6 @@ async fn db_runtime_script(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn failed_defer_leaves_set_and_remove_state_untouched() {
     let db = TestDb::new().await;
     db.seed(Some("8888"), 120_000, 5).await;
@@ -3378,7 +3779,6 @@ async fn failed_defer_leaves_set_and_remove_state_untouched() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn unusable_success_receipt_retains_uncertainty_fence() {
     let db = TestDb::new().await;
     db.seed(Some("8888"), 120_000, 5).await;
@@ -3460,7 +3860,6 @@ async fn unusable_success_receipt_retains_uncertainty_fence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn burst_coalesces_to_one_repost_and_retires_previous() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000001"), 120_000, 5).await;
@@ -3511,7 +3910,6 @@ async fn burst_coalesces_to_one_repost_and_retires_previous() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn held_claim_blocks_the_second_attempt() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000002"), 120_000, 5).await;
@@ -3540,7 +3938,6 @@ async fn held_claim_blocks_the_second_attempt() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn debounce_window_holds_the_repost() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000003"), 1_000, 5).await;
@@ -3557,7 +3954,6 @@ async fn debounce_window_holds_the_repost() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn post_transport_failure_retains_uncertainty_fence() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000004"), 120_000, 5).await;
@@ -3594,7 +3990,6 @@ async fn post_transport_failure_retains_uncertainty_fence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000012"), 120_000, 5).await;
@@ -3668,7 +4063,14 @@ async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
     .expect("newer claim")
     .expect("window free after release");
     assert_eq!(grant.body, "remember this");
-    store::release_sticky_post(&db.pool, GUILD_S, CHANNEL_S, "stale-unrelated")
+    let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let refused = runtime
+        .executor()
+        .post_sticky("not-a-channel", "text", nonce, "stale-unrelated")
+        .await
+        .expect_err("the channel id is refused before sending");
+    let not_posted = refused.not_posted.expect("nothing was sent");
+    two_bot_discord::repost::release_sticky_post(&db.pool, GUILD_S, CHANNEL_S, not_posted)
         .await
         .expect("stale release");
     let (_, _, claim) = db.row().await.expect("row exists");
@@ -3682,7 +4084,6 @@ async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_remove_clears_state_and_deletes_the_message() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000005"), 120_000, 5).await;
@@ -3710,7 +4111,6 @@ async fn sticky_remove_clears_state_and_deletes_the_message() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_remove_absent_reports_absent_without_delete() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3731,7 +4131,6 @@ async fn sticky_remove_absent_reports_absent_without_delete() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_set_writes_row_audits_and_confirms() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3770,7 +4169,6 @@ async fn sticky_set_writes_row_audits_and_confirms() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_set_rejection_audits_rejected_and_still_replies() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3887,7 +4285,6 @@ fn sticky_set_interaction() -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_set_create_store_failure_audits_one_rejected_row_per_refusal() {
     let db = TestDb::new().await;
     fail_sticky_writes(&db).await;
@@ -3973,7 +4370,6 @@ async fn sticky_store_failures_on_dead_pool_reply_safely() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn automation_quota_refusals_reply_with_a_remedy_and_write_no_rows_or_audits() {
     use two_bot_core::automation_quota::AutomationQuota;
 
@@ -4041,7 +4437,6 @@ async fn automation_quota_refusals_reply_with_a_remedy_and_write_no_rows_or_audi
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_persists_relay_for_the_invoking_channel_and_audits() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4090,7 +4485,6 @@ async fn feed_add_persists_relay_for_the_invoking_channel_and_audits() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_deletes_present_and_reports_missing() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-keep", "rss").await;
@@ -4204,7 +4598,6 @@ async fn feed_remove_reply(db: &TestDb, id: &str) -> (String, MockRest) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_with_pending_delivery_refuses_and_retains_evidence() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-pending", "rss").await;
@@ -4252,7 +4645,6 @@ async fn feed_remove_with_pending_delivery_refuses_and_retains_evidence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_with_only_delivered_delivery_still_removes() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-settled", "rss").await;
@@ -4279,7 +4671,6 @@ async fn feed_remove_with_only_delivered_delivery_still_removes() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_foreign_id_reports_missing_and_retains_foreign_pending() {
     let db = TestDb::new().await;
     db.seed_feed("9999", "feed-foreign", "rss").await;
@@ -4316,7 +4707,6 @@ async fn feed_remove_foreign_id_reports_missing_and_retains_foreign_pending() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_list_is_scoped_to_the_configured_guild() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-own", "rss").await;
@@ -4365,7 +4755,6 @@ fn patch_contents(mock: &MockRest) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_plan_errors_write_nothing() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4496,7 +4885,6 @@ fn feed_inspect_interaction(id: &str) -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_delete_store_failure_audits_one_rejected_row() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-drop", "rss").await;
@@ -4544,7 +4932,6 @@ async fn feed_remove_delete_store_failure_audits_one_rejected_row() {
 /// finds nothing either way, and the copy must not oracle foreign relays.
 /// Invalid ids and store failures refuse distinctly (see below).
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_inspect_absent_and_foreign_ids_refuse_without_mutation() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-own", "rss").await;
@@ -4575,7 +4962,6 @@ async fn feed_inspect_absent_and_foreign_ids_refuse_without_mutation() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_failed_defer_leaves_store_untouched() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, vec![404]).await;
@@ -4609,7 +4995,6 @@ async fn feed_failed_defer_leaves_store_untouched() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_create_persists_one_shot_for_the_invoking_channel_and_audits() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4655,7 +5040,6 @@ async fn schedule_create_persists_one_shot_for_the_invoking_channel_and_audits()
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_create_rejects_invalid_input_and_audits_rejected() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4747,7 +5131,6 @@ async fn invoke_schedule_list(runtime: &Arc<CommandRuntime>, page: Option<i64>) 
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_deletes_by_unique_prefix_and_refuses_ambiguous() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "abc111").await;
@@ -4921,7 +5304,6 @@ async fn schedule_remove_invalid_ids_refuse_before_database_access() {
 /// disposable database. Stored rows and audit rows are unchanged until the
 /// valid-prefix control deletes exactly one row.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_invalid_ids_leave_store_untouched() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "keep111").await;
@@ -5183,7 +5565,6 @@ fn schedule_create_interaction() -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_delete_store_failure_audits_one_rejected_row() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "xyz999").await;
@@ -5289,7 +5670,6 @@ async fn schedule_store_failures_on_dead_pool_reply_safely() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_failed_defer_leaves_store_untouched() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, vec![404]).await;
@@ -5429,6 +5809,7 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
     use two_bot_core::AutomodConfig;
     use two_bot_discord::automod::event_to_automod;
     use two_bot_discord::automod_activation::{AutomodActivation, AutomodFacts, FetchedMessage};
+    use two_bot_discord::automod_lane::LaneWait;
 
     use crate::automod_gateway::{process, WorkerVerdict};
     use crate::command_runtime::LANE_MESSAGES;
@@ -5436,10 +5817,17 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
 
     struct NoFetch;
     impl AutomodFacts for NoFetch {
-        async fn fetch_message(&self, _: &str, _: &str, _: &str) -> Option<FetchedMessage> {
+        async fn fetch_message(
+            &self,
+            _: &LaneWait<'_>,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&[String]>,
+        ) -> Option<FetchedMessage> {
             panic!("complete create needs no REST enrichment");
         }
-        async fn target_facts(&self, _: &MessageSubject) -> Option<TargetFacts> {
+        async fn target_facts(&self, _: &LaneWait<'_>, _: &MessageSubject) -> Option<TargetFacts> {
             panic!("clean create needs no enforcement facts");
         }
     }
@@ -5643,7 +6031,6 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
 /// Requires the disposable agent-testdb/CI Postgres service (same as the
 /// gateway suite — never the runtime DATABASE_URL).
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     use std::collections::HashMap;
 
@@ -5652,7 +6039,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     use two_bot_core::custom_commands::PutCommandInput;
 
     use crate::automod_gateway::WorkerVerdict;
-    use crate::command_runtime::LANE_MESSAGES;
+    use crate::command_runtime::LANE_TEXT_COMMANDS;
     use crate::gateway::worker_prefix_trigger;
     use crate::gateway_commands::GatewayCommandConfig;
 
@@ -5757,7 +6144,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     );
     assert!(
         runtime.dispatch_with_verdict(&accept_event, accept_trigger.expect("accept dispatches")),
-        "accept admits on the message lane"
+        "accept admits on the text command lane"
     );
     assert!(
         runtime.dispatch_with_verdict(
@@ -5767,7 +6154,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
         "unscreened create still admits; the missing verdict refuses it"
     );
     wait_for(
-        || runtime.lane_in_flight(LANE_MESSAGES) == 0,
+        || runtime.lane_in_flight(LANE_TEXT_COMMANDS) == 0,
         "verdict prefix work settles",
     )
     .await;
@@ -5940,7 +6327,6 @@ fn deletion_status_and_receipt_accept_only_a_nested_request_id_string() {
 /// switches; `opt-in` clears suppression; the other member's rows survive
 /// throughout. Every step defers once and completes with one ephemeral edit.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispatch() {
     use two_bot_cutover::db::{CutoverDb, FunnelWrite};
 
@@ -6093,7 +6479,7 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
 
     let mut dm = privacy_interaction_in(PRIVACY_GUILD, MEMBER_A, Some("status"));
     dm.guild_id = None;
-    crate::privacy_command::privacy_command(db.pool(), &executor, &dm, None).await;
+    crate::privacy_command::privacy_command(db.pool(), &executor, &dm, None, None).await;
 
     let callbacks = mock.posts_to("/callback").await;
     assert_eq!(callbacks.len(), 5, "one defer per dispatched command");
@@ -6163,7 +6549,6 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
 /// the completed receipt. Completion is synthesized only inside this disposable
 /// database so the test does not enable retention execution or run the scheduler.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
     let db =
@@ -6346,7 +6731,6 @@ async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker()
 /// cooldown restores the full purge. Receipt count is the observable proxy:
 /// every purge writes exactly one receipt, every skipped purge writes none.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn privacy_command_repeat_opt_out_skips_purge_and_cooldown_blocks_rapid_reopt() {
     use two_bot_cutover::db::{CutoverDb, FunnelWrite};
 
@@ -6582,6 +6966,94 @@ async fn voice_ballot_and_beacon_buttons_stay_silent() {
     mock.shutdown().await;
 }
 
+/// The voice sink answers these, so a burst must not take this member's
+/// command slots or draw a second, busy reply.
+#[tokio::test]
+async fn voice_button_bursts_never_enter_the_command_lane() {
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let mut voice_gates = gates(true, true);
+    voice_gates.voice = true;
+    let runtime = runtime_without_db(voice_gates, true, origin);
+    runtime.enable_lobby_beacon();
+    for custom_id in ["votekick:7000000111222333444:yes", "two:beacon:role:4"] {
+        let button = stale_unknown_component(custom_id, ComponentType::Button, Vec::new());
+        let event = Event::InteractionCreate(Box::new(InteractionCreate(button)));
+        for press in 0..=crate::interaction_admission::PER_USER_IN_FLIGHT {
+            assert!(runtime.dispatch(&event), "{custom_id} press {press}");
+        }
+    }
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+}
+
+/// The lobby service runs its own flow for these, so a second flow here would
+/// count one use twice.
+#[tokio::test]
+async fn only_lobby_controls_the_lobby_service_owns_skip_the_command_lane() {
+    let press = || stale_unknown_component("two:beacon:role:4", ComponentType::Button, Vec::new());
+    let lobby = || {
+        [
+            slash("quiet", Some(CHANNEL), Vec::new()),
+            slash("lobby-note", Some(CHANNEL), Vec::new()),
+            press(),
+        ]
+    };
+    let foreign_app = lobby().map(|mut interaction| {
+        interaction.application_id = Id::new(9999);
+        interaction
+    });
+    let foreign_guild = lobby().map(|mut interaction| {
+        interaction.guild_id = Some(Id::new(3333));
+        if let Some(InteractionData::ApplicationCommand(command)) = &mut interaction.data {
+            command.guild_id = Some(Id::new(3333));
+        }
+        interaction
+    });
+    for (case, enabled, interactions, expected) in [
+        ("owned", true, lobby(), 0),
+        ("lobby controls off", false, lobby(), 3),
+        ("another application", true, foreign_app, 3),
+        ("another server", true, foreign_guild, 3),
+    ] {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let mut voice_gates = gates(true, true);
+        voice_gates.voice = true;
+        let pool_wait = Duration::from_millis(50);
+        let runtime = runtime_with_refused_pool(voice_gates, true, origin, pool_wait);
+        runtime.set_identity(1111, 1111);
+        if enabled {
+            runtime.enable_lobby_beacon();
+        }
+        let capture = crate::logging::Capture::default();
+        let _default =
+            tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+        let completed = || {
+            let lines = capture.lines();
+            let done = lines
+                .iter()
+                .filter(|line| line["msg"] == "interaction_completed");
+            done.count()
+        };
+        // Another member's command, admitted last, so its completion ends the wait.
+        let mut last = slash("no-such-command", Some(CHANNEL), Vec::new());
+        last.member.as_mut().expect("guild member").user = Some(user(89, false));
+        for interaction in interactions.into_iter().chain([last]) {
+            let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+            assert!(runtime.dispatch(&event), "{case}");
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while completed() <= expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: {} completions", completed()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(completed(), expected + 1, "{case}");
+        mock.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn bot_only_on_member_user_stays_silent() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
@@ -6784,7 +7256,6 @@ async fn music_ingress_decision_survives_a_republication() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
     use crate::guild_event_tools::execute;
     use two_bot_core::guild_event_tools::COMMAND;
@@ -6878,7 +7349,6 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     use crate::guild_event_tools::execute;
     use two_bot_core::guild_event_tools::COMMAND;
@@ -6912,8 +7382,16 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
             ..RestResponse::status(201)
         },
         RestResponse {
+            body: Some(response.to_string()),
+            ..RestResponse::status(200)
+        },
+        RestResponse {
             body: Some(unmirrored.to_string()),
             ..RestResponse::status(201)
+        },
+        RestResponse {
+            body: Some(unmirrored.to_string()),
+            ..RestResponse::status(200)
         },
         RestResponse::status(201),
     ])
@@ -6971,7 +7449,8 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     retry.id = Id::new(7000);
     assert_eq!(submit(&retry).await.unwrap(), receipt);
     let requests = mock.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].method, "GET");
     let path = format!("/api/v10/guilds/{GUILD}/scheduled-events");
     assert_eq!(requests[2].path, path);
     let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
@@ -7004,7 +7483,7 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
             .expect_err("unconfirmed event")
             .contains("Check Discord Events"));
     }
-    assert_eq!(mock.requests().len(), 5);
+    assert_eq!(mock.requests().len(), 7);
 
     mock.shutdown().await;
     db.close().await;
@@ -7099,6 +7578,271 @@ async fn moderation_recent_unavailable_shows_its_reference_and_a_refusal_does_no
     let (reply, completed) = run(slash("moderation-recent", Some(CHANNEL), vec![page])).await;
     assert!(!reply.is_empty() && !reply.contains("Ref:"), "{reply}");
     assert_eq!(completed["outcome"], "ok");
+}
+
+/// Verified staff whose `/moderation-recent` ledger read fails see the flow's
+/// exact `Ref:` and the flow completes `failed`. A live permission refusal over
+/// the same broken ledger stays plain.
+#[tokio::test]
+async fn moderation_recent_ledger_failure_shows_its_reference_and_a_refusal_does_not() {
+    let run = |actor_roles: serde_json::Value| async move {
+        let mut script = vec![RestResponse::status(200)];
+        script.extend(authority_reads(false));
+        script.pop();
+        script.push(scripted_json(
+            serde_json::json!({"user": {"id": "88", "bot": false}, "roles": actor_roles}),
+        ));
+        let (mock, origin) = MockRest::start_script(script).await;
+        let pool = lazy_pool();
+        pool.close().await;
+        let runtime = runtime_with_member(member_gates(), origin, pool);
+        let mut interaction = slash("moderation-recent", Some(CHANNEL), Vec::new());
+        interaction.member.as_mut().unwrap().permissions = Some(Permissions::MODERATE_MEMBERS);
+        let result = flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+        mock.shutdown().await;
+        (interaction.id.get(), result)
+    };
+
+    let (id, (reply, completed)) = run(serde_json::json!(["101"])).await;
+    let reference = two_bot_core::reference::Reference::from_snowflake(id);
+    assert_eq!(
+        reply,
+        format!("Recent moderation actions are not available right now. Please try again shortly.\n-# Ref: {reference}")
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["ref"], reference.to_string());
+
+    let (_, (reply, completed)) = run(serde_json::json!([])).await;
+    assert_eq!(reply, RouterRefusal::ModerationRecentPermission.message());
+    assert_eq!(completed["outcome"], "ok");
+}
+
+fn ticket_flow_runtime(pool: PgPool, origin: String) -> Arc<CommandRuntime> {
+    use crate::ticket_runtime::{TicketConfig, TicketRuntime};
+    let executor = executor_at(origin);
+    let config = TicketConfig {
+        guild_id: "100".into(),
+        category_id: "200".into(),
+        panel_channel_id: "700".into(),
+        staff_role_id: "300".into(),
+        cooldown_seconds: two_bot_core::tickets::COOLDOWN_SECONDS,
+    };
+    let tickets = Arc::new(
+        TicketRuntime::new(
+            pool.clone(),
+            executor.clone(),
+            config,
+            std::collections::HashMap::new(),
+        )
+        .expect("ticket runtime"),
+    );
+    tickets.set_bot_id(400);
+    CommandRuntime::with_tickets(pool, executor, tickets)
+}
+
+/// A staff ticket claim in channel 600. Without `member.user`, `execute`
+/// fails with `Failure::InvalidEvidence` before touching the store while
+/// staff-role authorization still passes.
+fn ticket_flow_claim(id: &str, with_user: bool) -> Interaction {
+    let mut member = serde_json::json!({
+        "roles": ["300"],
+        "permissions": "0",
+        "deaf": false,
+        "mute": false,
+        "flags": 0
+    });
+    if with_user {
+        member["user"] = serde_json::json!({
+            "id": "501",
+            "username": "Staff",
+            "discriminator": "0",
+            "avatar": null
+        });
+    }
+    serde_json::from_value(serde_json::json!({
+        "application_id": "400",
+        "attachment_size_limit": 10485760,
+        "authorizing_integration_owners": {"0": "100"},
+        "id": id,
+        "token": "ticket-flow-token",
+        "type": 3,
+        "version": 1,
+        "guild_id": "100",
+        "channel": {"id": "600", "type": 0, "name": "ticket-member", "permissions": "0"},
+        "data": {
+            "custom_id": two_bot_core::tickets::TICKET_CLAIM_ID,
+            "component_type": 2
+        },
+        "member": member
+    }))
+    .expect("wire-format ticket claim")
+}
+
+/// Missing ticket evidence is an operational failure answered with the generic
+/// retry copy: the reply ends with the flow's exact `Ref:` and the flow fails
+/// with `ticket_action`.
+#[tokio::test]
+async fn ticket_evidence_failure_in_a_flow_shows_its_reference_and_fails_the_flow() {
+    use crate::ticket_runtime::Failure;
+    let (mock, origin) = MockRest::start(vec![204, 200]).await;
+    let pool = crate::tuning_test_support::closed_pool().await;
+    let runtime = ticket_flow_runtime(pool, origin);
+    let interaction = ticket_flow_claim("811", false);
+    let reference = two_bot_core::reference::Reference::from_snowflake(811);
+
+    let (reply, completed) =
+        flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+
+    assert_eq!(
+        reply,
+        format!("{}\n-# Ref: {reference}", Failure::InvalidEvidence.reply())
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["error_class"], "ticket_action");
+    assert_eq!(completed["ref"], reference.to_string());
+    mock.shutdown().await;
+}
+
+/// A ticket domain refusal (`NoTicket`) is not an outage: the reply carries no
+/// `Ref:` and the flow completes `ok`.
+#[tokio::test]
+async fn ticket_domain_refusal_in_a_flow_carries_no_reference() {
+    use crate::ticket_runtime::Failure;
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated test database; no credential fallback");
+    let (mock, origin) = MockRest::start(vec![204, 200]).await;
+    let runtime = ticket_flow_runtime(db.pool().clone(), origin);
+    let interaction = ticket_flow_claim("812", true);
+
+    let (reply, completed) =
+        flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+
+    assert_eq!(reply, Failure::NoTicket.reply());
+    assert!(!reply.contains("Ref:"), "refusal must not cite a ref");
+    assert_eq!(completed["outcome"], "ok");
+    assert!(completed.get("error_class").is_none_or(|v| v.is_null()));
+    mock.shutdown().await;
+    db.close().await.expect("drop own disposable database");
+}
+
+const PRIVACY_FLOW_GUILD: u64 = 100000000000000441;
+const PRIVACY_FLOW_MEMBER: u64 = 100000000000000442;
+
+fn privacy_flow_runtime(pool: PgPool, origin: String) -> Arc<CommandRuntime> {
+    let mut privacy_gates = gates(false, false);
+    privacy_gates.configured_guild = Some(PRIVACY_FLOW_GUILD);
+    CommandRuntime::new(
+        pool,
+        executor_at(origin),
+        router_with_commands(privacy_gates),
+        PRIVACY_FLOW_GUILD,
+        false,
+    )
+}
+
+/// A `/privacy` deletion store outage shows the flow's exact `Ref:` and
+/// completes `failed` with `privacy_store` across request, status and receipt.
+#[tokio::test]
+async fn privacy_deletion_store_outage_in_a_flow_shows_its_reference() {
+    let pool = crate::tuning_test_support::closed_pool().await;
+    for (idx, (subcommand, request_id)) in [
+        ("delete", None),
+        ("deletion-status", Some("del-0123")),
+        ("deletion-receipt", Some("del-0123")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let runtime = privacy_flow_runtime(pool.clone(), origin);
+        let mut interaction = privacy_request_interaction_in(
+            PRIVACY_FLOW_GUILD,
+            PRIVACY_FLOW_MEMBER,
+            subcommand,
+            request_id,
+        );
+        let id = 100000000000000450 + idx as u64;
+        interaction.id = Id::new(id);
+        let reference = two_bot_core::reference::Reference::from_snowflake(id);
+
+        let (reply, completed) =
+            flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+
+        assert_eq!(
+            reply,
+            format!(
+                "{}\n-# Ref: {reference}",
+                crate::privacy_command::STORE_FAILURE_REPLY
+            ),
+            "{subcommand}"
+        );
+        assert_eq!(completed["outcome"], "failed", "{subcommand}");
+        assert_eq!(completed["error_class"], "privacy_store", "{subcommand}");
+        assert_eq!(completed["ref"], reference.to_string(), "{subcommand}");
+        mock.shutdown().await;
+    }
+}
+
+/// `/privacy` deletion `InvalidArgument` refusals (pending cap on `delete`,
+/// unknown request id on status and receipt) keep the plain reply with no
+/// `Ref:` and complete `ok`.
+#[tokio::test]
+async fn privacy_deletion_refusals_in_a_flow_carry_no_reference() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated test database; no credential fallback");
+    let guild_s = PRIVACY_FLOW_GUILD.to_string();
+    let member_s = PRIVACY_FLOW_MEMBER.to_string();
+    for i in 0..5 {
+        two_bot_cutover::deletion_intake::request_member_deletion(
+            db.pool(),
+            &guild_s,
+            &member_s,
+            &format!("seed-pending-{i}"),
+        )
+        .await
+        .expect("seed pending deletion request");
+    }
+    for (idx, (subcommand, request_id)) in [
+        ("delete", None),
+        ("deletion-status", Some("del-unknown")),
+        ("deletion-receipt", Some("del-unknown")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let runtime = privacy_flow_runtime(db.pool().clone(), origin);
+        let mut interaction = privacy_request_interaction_in(
+            PRIVACY_FLOW_GUILD,
+            PRIVACY_FLOW_MEMBER,
+            subcommand,
+            request_id,
+        );
+        interaction.id = Id::new(100000000000000460 + idx as u64);
+
+        let (reply, completed) =
+            flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+
+        assert_eq!(
+            reply,
+            crate::privacy_command::STORE_FAILURE_REPLY,
+            "{subcommand}"
+        );
+        assert!(!reply.contains("Ref:"), "{subcommand}: {reply}");
+        assert_eq!(completed["outcome"], "ok", "{subcommand}");
+        assert!(
+            completed.get("error_class").is_none_or(|v| v.is_null()),
+            "{subcommand}: {completed}"
+        );
+        mock.shutdown().await;
+    }
+    db.close().await.expect("drop own disposable database");
 }
 
 /// `/game-price` over the shared TWO examples (test/fixtures/two, consumed unchanged).
@@ -7367,4 +8111,73 @@ mod game_price_two_examples {
             );
         }
     }
+}
+
+/// A `Ref:` would set a failed check-in apart from an opted-out one.
+#[tokio::test]
+async fn checkin_write_failure_adds_no_reference_to_the_shared_no_write_reply() {
+    const EVENT: u64 = 555_555_555_555_555_555;
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let json = |body: serde_json::Value| RestResponse {
+        body: Some(body.to_string()),
+        ..RestResponse::status(200)
+    };
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse::status(204),
+        json(serde_json::json!({"id": EVENT.to_string(), "guild_id": GUILD_S, "status": 1})),
+        json(serde_json::json!({"user": {"id": "88"}, "roles": []})),
+    ])
+    .await;
+    let mut interaction = slash(
+        "attendance",
+        Some(CHANNEL),
+        vec![
+            option(
+                "event-occurrence",
+                CommandOptionValue::String(EVENT.to_string()),
+            ),
+            option("member", CommandOptionValue::User(Id::new(88))),
+        ],
+    );
+    interaction.member.as_mut().unwrap().permissions = Some(Permissions::MANAGE_EVENTS);
+    let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_mut() else {
+        unreachable!("slash fixture");
+    };
+    data.resolved = Some(
+        serde_json::from_value(serde_json::json!({
+            "users": {"88": {"id": "88", "username": "host", "discriminator": "0"}}
+        }))
+        .expect("resolved fixture"),
+    );
+    let router = two_bot_core::InteractionRouter::new(RouterGates {
+        configured_guild: Some(GUILD),
+        scorecard: true,
+        ..gates(false, false)
+    });
+    let executor = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
+    let pool = crate::tuning_test_support::closed_pool().await;
+    let classifier = two_bot_core::ClassifierConfig::default();
+    let work = async {
+        two_bot_discord::rsvp::handle_rsvp_interaction(
+            &router,
+            &pool,
+            &executor,
+            &classifier,
+            &interaction,
+        )
+        .await
+        .expect("check-in reply");
+    };
+    let (content, completed) = flow_edit(&mock, &interaction, work).await;
+    let edit: serde_json::Value =
+        serde_json::from_slice(&mock.requests().last().unwrap().body).unwrap();
+    assert_eq!(content, "", "no `Ref:` beside the embed");
+    assert_eq!(
+        edit["embeds"][0]["description"],
+        two_bot_core::checkin_not_recorded_text("88", &EVENT.to_string())
+    );
+    assert_eq!(completed["outcome"], "ok");
+    mock.shutdown().await;
 }

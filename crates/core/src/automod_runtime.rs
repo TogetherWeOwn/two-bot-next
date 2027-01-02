@@ -5,15 +5,17 @@
 //! REST executor. Rejected creates go to raw capture only; edits never award XP
 //! or advance the funnel. A failed/uncertain inspection must not be accepted.
 
+use std::borrow::Cow;
 use std::future::Future;
 
 use time::OffsetDateTime;
 
 use crate::automod::{
-    match_automod_with_clock, sanction_for, AutomodConfig, AutomodFilter, AutomodMessage,
-    AutomodSanction, RepeatObservation, RepeatTracker, SanctionAction,
+    has_bad_word, match_automod_with_clock, normalize_content, sanction_for, AutomodConfig,
+    AutomodFilter, AutomodMessage, AutomodSanction, RepeatObservation, RepeatTracker,
+    SanctionAction,
 };
-use crate::automod_preview::{preview_automod, PreviewVerdict};
+use crate::automod_preview::{preview_automod, PreviewResult, PreviewVerdict};
 use crate::backup::guild_config::STAGING_BOT_APPLICATION_ID;
 use crate::commands::PERM_MODERATE_MEMBERS;
 use crate::moderation::{
@@ -58,6 +60,19 @@ pub struct MessageDelivery {
     /// Discord's stable edit timestamp, not the gateway receipt timestamp.
     pub edited_timestamp_ms: Option<u64>,
     pub observed_timestamp_ms: u64,
+}
+
+impl MessageDelivery {
+    /// Probe and inspect the same repeat window, including on delayed edits.
+    fn inspection_message(&self) -> Option<Cow<'_, AutomodMessage>> {
+        let mut message = Cow::Borrowed(self.snapshot.as_ref()?);
+        if self.kind == MessageDeliveryKind::Update {
+            message.to_mut().observed_timestamp_ms = self
+                .edited_timestamp_ms
+                .unwrap_or(self.observed_timestamp_ms);
+        }
+        Some(message)
+    }
 }
 
 /// Receipt timestamps are deliberately excluded: gateway retries must retain
@@ -153,6 +168,26 @@ pub struct MessageSubject {
     pub channel_id: String,
     pub message_id: String,
     pub author_id: String,
+}
+
+/// Message ID allowed in logs, held only when the author is on record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoggedMessageId<'a>(Option<&'a str>);
+
+impl<'a> LoggedMessageId<'a> {
+    #[must_use]
+    pub fn from_ledger<T: AutomodClaimLedger>(ledger: &T, subject: &'a MessageSubject) -> Self {
+        Self(
+            ledger
+                .author_on_record(&subject.author_id)
+                .then_some(subject.message_id.as_str()),
+        )
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'a str> {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,24 +327,49 @@ impl AutomodRuntime {
         preview_automod(message, mention_count, &self.config, &self.repeats)
     }
 
-    /// Freeze the invoker's history and policy before the audit wait, so a
-    /// later gateway event cannot evict a row relevant to the receipt clock.
+    /// Only the repeat rule depends on history that dies with this worker.
+    /// Probe it without advancing the tracker before we own the delivery.
     #[must_use]
-    pub fn preview_snapshot(
+    pub fn would_repeat(&self, delivery: &MessageDelivery) -> bool {
+        let Some(message) = delivery.inspection_message() else {
+            return false;
+        };
+        let policy = &self.config.policy;
+        if policy.is_exempt(&message) {
+            return false;
+        }
+        let normalized = normalize_content(&message.content);
+        self.repeats
+            .preview_would_match(&message, &normalized, policy)
+            && !has_bad_word(&normalized, &policy.bad_words)
+    }
+
+    /// Whether a match that another process decided still holds. `delivery` is
+    /// the claimed one and `now` the same message as Discord shows it now.
+    /// Read-only, like [`Self::preview`]. Any rule keeps the match. A repeat
+    /// needs no second proof while the message is unedited, because a restart
+    /// loses the history that proved it.
+    #[must_use]
+    pub fn still_matches(
         &self,
-        guild_id: &str,
-        actor_id: &str,
-    ) -> Option<(
-        bool,
-        impl Fn(&AutomodMessage, usize) -> PreviewVerdict + use<>,
-    )> {
-        self.admits(Some(guild_id)).then(|| {
-            let config = self.effective_config();
-            let repeats = self.repeats.snapshot_for(guild_id, actor_id);
-            (config.dry_run, move |message: &AutomodMessage, mentions| {
-                preview_automod(message, mentions, &config, &repeats)
-            })
-        })
+        matched: &AutomodMatch,
+        delivery: &MessageDelivery,
+        now: &MessageDelivery,
+    ) -> bool {
+        let Some(message) = &now.snapshot else {
+            return false;
+        };
+        match self
+            .preview(message, message.mentioned_user_ids.len())
+            .result
+        {
+            PreviewResult::Matched => true,
+            PreviewResult::NoMatch => {
+                matched.filter == AutomodFilter::RepeatedMessage
+                    && now.edited_timestamp_ms == delivery.edited_timestamp_ms
+            }
+            PreviewResult::Exempt | PreviewResult::Partial => false,
+        }
     }
 
     /// The shared maintenance tick can expire idle authors without receiving
@@ -326,6 +386,15 @@ impl AutomodRuntime {
     /// Call only after winning the durable delivery claim. Retries must replay
     /// the stored outcome, not observe the repeat tracker or award the funnel.
     pub fn inspect(&mut self, delivery: &MessageDelivery) -> Inspection {
+        self.inspect_with_history(delivery, false)
+    }
+
+    /// A replay can carry proof of a repeat from the original claim.
+    pub fn inspect_with_history(
+        &mut self,
+        delivery: &MessageDelivery,
+        repeated: bool,
+    ) -> Inspection {
         let Some(guild_id) = delivery.guild_id.as_deref() else {
             return Inspection::Ignore;
         };
@@ -335,27 +404,21 @@ impl AutomodRuntime {
         if !self.config.enabled {
             return Inspection::Accepted(delivery.kind.funnel(false));
         }
-        let Some(snapshot) = delivery.snapshot.as_ref() else {
+        let Some(message) = delivery.inspection_message() else {
             return Inspection::FetchMessage {
                 guild_id: guild_id.to_owned(),
                 channel_id: delivery.channel_id.clone(),
                 message_id: delivery.message_id.clone(),
             };
         };
-        if snapshot.guild_id != guild_id
-            || snapshot.channel_id != delivery.channel_id
-            || snapshot.message_id != delivery.message_id
+        if message.guild_id != guild_id
+            || message.channel_id != delivery.channel_id
+            || message.message_id != delivery.message_id
         {
             return Inspection::Unavailable;
         }
-        if self.config.policy.is_exempt(snapshot) {
+        if self.config.policy.is_exempt(&message) {
             return Inspection::Accepted(delivery.kind.funnel(false));
-        }
-        let mut message = snapshot.clone();
-        if delivery.kind == MessageDeliveryKind::Update {
-            message.observed_timestamp_ms = delivery
-                .edited_timestamp_ms
-                .unwrap_or(delivery.observed_timestamp_ms);
         }
         let observation = match delivery.kind {
             MessageDeliveryKind::Create => {
@@ -381,9 +444,11 @@ impl AutomodRuntime {
             &self.config.policy,
             &mut self.repeats,
             observation,
-        ) else {
+        )
+        .or(repeated.then_some(AutomodFilter::RepeatedMessage)) else {
             return Inspection::Accepted(delivery.kind.funnel(false));
         };
+        let message = message.into_owned();
         Inspection::Matched(AutomodMatch {
             subject: MessageSubject {
                 guild_id: message.guild_id,
@@ -396,25 +461,49 @@ impl AutomodRuntime {
         })
     }
 
+    /// Recovery reads membership again during target resolution. A bypass
+    /// granted since the message lookup still exempts this author.
+    #[must_use]
+    pub fn bypasses_automod(&self, facts: &TargetFacts) -> bool {
+        facts
+            .target
+            .role_ids
+            .iter()
+            .any(|id| self.config.policy.bypass_role_ids.contains(id))
+    }
+
+    fn resolve_target_gate<'a>(
+        &self,
+        matched: &AutomodMatch,
+        facts: Option<&'a TargetFacts>,
+    ) -> ResolvedTargetGate<'a> {
+        if !self.scope.permits(&matched.subject.guild_id) || !self.config.enabled {
+            return ResolvedTargetGate::Unavailable;
+        }
+        if self.config.dry_run {
+            return ResolvedTargetGate::DryRun;
+        }
+        let Some(facts) = facts else {
+            return ResolvedTargetGate::Unavailable;
+        };
+        if facts.target.user_id != matched.subject.author_id {
+            return ResolvedTargetGate::Unavailable;
+        }
+        match moderation_target_protection(&facts.target, &facts.policy) {
+            Some(reason) => ResolvedTargetGate::Protected(reason),
+            None => ResolvedTargetGate::Allowed(facts),
+        }
+    }
+
     /// Resolve protection BEFORE recording a violation or executing any effect.
     /// Dry run deliberately needs no target fetch and never increments the ledger.
     #[must_use]
     pub fn target_gate(&self, matched: &AutomodMatch, facts: Option<&TargetFacts>) -> TargetGate {
-        if !self.scope.permits(&matched.subject.guild_id) || !self.config.enabled {
-            return TargetGate::Unavailable;
-        }
-        if self.config.dry_run {
-            return TargetGate::DryRun;
-        }
-        let Some(facts) = facts else {
-            return TargetGate::Unavailable;
-        };
-        if facts.target.user_id != matched.subject.author_id {
-            return TargetGate::Unavailable;
-        }
-        match moderation_target_protection(&facts.target, &facts.policy) {
-            Some(reason) => TargetGate::Protected(reason),
-            None => TargetGate::Allowed,
+        match self.resolve_target_gate(matched, facts) {
+            ResolvedTargetGate::DryRun => TargetGate::DryRun,
+            ResolvedTargetGate::Unavailable => TargetGate::Unavailable,
+            ResolvedTargetGate::Protected(reason) => TargetGate::Protected(reason),
+            ResolvedTargetGate::Allowed(_) => TargetGate::Allowed,
         }
     }
 
@@ -430,35 +519,41 @@ impl AutomodRuntime {
         facts: Option<&TargetFacts>,
     ) -> EnforcementPlan {
         let violation_count = violation.count;
-        let gate = self.target_gate(matched, facts);
+        let gate = self.resolve_target_gate(matched, facts);
         let sanction = sanction_for(violation_count, &self.config.policy.sanctions);
         let mut plan = EnforcementPlan {
             subject: matched.subject.clone(),
             filter: matched.filter,
             funnel: matched.funnel,
             sanction,
-            violation_count: (!matches!(gate, TargetGate::DryRun | TargetGate::Unavailable))
-                .then_some(violation_count),
+            violation_count: (!matches!(
+                gate,
+                ResolvedTargetGate::DryRun | ResolvedTargetGate::Unavailable
+            ))
+            .then_some(violation_count),
             outcome: PlanOutcome::Ready,
             effects: Vec::new(),
         };
-        if matches!(gate, TargetGate::Allowed | TargetGate::Protected(_)) && !violation.inserted {
+        if matches!(
+            gate,
+            ResolvedTargetGate::Allowed(_) | ResolvedTargetGate::Protected(_)
+        ) && !violation.inserted
+        {
             plan.outcome = PlanOutcome::AlreadyProcessed;
             return plan;
         }
-        if gate == TargetGate::Allowed && violation_count == 0 {
+        if matches!(gate, ResolvedTargetGate::Allowed(_)) && violation_count == 0 {
             plan.outcome = PlanOutcome::Unavailable;
             plan.violation_count = None;
             return plan;
         }
         match gate {
-            TargetGate::DryRun => plan.outcome = PlanOutcome::DryRun,
-            TargetGate::Unavailable => plan.outcome = PlanOutcome::Unavailable,
-            TargetGate::Protected(reason) => plan.outcome = PlanOutcome::Protected(reason),
-            TargetGate::Allowed => {
+            ResolvedTargetGate::DryRun => plan.outcome = PlanOutcome::DryRun,
+            ResolvedTargetGate::Unavailable => plan.outcome = PlanOutcome::Unavailable,
+            ResolvedTargetGate::Protected(reason) => plan.outcome = PlanOutcome::Protected(reason),
+            ResolvedTargetGate::Allowed(facts) => {
                 plan.effects.push(AutomodEffect::DeleteMessage);
                 if sanction.action != SanctionAction::Delete {
-                    let facts = facts.expect("allowed gate has target facts");
                     if facts.bot_permissions & PERM_MODERATE_MEMBERS == 0
                         || facts.bot_highest_role_position <= facts.target.highest_role_position
                     {
@@ -479,6 +574,13 @@ impl AutomodRuntime {
         }
         plan
     }
+}
+
+enum ResolvedTargetGate<'a> {
+    DryRun,
+    Unavailable,
+    Protected(TargetProtection),
+    Allowed(&'a TargetFacts),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -577,13 +679,18 @@ pub enum LedgerClaim<C> {
     /// Released pre-count claim with its preserved decision: replay these
     /// IDs/reason code without re-running the mutable repeat tracker.
     Preserved(C, AutomodMatch),
+    /// Claim of an owner that died before it sent anything, with the match it
+    /// had decided, if any, and whether the original repeat probe matched.
+    /// Time has passed: check the message again first.
+    Recovered(C, Option<AutomodMatch>, bool),
 }
 
 /// Claim-ledger seam for the shared activation orchestrator. One method per
 /// durable store operation it needs. Implementations must honour the store
 /// contract: claims fence stale completions, counting is insert-first
 /// idempotent per message, only an active unmutated enforce claim can carry a
-/// preserved decision, and nothing releases a started or counted claim.
+/// preserved decision, nothing releases a started or counted claim, and
+/// nothing takes over a claim that has a live owner or a started mutation.
 pub trait AutomodClaimLedger: Send + Sync {
     type Claim: Send + Sync;
     type Error: std::fmt::Display + Send;
@@ -592,6 +699,14 @@ pub trait AutomodClaimLedger: Send + Sync {
         &self,
         key: &DeliveryKey,
     ) -> impl Future<Output = Result<LedgerClaim<Self::Claim>, Self::Error>> + Send;
+    /// Durable ledgers save the read-only repeat verdict with the initial claim.
+    fn ledger_claim_with_repeat(
+        &self,
+        key: &DeliveryKey,
+        _repeated: bool,
+    ) -> impl Future<Output = Result<LedgerClaim<Self::Claim>, Self::Error>> + Send {
+        self.ledger_claim(key)
+    }
     fn ledger_preserve(
         &self,
         claim: &Self::Claim,
@@ -617,4 +732,105 @@ pub trait AutomodClaimLedger: Send + Sync {
         filter: AutomodFilter,
         at_iso: &str,
     ) -> impl Future<Output = Result<ViolationRecord, Self::Error>> + Send;
+
+    /// Whether this author is on record and may be identified via their
+    /// message ID in stores or logs.
+    fn author_on_record(&self, author_id: &str) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{ready, Future};
+
+    use super::*;
+
+    struct StubLedger {
+        recorded_author: &'static str,
+    }
+
+    impl AutomodClaimLedger for StubLedger {
+        type Claim = ();
+        type Error = &'static str;
+
+        fn author_on_record(&self, author_id: &str) -> bool {
+            author_id == self.recorded_author
+        }
+
+        fn ledger_claim(
+            &self,
+            _: &DeliveryKey,
+        ) -> impl Future<Output = Result<LedgerClaim<()>, &'static str>> + Send {
+            ready(Ok(LedgerClaim::Acquired(())))
+        }
+
+        fn ledger_preserve(
+            &self,
+            _: &(),
+            _: &AutomodMatch,
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_mark_started(
+            &self,
+            _: &(),
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_complete(
+            &self,
+            _: &(),
+            _: &StoredOutcome,
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_release(
+            &self,
+            _: &(),
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_record(
+            &self,
+            _: &(),
+            _: &MessageSubject,
+            _: AutomodFilter,
+            _: &str,
+        ) -> impl Future<Output = Result<ViolationRecord, &'static str>> + Send {
+            ready(Ok(ViolationRecord {
+                count: 1,
+                inserted: true,
+            }))
+        }
+    }
+
+    #[test]
+    fn logged_message_id_holds_id_only_for_on_record_authors() {
+        let ledger = StubLedger {
+            recorded_author: "1001",
+        };
+        let on_record = MessageSubject {
+            guild_id: "1".into(),
+            channel_id: "2".into(),
+            message_id: "5001".into(),
+            author_id: "1001".into(),
+        };
+        let unrecorded = MessageSubject {
+            guild_id: "1".into(),
+            channel_id: "2".into(),
+            message_id: "5002".into(),
+            author_id: "1002".into(),
+        };
+        let recorded_id = LoggedMessageId::from_ledger(&ledger, &on_record);
+        assert_eq!(recorded_id.as_str(), Some("5001"));
+
+        let omitted_id = LoggedMessageId::from_ledger(&ledger, &unrecorded);
+        assert_eq!(omitted_id.as_str(), None);
+        let debug = format!("{omitted_id:?}");
+        assert!(!debug.contains("5002"), "{debug}");
+        assert!(!debug.contains("1002"), "{debug}");
+    }
 }

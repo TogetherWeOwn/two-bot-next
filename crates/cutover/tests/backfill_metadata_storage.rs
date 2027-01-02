@@ -22,8 +22,8 @@ fn message(at: OffsetDateTime, sequence: u64, author: Option<u64>) -> Historical
     }
 }
 
-fn run_recovery(live: &str, copy: &str, receipt: &str) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_backfill-metadata"));
+async fn run_recovery(live: &str, copy: &str, receipt: &str) -> Output {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_backfill-metadata"));
     command
         .env_clear()
         .env("TWO_DATABASE_URL", live)
@@ -41,7 +41,7 @@ fn run_recovery(live: &str, copy: &str, receipt: &str) -> Output {
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
     }
-    command.output().unwrap()
+    command.output().await.unwrap()
 }
 
 async fn history_state(pool: &PgPool) -> serde_json::Value {
@@ -124,14 +124,17 @@ async fn pending_receipt_preflight_classifies_without_persisting_the_inverse() {
                 .unwrap();
         }
         let before = history_state(live.pool()).await;
-        assert_recovery(run_recovery(&live_url, &copy_url, &receipt), expected);
+        assert_recovery(run_recovery(&live_url, &copy_url, &receipt).await, expected);
         assert_eq!(history_state(live.pool()).await, before);
         if expected == "exact-match" {
             for wrong in [
                 format!("{at} {} 1 1", "f".repeat(64)),
                 format!("{at} {hash} 2 1"),
             ] {
-                assert_recovery(run_recovery(&live_url, &copy_url, &wrong), "investigate");
+                assert_recovery(
+                    run_recovery(&live_url, &copy_url, &wrong).await,
+                    "investigate",
+                );
                 assert_eq!(history_state(live.pool()).await, before);
             }
             sqlx::query(
@@ -143,7 +146,10 @@ async fn pending_receipt_preflight_classifies_without_persisting_the_inverse() {
             .await
             .unwrap();
             let diverged = history_state(live.pool()).await;
-            assert_recovery(run_recovery(&live_url, &copy_url, &receipt), "investigate");
+            assert_recovery(
+                run_recovery(&live_url, &copy_url, &receipt).await,
+                "investigate",
+            );
             assert_eq!(history_state(live.pool()).await, diverged);
 
             sqlx::raw_sql(
@@ -153,7 +159,10 @@ async fn pending_receipt_preflight_classifies_without_persisting_the_inverse() {
             .await
             .unwrap();
             let remnants = history_state(live.pool()).await;
-            assert_recovery(run_recovery(&live_url, &copy_url, &receipt), "investigate");
+            assert_recovery(
+                run_recovery(&live_url, &copy_url, &receipt).await,
+                "investigate",
+            );
             assert_eq!(history_state(live.pool()).await, remnants);
         }
         live.close().await.unwrap();

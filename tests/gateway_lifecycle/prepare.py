@@ -2,8 +2,9 @@
 
 --run prepares the transient integration target, runs it through the bounded
 Cargo cache, then removes only that target. --prepare leaves it for hosted CI's
-ordinary workspace integration run. Never commit the generated target: doing
-so would freeze the implementation under test instead of reading live source.
+ordinary workspace integration run. Both list the target in the crate's Cargo.toml,
+because the crate turns off test discovery. Never commit the generated target or its
+entry: doing so would freeze the implementation under test instead of reading live source.
 """
 
 import argparse
@@ -14,6 +15,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = ROOT / "crates/bot/tests/gateway_lifecycle_generated.rs"
+MANIFEST = ROOT / "crates/bot/Cargo.toml"
+TESTS = "test = [\n"
+ENTRY = f'    {{ name = "{TARGET.stem}", path = "tests/{TARGET.name}" }},\n'
 
 
 def block(source, start):
@@ -64,6 +68,9 @@ def block(source, start):
 def prepare():
     if TARGET.exists():
         raise FileExistsError(f"refusing to overwrite {TARGET}")
+    manifest = MANIFEST.read_text()
+    if manifest.count(TESTS) != 1 or ENTRY in manifest:
+        raise ValueError(f"{MANIFEST} has no single test list without {TARGET.stem}")
     activity = (ROOT / "crates/bot/src/voice_rooms/game_activity.rs").read_text()
     gateway = (ROOT / "crates/bot/src/gateway.rs").read_text()
     onboarding = (ROOT / "crates/bot/src/onboarding.rs").read_text()
@@ -85,14 +92,15 @@ def prepare():
     """
 
     cache = gateway[gateway.index("struct LiveInteraction {"):]
-    cache = cache[:cache.index("async fn generation_changed(")]
+    cache = cache[:cache.index("async fn connection_lost(")]
     constants = "\n".join(re.findall(
         r"(?:pub(?:\(crate\))?\s+)?const LIVE_INTERACTION\w*\s*:[^;]+;", gateway
     ))
     for constant in constants.splitlines():
         if constant in cache:
             constants = constants.replace(constant, "")
-    insertion_start = gateway.index("if let Some(OnboardingJob::Interaction(interaction)) = onboarding_job")
+    registration = block(gateway, gateway.index("let registration = match onboarding_job {")) + ";"
+    insertion_start = gateway.index("if let Some((mut live, interaction)) = registration")
     insertion_start = gateway.index("Some(ticket) =>", insertion_start)
     insertion = block(gateway, insertion_start)
     insertion = insertion[insertion.index("{") + 1:-1]
@@ -107,6 +115,7 @@ def prepare():
     replacements = {
         "// SCHEDULING_SOURCE": poll + "\n" + schedule + "\n" + wrapper,
         "// CACHE_SOURCE": constants + "\n" + cache,
+        "// REGISTRATION_SOURCE": registration,
         "// INSERT_SOURCE": insertion,
         "// CLAIM_SOURCE": claim,
         "// RECOVERY_SOURCE": jobs,
@@ -121,6 +130,7 @@ def prepare():
     except BaseException:
         TARGET.unlink()
         raise
+    MANIFEST.write_text(manifest.replace(TESTS, TESTS + ENTRY))
     print(f"Prepared {TARGET.relative_to(ROOT)} from current production source", flush=True)
 
 
@@ -141,6 +151,7 @@ def main():
         return result.returncode
     finally:
         TARGET.unlink()
+        MANIFEST.write_text(MANIFEST.read_text().replace(ENTRY, ""))
 
 
 if __name__ == "__main__":

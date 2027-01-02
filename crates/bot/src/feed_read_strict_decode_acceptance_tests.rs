@@ -25,7 +25,7 @@
 //! oracle — any store read on it answers the fixed store-failure text,
 //! which the healthy controls prove valid shapes still reach — so a
 //! strict correction on that pool can only mean refusal before the read.
-//! The `#[ignore]` layer replays the matrix against the disposable test
+//! The database layer replays the matrix against the disposable test
 //! database and pins byte-identical saved relays and an empty audit log.
 #![cfg(test)]
 
@@ -158,7 +158,6 @@ async fn feed_read_strict_valid_shapes_still_reach_the_store() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_read_strict_malformed_invocations_leave_saved_relays_and_audit_untouched() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-own", "rss").await;
@@ -240,7 +239,6 @@ async fn feed_read_strict_malformed_invocations_leave_saved_relays_and_audit_unt
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_read_strict_valid_reads_of_saved_relays_are_unchanged() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-own", "rss").await;

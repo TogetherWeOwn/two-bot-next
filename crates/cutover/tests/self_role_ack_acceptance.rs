@@ -44,15 +44,10 @@
 //! Test shapes: offline unit tests (no database, run by default) pin the
 //! pure cap helper through a baseline adapter trait that always allows; the
 //! builder's inherent associated function shadows it. Database tests
-//! (`#[ignore]`, disposable agent-testdb schema only) pin the migration
+//! (disposable agent-testdb schema only) pin the migration
 //! apply/rollback round-trip, the column defaults, the journal wiring and
 //! the outcome representation through direct SQL plus the existing store
 //! APIs. No live Discord, no staging or production database.
-//!
-//! CI routing note for the builder: this file contains `#[ignore]` targets,
-//! so the test-inventory gate requires an explicit `--test
-//! self_role_ack_acceptance` step (the self-role-store job is the natural
-//! home). Add it in the implementation PR alongside this file.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -228,7 +223,6 @@ fn intent_for(role_id: &str) -> ExchangeIntent {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn ack_migration_applies_and_preexisting_rows_get_sane_defaults() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -272,7 +266,6 @@ async fn ack_migration_applies_and_preexisting_rows_get_sane_defaults() -> TestR
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn ack_ambiguous_outcomes_round_trip_and_differ_from_definite() -> TestResult {
     isolated(|pool| async move {
         apply_ack_migration(&pool).await?;
@@ -335,7 +328,6 @@ async fn ack_ambiguous_outcomes_round_trip_and_differ_from_definite() -> TestRes
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn ack_invalid_outcome_settled_and_attempt_values_are_rejected() -> TestResult {
     isolated(|pool| async move {
         apply_ack_migration(&pool).await?;
@@ -389,7 +381,6 @@ async fn ack_invalid_outcome_settled_and_attempt_values_are_rejected() -> TestRe
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn ack_existing_pending_to_terminal_transitions_still_work() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());

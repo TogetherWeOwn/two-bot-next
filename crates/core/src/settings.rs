@@ -36,6 +36,8 @@
 //! website-verb handlers (TOG-9880), and temp-voice runtime (owned by the
 //! parent — the `TEMP_VOICE_*` catalogue rows below are classification only).
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -153,6 +155,8 @@ pub const SETTING_CLASSES: &[(&str, SettingClass)] = &[
     ("TWO_EVENT_SOCIAL_WEBHOOK_SECRET", SettingClass::EnvOnly),
     ("TWO_EVENT_SOCIAL_WEBHOOK_URL", SettingClass::EnvOnly),
     ("TWO_EVENT_VOICE_CATEGORY_ID", SettingClass::EnvOnly),
+    ("TWO_RETENTION_ALERT_WEBHOOK_SECRET", SettingClass::EnvOnly),
+    ("TWO_RETENTION_ALERT_WEBHOOK_URL", SettingClass::EnvOnly),
     ("TWO_TWITCH_BROADCASTERS", SettingClass::EnvOnly),
     ("TWO_TWITCH_CALLBACK_URL", SettingClass::EnvOnly),
     ("TWO_TWITCH_CLIENT_ID", SettingClass::EnvOnly),
@@ -1273,6 +1277,8 @@ mod tests {
         "TWO_REDIRECT_BIND_HOST",
         "TWO_REDIRECT_PORT",
         "TWO_REDIRECT_TRUSTED_PROXIES",
+        "TWO_RETENTION_ALERT_WEBHOOK_SECRET",
+        "TWO_RETENTION_ALERT_WEBHOOK_URL",
         "TWO_STAGING_DATABASE_URL",
         "TWO_STAGING_RESTART_CONTAINMENT",
         "TWO_STAGING_RESTART_SYNTHETIC_ACTORS",
@@ -1296,7 +1302,7 @@ mod tests {
             assert_eq!(classify_key(key), Some(SettingClass::EnvOnly), "{key}");
         }
         let expected_total = EXPECTED_HOT.len() + EXPECTED_COLD.len() + EXPECTED_ENV_ONLY.len();
-        assert_eq!(expected_total, 148, "tripwire lists must stay complete");
+        assert_eq!(expected_total, 150, "tripwire lists must stay complete");
         assert_eq!(
             SETTING_CLASSES.len(),
             expected_total,

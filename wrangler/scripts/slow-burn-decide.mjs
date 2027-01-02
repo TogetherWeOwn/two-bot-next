@@ -2,10 +2,9 @@
 
 import { closeSync, openSync, readSync } from "node:fs";
 import { EMPTY_STATE, evaluateMetrics } from "../src/alert-rules.ts";
-import { parseAlertScrape } from "../src/metrics-scrape.ts";
+import { MAX_METRICS_BODY_BYTES, parseAlertScrape } from "../src/metrics-scrape.ts";
 
 const MAX_CACHE_BYTES = 1024 * 1024;
-const MAX_EXPOSITION_BYTES = 128 * 1024;
 
 function usage() {
   console.error(
@@ -74,14 +73,14 @@ function loadExposition(path) {
   let fd;
   try {
     fd = openSync(path, "r");
-    const buffer = Buffer.alloc(MAX_EXPOSITION_BYTES + 1);
+    const buffer = Buffer.alloc(MAX_METRICS_BODY_BYTES + 1);
     let size = 0;
     while (size < buffer.length) {
       const count = readSync(fd, buffer, size, buffer.length - size, null);
       if (count === 0) break;
       size += count;
     }
-    if (size > MAX_EXPOSITION_BYTES) return null;
+    if (size > MAX_METRICS_BODY_BYTES) return null;
     return buffer.subarray(0, size).toString("utf8");
   } finally {
     if (fd !== undefined) closeSync(fd);

@@ -1,7 +1,6 @@
 #![cfg(feature = "db")]
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::str::FromStr;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use two_bot_core::automod_runtime::{
     AutomodMatch, DeliveryKey, FunnelDisposition, MessageDeliveryKind, MessageSubject,
     STAGING_GUILD_ID,
@@ -9,6 +8,7 @@ use two_bot_core::automod_runtime::{
 use two_bot_core::automod_store::{
     AutomodStore, ClaimResult, CompletionKind, DeliveryClaim, StoredOutcome,
 };
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_core::AutomodFilter;
 
 fn test_options() -> PgConnectOptions {
@@ -18,7 +18,11 @@ fn test_options() -> PgConnectOptions {
     } else {
         ("agent-testdb", "agent_test")
     };
-    PgConnectOptions::from_str(&format!("postgres://agent_test@{host}:5432/{database}")).unwrap()
+    connect_options(
+        &format!("postgres://agent_test@{host}:5432/{database}"),
+        TlsPolicy::LocalOnly,
+    )
+    .unwrap()
 }
 
 fn key(id: &str, revision: &str, dry_run: bool) -> DeliveryKey {
@@ -47,8 +51,44 @@ async fn acquire(store: &AutomodStore, key: &DeliveryKey) -> DeliveryClaim {
     claim
 }
 
+/// The number of the lock that the owner of this claim holds while it is alive.
+async fn owner_lock(pool: &PgPool, key: &DeliveryKey) -> i64 {
+    sqlx::query_scalar(
+        "SELECT split_part(claim_token, '.', 1)::bigint FROM automod_delivery_claims
+         WHERE guild_id = $1 AND message_id = $2",
+    )
+    .bind(&key.guild_id)
+    .bind(&key.message_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The server process that holds this lock, if any.
+async fn lock_holder(pool: &PgPool, lock: i64) -> Option<i32> {
+    sqlx::query_scalar(
+        "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted
+         AND (classid::bigint << 32) | objid::bigint = $1",
+    )
+    .bind(lock)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// The name of a result. It says nothing about the message or the claim.
+fn variant(result: &ClaimResult) -> &'static str {
+    match result {
+        ClaimResult::Acquired(_) => "Acquired",
+        ClaimResult::InFlight => "InFlight",
+        ClaimResult::Replayed(_) => "Replayed",
+        ClaimResult::Preserved(..) => "Preserved",
+        ClaimResult::Recovered(_, None) => "Recovered without a match",
+        ClaimResult::Recovered(_, Some(_)) => "Recovered with a match",
+    }
+}
+
 #[tokio::test]
-#[ignore = "requires agent-testdb, or the opt-in CI Postgres service container"]
 async fn durable_claims_ledger_concurrency_and_recovery() {
     let admin = PgPoolOptions::new()
         .max_connections(1)
@@ -89,6 +129,12 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../cutover/migrations/0438_retention_queues.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     let store = AutomodStore::new(pool.clone());
     let at = "2026-09-30T00:00:00.000Z";
 
@@ -107,6 +153,7 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
             ClaimResult::InFlight => in_flight += 1,
             ClaimResult::Replayed(_) => panic!("not completed yet"),
             ClaimResult::Preserved(_, _) => panic!("no decision preserved yet"),
+            ClaimResult::Recovered(_, _) => panic!("the owner is alive"),
         }
     }
     assert_eq!(claims.len(), 1);
@@ -319,6 +366,84 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         .await
         .unwrap());
 
+    // Another bot is checking the same message. This one gets its verdict, or checks the
+    // message itself if that one gave up.
+    let clean = StoredOutcome {
+        matched: false,
+        deleted: false,
+        outcome: CompletionKind::Accepted,
+    };
+    for gives_up in [false, true] {
+        let checked_key = key(&format!("checked-{gives_up}"), "create", false);
+        let checking = acquire(&store, &checked_key).await;
+        let second = tokio::spawn({
+            let store = store.clone();
+            async move { store.claim(&checked_key).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!second.is_finished(), "there is no verdict yet");
+        if gives_up {
+            assert!(store.release_unmutated(&checking).await.unwrap());
+            assert!(matches!(second.await.unwrap(), ClaimResult::Acquired(_)));
+        } else {
+            assert!(store.complete(&checking, &clean).await.unwrap());
+            assert!(matches!(second.await.unwrap(), ClaimResult::Replayed(r) if r == clean));
+        }
+    }
+    for end in ["the claim is dropped", "the connection is lost"] {
+        let matched_key = key(end, "create", false);
+        let matching = acquire(&store, &matched_key).await;
+        let matched = AutomodMatch {
+            subject: subject(end),
+            filter: AutomodFilter::BadWords,
+            funnel: FunnelDisposition::CaptureOnly,
+        };
+        assert!(store.preserve_match(&matching, &matched).await.unwrap());
+        let lock = owner_lock(&pool, &matched_key).await;
+        let within = std::time::Duration::from_secs(1);
+
+        // Once a message has matched, there is nothing to wait for while its owner lives.
+        let second = tokio::time::timeout(within, store.claim(&matched_key)).await;
+        let second = second.expect("no wait for an owner that lives").unwrap();
+        assert_eq!(variant(&second), "InFlight", "{end}: the owner is alive");
+        let owner = lock_holder(&pool, lock).await;
+        let owner = owner.expect("a refused claim leaves the owner its lock");
+
+        // Its owner goes. PostgreSQL frees the lock a moment later: dropping a claim only
+        // queues that, on a task of its own. So queue for the lock, and then claim.
+        let deadline = tokio::time::Instant::now() + within;
+        let matching = if end == "the claim is dropped" {
+            drop(matching);
+            None
+        } else {
+            sqlx::query("SELECT pg_terminate_backend($1)")
+                .bind(owner)
+                .execute(&pool)
+                .await
+                .unwrap();
+            Some(matching)
+        };
+        let free = sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(lock);
+        tokio::time::timeout_at(deadline, free.execute(&pool))
+            .await
+            .unwrap_or_else(|_| panic!("{end}: the lock is still held"))
+            .unwrap();
+        let taken = tokio::time::timeout_at(deadline, store.claim(&matched_key))
+            .await
+            .unwrap_or_else(|_| panic!("{end}: the lock is free, but the claim takes too long"))
+            .unwrap();
+        let result = variant(&taken);
+        let ClaimResult::Recovered(recovered, Some(decision)) = taken else {
+            panic!("{end}: the next bot takes over the claim and its match, not {result}")
+        };
+        assert_eq!(decision, matched, "{end}");
+        if let Some(matching) = matching {
+            let sent = store.mark_mutation_started(&matching).await;
+            assert!(!sent.unwrap_or(false), "the old owner must not act anymore");
+        }
+        assert!(store.mark_mutation_started(&recovered).await.unwrap());
+    }
+
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM automod_processed_messages")
         .fetch_one(&pool)
         .await
@@ -340,6 +465,8 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     .unwrap();
     assert_eq!(text_columns, 0);
 
+    // Closing the pool waits for the connections of unsettled claims.
+    drop((claim3, delayed));
     pool.close().await;
     sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP SCHEMA ")
         .push(&schema)

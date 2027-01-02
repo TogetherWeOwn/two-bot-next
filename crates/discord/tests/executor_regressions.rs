@@ -46,7 +46,12 @@ async fn original_response_edit_suppresses_mentions_bounds_content_and_validates
     let mock = MockRest::start(vec![receipt(), receipt()], ScriptedResponse::status(500)).await;
     let executor = executor_for(&mock);
     executor
-        .edit_interaction_response(1234, "synthetic-webhook-token", "@everyone <@3333> result")
+        .edit_interaction_response(
+            1234,
+            "synthetic-webhook-token",
+            "@everyone <@3333> result",
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .unwrap();
     let requests = mock.requests();
@@ -62,7 +67,12 @@ async fn original_response_edit_suppresses_mentions_bounds_content_and_validates
     assert_eq!(body["allowed_mentions"]["roles"], serde_json::json!([]));
     assert!(matches!(
         executor
-            .edit_interaction_response(0, "synthetic-webhook-token", "result")
+            .edit_interaction_response(
+                0,
+                "synthetic-webhook-token",
+                "result",
+                two_bot_discord::LanePolicy::FailFast,
+            )
             .await,
         Err(DiscordError::Rejected(_))
     ));
@@ -72,7 +82,12 @@ async fn original_response_edit_suppresses_mentions_bounds_content_and_validates
         "invalid id never reaches the wire"
     );
     executor
-        .edit_interaction_response(1234, "synthetic-webhook-token", &"x".repeat(2001))
+        .edit_interaction_response(
+            1234,
+            "synthetic-webhook-token",
+            &"x".repeat(2001),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .unwrap();
     let requests = mock.requests();
@@ -82,6 +97,51 @@ async fn original_response_edit_suppresses_mentions_bounds_content_and_validates
         bounded["content"].as_str().unwrap().encode_utf16().count(),
         2000
     );
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn unconfirmed_response_edit_tells_a_missing_response_from_a_failure() {
+    let coded =
+        |status, code: i64| ScriptedResponse::json(status, serde_json::json!({"code": code}));
+    let receipt = ScriptedResponse::json(200, serde_json::json!({"id": "555555555555555555"}));
+    let script = vec![
+        receipt,
+        coded(404, 10015),
+        coded(404, 10008),
+        coded(403, 10015),
+        ScriptedResponse::status(404),
+        ScriptedResponse::status(500),
+        ScriptedResponse::json(200, serde_json::json!({})),
+    ];
+    let edits = script.len();
+    let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
+    let executor = executor_for(&mock);
+    let mut outcomes = Vec::new();
+    for _ in 0..edits {
+        let edited = executor
+            .edit_unconfirmed_interaction_response(
+                1234,
+                "synthetic",
+                "again",
+                two_bot_discord::LanePolicy::Receipt,
+            )
+            .await;
+        outcomes.push(edited.map_err(|error| error.cause()));
+    }
+    assert_eq!(
+        outcomes,
+        [
+            Ok(true),
+            Ok(false),
+            Err("rejected"),
+            Err("rejected"),
+            Err("rejected"),
+            Err("unavailable"),
+            Err("unavailable"),
+        ]
+    );
+    assert_eq!(mock.requests().len(), edits, "no edit is repeated");
     mock.shutdown().await;
 }
 
@@ -553,7 +613,9 @@ async fn message_ceiling_counts_utf16_units() {
     .await;
     let text = "😀".repeat(1001);
     assert_eq!(text.encode_utf16().count(), 2002);
-    let result = executor_for(&mock).post_message(CHANNEL, &text, None).await;
+    let result = executor_for(&mock)
+        .post_message(CHANNEL, &text, None, two_bot_discord::LanePolicy::FailFast)
+        .await;
     assert!(
         result.is_err(),
         "2002 UTF-16 units produced {result:?}; {} wire requests",

@@ -8,6 +8,7 @@ import { experimental_readRawConfig, unstable_readConfig } from "wrangler";
 
 const CONFIG = fileURLToPath(new URL("../wrangler.toml", import.meta.url));
 const MUSIC_CONFIG = fileURLToPath(new URL("../music.wrangler.toml", import.meta.url));
+const MUSIC_EMOJIS = fileURLToPath(new URL("../src/music/emojis.json", import.meta.url));
 const FOLLOWUPS_CONFIG = fileURLToPath(new URL("../music-followups.wrangler.toml", import.meta.url));
 const REQUIRED_ENVS = ["staging", "production"];
 
@@ -15,7 +16,7 @@ const MISSING = "missing (an inherited top-level block does not count)";
 const MAX_TRACE_RATE = 0.1;
 
 type Toggle = { enabled?: unknown; head_sampling_rate?: unknown; invocation_logs?: unknown };
-type Observability = Toggle & { redact_query_string?: unknown; logs?: Toggle; traces?: Toggle };
+type Observability = Toggle & { redact_query_string?: unknown; logs?: Toggle; traces?: Toggle; issues?: { enabled?: unknown } };
 type RawConfig = {
   vars?: Record<string, unknown>;
   env?: Record<string, { observability?: Observability; vars?: Record<string, unknown> }>;
@@ -51,6 +52,9 @@ function observabilityErrors(raw: RawConfig): string[] {
       if ((traceRate ?? rate) !== 1) errors.push(`${prefix}: traces must not be head-sampled (rate 1)`);
     } else if (typeof traceRate !== "number" || !(traceRate > 0 && traceRate <= MAX_TRACE_RATE)) {
       errors.push(`${prefix}: traces.head_sampling_rate must be a number in (0, ${MAX_TRACE_RATE}]`);
+    }
+    if (name === "production" && o.issues?.enabled !== true) {
+      errors.push(`${prefix}: issues.enabled must be true`);
     }
   }
   return errors;
@@ -111,6 +115,7 @@ test("Music observes the control Worker and binds only the private unobserved fo
     assert.deepEqual({ enabled: relay.observability?.enabled, logs: { ...relay.observability?.logs }, traces: { ...relay.observability?.traces } }, {
       enabled: false, logs: { enabled: false, invocation_logs: false }, traces: { enabled: false },
     });
+    if (env === "production") assert.equal(relay.observability?.issues?.enabled, true, env);
     assert.ok(!relay.tail_consumers?.length && !relay.streaming_tail_consumers?.length);
   }
 });
@@ -126,6 +131,7 @@ test("removing or disabling production observability in wrangler.toml fails", ()
     sampled: real.replace(/^(\[env\.production\.observability\.logs\]\nenabled = true\n)head_sampling_rate = 1$/m, "$1head_sampling_rate = 0.5"),
     tracesOff: real.replace(/^(\[env\.production\.observability\.traces\]\n)enabled = true$/m, "$1enabled = false"),
     tracesUnsampled: real.replace(/^(\[env\.production\.observability\.traces\]\nenabled = true\n)head_sampling_rate = \S+$/m, "$1head_sampling_rate = 1"),
+    issuesOff: real.replace(/^(\[env\.production\.observability\.issues\]\n)enabled = true$/m, "$1enabled = false"),
   };
   for (const [name, toml] of Object.entries(mutations)) {
     assert.notEqual(toml, real, name);
@@ -137,7 +143,7 @@ test("removing or disabling production observability in wrangler.toml fails", ()
 
 test("fixture TOML strings reject each unsafe per-env shape", () => {
   const staging = "[env.staging.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = true, head_sampling_rate = 1 }\n";
-  const valid = "[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = true, head_sampling_rate = 0.1 }\n";
+  const valid = "[env.production.observability]\nenabled = true\nhead_sampling_rate = 1\nredact_query_string = true\ntraces = { enabled = true, head_sampling_rate = 0.1 }\nissues = { enabled = true }\n";
   const production = (body: string) => `name = "fixture"\n${staging}[env.production.vars]\nBOT_PORT = "8080"\n${body}`;
   assert.deepEqual(observabilityErrors(parseFixture(production(valid))), []);
   for (const [body, error] of [
@@ -159,6 +165,8 @@ test("fixture TOML strings reject each unsafe per-env shape", () => {
     [valid.replace("traces = { enabled = true, head_sampling_rate = 0.1 }", "traces = { enabled = true }"), "traces.head_sampling_rate must be a number in (0, 0.1]"],
     [valid.replace("head_sampling_rate = 0.1 }", "head_sampling_rate = 0.5 }"), "traces.head_sampling_rate must be a number in (0, 0.1]"],
     [valid.replace("head_sampling_rate = 0.1 }", "head_sampling_rate = 0 }"), "traces.head_sampling_rate must be a number in (0, 0.1]"],
+    [valid.replace("issues = { enabled = true }\n", ""), "issues.enabled must be true"],
+    [valid.replace("issues = { enabled = true }", "issues = { enabled = false }"), "issues.enabled must be true"],
   ]) {
     assert.ok(
       observabilityErrors(parseFixture(production(body!))).includes(`[env.production.observability]: ${error}`),
@@ -200,9 +208,41 @@ test("the automation gate stays staging-only", () => {
 });
 
 test("Music credentials and per-guild identity settings are never committed vars", () => {
-  const secret = /^(MUSIC_CONTROL_HMAC|MUSIC_SMOKE_AUTH|NNTUNE_API_KEY|NNTUNE_API_BASE|MUSIC_GUILD_ID|MUSIC_BOT_(TOKEN|APP|PUBKEY)_\d+)$/;
+  const secret = /^(MUSIC_CONTROL_HMAC|MUSIC_SMOKE_AUTH|NNTUNE_API_KEY|NNTUNE_API_BASE|MUSIC_GUILD_ID|MUSIC_BOT_(TOKEN|PUBKEY)_\d+)$/;
   for (const [section, vars] of varSections(MUSIC_CONFIG)) {
     assert.deepEqual(Object.keys(vars).filter((name) => secret.test(name)), [], `${section}: set these as Worker secrets`);
+  }
+});
+
+// The Discord apps that may be committed. Discord named each one for the token its slot uses: see docs/production-deploy.md.
+const MUSIC_APPS: Record<string, Record<string, unknown>> = {
+  "[env.production.vars]": { MUSIC_BOT_APP_1: "1087892796129685564" },
+};
+
+test("only production commits Music app IDs, and each player slot has its own", () => {
+  const sections = varSections(MUSIC_CONFIG);
+  const committed = sections
+    .map(([section, vars]) => [section, Object.fromEntries(Object.entries(vars).filter(([name]) => name.startsWith("MUSIC_BOT_APP_")))] as const)
+    .filter(([, apps]) => Object.keys(apps).length);
+  assert.deepEqual(Object.fromEntries(committed), MUSIC_APPS, "MUSIC_BOT_APP_<slot>: ask Discord which app the slot's token uses, then change MUSIC_APPS too");
+  const pool = Number(Object.fromEntries(sections)["[env.production.vars]"]?.MUSIC_POOL_SIZE);
+  assert.ok(Number.isInteger(pool), "[env.production.vars]: MUSIC_POOL_SIZE must be a whole number");
+  for (let slot = 1; slot <= pool; slot++) {
+    assert.ok(MUSIC_APPS["[env.production.vars]"]?.[`MUSIC_BOT_APP_${slot}`], `MUSIC_BOT_APP_${slot}: every production slot needs its app ID`);
+  }
+});
+
+test("every committed Music app has icons in emojis.json", () => {
+  const emojis = JSON.parse(readFileSync(MUSIC_EMOJIS, "utf8")) as Record<string, unknown>;
+  for (const [section, apps] of Object.entries(MUSIC_APPS)) {
+    for (const [name, appId] of Object.entries(apps)) {
+      const id = String(appId);
+      const icons = emojis[id];
+      assert.ok(
+        icons && typeof icons === "object" && !Array.isArray(icons) && Object.keys(icons).length > 0,
+        `${section} ${name} (${id}): missing icons entry in wrangler/src/music/emojis.json`,
+      );
+    }
   }
 });
 

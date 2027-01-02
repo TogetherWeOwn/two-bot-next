@@ -58,22 +58,12 @@ impl BootActivation {
         )
     }
 
-    /// Rank-ladder self-heal fence: the rank tick is the only website job with
-    /// a Discord write path, so it heals only under a staging identity. Live
-    /// denial is the default until the cleared allowlist is reviewed and
-    /// widened. The rank tick calls this at boot; keep the capability choice
-    /// here so a widened clearance cannot slip past the tick tests.
-    #[must_use]
-    pub(crate) fn rank_heal_permitted(&self) -> bool {
-        self.permitted(LiveCapability::RankHeal)
-    }
-
     /// Go-live delivery fence: posting go-lives writes to Discord under the
     /// bot identity, so delivery refuses startup unless Announcements is
     /// cleared for the boot identity. Boot calls this once when delivery is
     /// enabled; keep the capability choice here so a swap to a live-cleared
     /// capability (or a hardcoded `true`) cannot slip past the delivery
-    /// tests. Mirrors `rank_heal_permitted`.
+    /// tests.
     #[must_use]
     pub(crate) fn go_live_delivery_permitted(&self) -> bool {
         self.permitted(LiveCapability::Announcements)
@@ -205,18 +195,6 @@ mod tests {
             assert!(staging().permitted(capability));
             let actual = live().permitted(capability);
             assert_eq!(actual, live_allowed.contains(&capability));
-        }
-    }
-
-    #[test]
-    fn rank_heal_is_staging_only() {
-        assert!(staging().rank_heal_permitted());
-        assert!(!live().rank_heal_permitted());
-        for (label, activation) in refused() {
-            assert!(
-                !activation.rank_heal_permitted(),
-                "{label} must not heal rank ladders"
-            );
         }
     }
 

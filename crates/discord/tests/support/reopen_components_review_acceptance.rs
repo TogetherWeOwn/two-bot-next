@@ -1,5 +1,5 @@
-//! Protected adapter regressions: pre-wire contention and the admitted
-//! exchange share one deadline; a 200 without a valid receipt is uncertain.
+//! Protected adapter regressions: an accepted edit is never repeated; a 200
+//! without a valid receipt is uncertain.
 //! Uses the real component editor and retry wrapper against loopback HTTP.
 #![cfg(test)]
 
@@ -13,25 +13,20 @@ async fn component_receipt(response: ScriptedResponse, retry: bool) -> Result<()
     let mock = MockRest::start(vec![response], ScriptedResponse::status(500)).await;
     let executor = executor_for(&mock);
     let components = picker_components(Some(PickerKind::Games), &[], &[]);
-    let result = if retry {
-        executor
-            .edit_interaction_response_with_components_and_blocked_retry(
-                1234,
-                "synthetic-component-token",
-                "Open your picker",
-                &components,
-            )
-            .await
+    let policy = if retry {
+        two_bot_discord::LanePolicy::ReceiptBounded
     } else {
-        executor
-            .edit_interaction_response_with_components(
-                1234,
-                "synthetic-component-token",
-                "Open your picker",
-                &components,
-            )
-            .await
+        two_bot_discord::LanePolicy::FailFast
     };
+    let result = executor
+        .edit_interaction_response_with_components(
+            1234,
+            "synthetic-component-token",
+            "Open your picker",
+            &components,
+            policy,
+        )
+        .await;
     let requests = mock.requests();
     assert_eq!(requests.len(), 1, "an accepted PATCH is never retried");
     assert_eq!(executor.requests(), 1, "one wire attempt on either adapter");

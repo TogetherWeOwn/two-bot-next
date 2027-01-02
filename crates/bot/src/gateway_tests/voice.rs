@@ -124,6 +124,12 @@ impl VoiceEventSink for RecordingVoice {
     }
 }
 
+fn voice_leave(seq: u64) -> Value {
+    let mut packet = leave(seq);
+    packet["d"]["guild_id"] = json!(VOICE_GUILD);
+    packet
+}
+
 async fn cold_voice_gateway(
     release_ready: Arc<Notify>,
     rooms_enabled: bool,
@@ -156,14 +162,14 @@ async fn cold_voice_gateway(
                         sender.send(packet).await.unwrap();
                         if connection == 0 {
                             for packet in [
-                                leave(2),
-                                leave(3),
+                                voice_leave(2),
+                                voice_leave(3),
                                 json!({"op":0,"s":4,"t":"RESUMED","d":{}}),
                             ] {
                                 ws.send(Message::text(packet.to_string())).await.unwrap();
                             }
                             if !rooms_enabled {
-                                let mut live_leave = leave(5);
+                                let mut live_leave = voice_leave(5);
                                 live_leave["d"]["user"]["id"] = json!("78");
                                 ws.send(Message::text(live_leave.to_string()))
                                     .await
@@ -203,7 +209,6 @@ async fn cold_voice_gateway(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn cold_voice_resume_commits_replay_before_identify_and_reconciles_stored_rooms() {
     cold_voice_resume(true, false).await;
     cold_voice_resume(false, false).await;
@@ -212,7 +217,11 @@ async fn cold_voice_resume_commits_replay_before_identify_and_reconciles_stored_
 
 async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
     use crate::voice_snapshot::{new_shared_cache, read_voice_total};
-    let db = TestDb::new().await;
+    let mut db = TestDb::new().await;
+    db.store = GatewaySessionStore::new(db.pool.clone(), VOICE_GUILD.to_owned(), 0)
+        .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
+            Some("ws://127.0.0.1:1"),
+        ));
     let release = Arc::new(Notify::new());
     let fresh_sequence = 2 + u64::from(gap);
     let mut mock = cold_voice_gateway(release.clone(), rooms_enabled, fresh_sequence).await;
@@ -220,7 +229,10 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
         .commit_dispatch(
             &checkpoint("saved-session", 2, &mock.url),
             FunnelBatch {
-                events: vec![event(EventType::MemberLeave, "2026-09-30T00:00:00.000Z")],
+                events: vec![FunnelEvent {
+                    guild_id: VOICE_GUILD_ID,
+                    ..event(EventType::MemberLeave, "2026-09-30T00:00:00.000Z")
+                }],
                 ..Default::default()
             },
         )
@@ -276,10 +288,12 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
     ));
     let state = Arc::new(RwLock::new(GatewayState::Armed));
     let sink = rooms_enabled.then(|| voice.clone() as Arc<dyn VoiceEventSink>);
+    let shard_state = crate::gateway::ShardState::from(state.clone());
+    let fact_capture = Arc::clone(&shard_state.fact_capture);
     let runner = tokio::spawn(run_shard(
         shard,
         pipeline.clone(),
-        state.clone(),
+        shard_state,
         db.store.clone(),
         None,
         None,
@@ -308,6 +322,11 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
         return;
     }
     assert_eq!(mock.authentication().await["op"], 2);
+    // The resumed session is closed and the new one is not open yet. Nothing
+    // shows that an event from now would arrive, so capture starts over.
+    let reopening = two_bot_core::funnel::now_millis_for_test();
+    let resumed = fact_capture.since_ms().expect("replay received");
+    assert!(resumed <= reopening);
     let saved = db.store.load().await.unwrap().unwrap();
     assert_eq!(
         (saved.session_id.as_str(), saved.sequence),
@@ -349,6 +368,7 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
         "voice-session"
     );
     wait_connected(&state).await;
+    assert!(fact_capture.since_ms().expect("fresh session") >= reopening);
     assert_eq!(cache.voice_generation(), u64::from(gap));
     assert_eq!(
         cache.with_continuous_voice_snapshot(VOICE_GUILD_ID, |_| ()),
@@ -364,7 +384,6 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn voice_startup_uses_dml_role_without_migration_ledger_access() {
     let db = TestDb::new().await;
     let role = format!("{}_runtime", db.schema);
@@ -418,4 +437,99 @@ async fn voice_startup_uses_dml_role_without_migration_ledger_access() {
         enabled,
         "DML-only voice startup must not attempt migrations"
     );
+}
+
+#[tokio::test]
+async fn voice_startup_failure_closes_voice_pool() {
+    let db = TestDb::new().await;
+    let url = database_guard::test_options().to_url_lossy();
+    let config = two_bot_core::Config {
+        discord_token: Some(two_bot_core::Secret::new("bad\ntoken".to_owned())),
+        database_url: Some(two_bot_core::Secret::new(url.to_string())),
+        listen_addr: "127.0.0.1:0".to_owned(),
+        guild_id: None,
+    };
+    let boot = crate::gateway::connect_voice_runtime(&config, true)
+        .await
+        .expect("voice pool connects before setup fails");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(boot.pool())
+        .await
+        .expect("records voice pool backend pid");
+    let (_shutdown, latched) = tokio::sync::watch::channel(false);
+    let sink = crate::gateway::build_voice_runtime(Some(boot), latched).await;
+    assert!(sink.is_none(), "invalid voice setup must disable voice");
+
+    let mut remaining = 1_i64;
+    for _ in 0..250 {
+        remaining = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = $1")
+            .bind(pid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("reads pg_stat_activity");
+        if remaining == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    db.close().await;
+    assert_eq!(
+        remaining, 0,
+        "voice startup failure must close the voice pool backend (pid {pid})"
+    );
+}
+
+#[tokio::test]
+async fn voice_runtime_gives_back_its_idle_connections() {
+    let url = database_guard::test_options().to_url_lossy();
+    let config = two_bot_core::Config {
+        discord_token: Some(two_bot_core::Secret::new(TOKEN.to_owned())),
+        database_url: Some(two_bot_core::Secret::new(url.to_string())),
+        listen_addr: "127.0.0.1:0".to_owned(),
+        guild_id: None,
+    };
+    let boot = crate::gateway::connect_voice_runtime(&config, true)
+        .await
+        .expect("voice pool connects");
+    let pool = boot.pool().clone();
+    let (shutdown, latched) = tokio::sync::watch::channel(false);
+    let (sink, flush) = crate::gateway::build_voice_runtime(Some(boot), latched)
+        .await
+        .expect("voice runtime builds");
+
+    let all = || futures_util::future::try_join_all((0..5).map(|_| pool.acquire()));
+    let settles_at = async |size: u32| {
+        for _ in 0..500 {
+            if pool.size() == size && pool.num_idle() == size as usize - 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pool.size()
+    };
+
+    let mut burst = all().await.expect("acquire five connections");
+    let mut in_use = burst.pop().expect("five connections");
+    drop(burst);
+    assert_eq!(settles_at(5).await, 5, "one is in use and four are idle");
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    assert_eq!(settles_at(2).await, 2, "one is in use and one stays ready");
+    sqlx::query("SELECT 1")
+        .execute(&mut *in_use)
+        .await
+        .expect("in-use connection still works");
+    drop(in_use);
+
+    assert_eq!(
+        all().await.expect("regrow to five").len(),
+        5,
+        "the pool can grow again"
+    );
+    shutdown.send(true).expect("flush loop holds the receiver");
+    flush.await.expect("flush loop joins after shutdown");
+    drop(sink);
+    pool.close().await;
 }

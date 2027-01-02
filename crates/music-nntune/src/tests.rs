@@ -361,13 +361,28 @@ fn grant(n: u64, track: &str, ttl: u64) -> Reply {
     Ok((200, body.to_string()))
 }
 
+/// `grant` as an account with renewable plays gets it.
+fn renewable(n: u64, track: &str, ttl: u64) -> Reply {
+    let (status, body) = grant(n, track, ttl)?;
+    let mut body: Value = serde_json::from_str(&body).unwrap();
+    body["heartbeat_interval_secs"] = json!(15);
+    Ok((status, body.to_string()))
+}
+
 /// Scripted fixed-account client; `seen` records each request's path and bearer.
 fn scripted(replies: Vec<Reply>) -> (Arc<Client>, Seen) {
+    scripted_as(Some("0123456789abcdef0123456789abcdef"), replies)
+}
+
+fn scripted_as(session: Option<&str>, replies: Vec<Reply>) -> (Arc<Client>, Seen) {
     let seen = Seen::default();
     let (log, replies) = (seen.clone(), Mutex::new(replies.into_iter()));
     let mut client = Client::new("https://api.nntune.com", "ntk_fixture_only")
         .and_then(|client| client.with_stream("https://stream.nntune.com", None))
-        .and_then(|client| client.with_session_id("0123456789abcdef0123456789abcdef"))
+        .and_then(|client| match session {
+            Some(id) => client.with_session_id(id),
+            None => Ok(client),
+        })
         .unwrap();
     client.capture = Some(Box::new(move |request| {
         let bearer = request.headers()[header::AUTHORIZATION].to_str().unwrap();
@@ -461,6 +476,40 @@ async fn fixed_replacement_fails_closed_once_it_cannot_retry_before_expiry() {
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert_eq!(read(&mut playback, 0).await, Err(Error::Closed));
     }
+}
+
+#[tokio::test]
+async fn only_a_fixed_grant_needs_a_session_id() {
+    let track = replay::load().canary_queue().start_next().unwrap().clone();
+    let id = track.recording_mbid.clone();
+    let flac = (b"fLaC".to_vec(), 4);
+    let audio = || Ok((206, "fLaC".into()));
+
+    let (client, seen) = scripted(vec![grant(1, &id, 40), audio()]);
+    let mut playback = Playback::new(client.clone());
+    playback.advance(&track).await.unwrap();
+    assert_eq!(read(&mut playback, 0).await.unwrap(), flac);
+    assert!(!client.needs_session_id());
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    let (client, seen) = scripted_as(None, vec![grant(1, &id, 40)]);
+    let mut playback = Playback::new(client.clone());
+    assert_eq!(playback.advance(&track).await, Err(Error::Contract));
+    assert!(client.needs_session_id() && playback.wake_at().is_none());
+    assert_eq!(read(&mut playback, 0).await, Err(Error::Closed));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // The account turns fixed while a renewable play is live.
+    let replies = vec![renewable(1, &id, 40), audio(), grant(1, &id, 40)];
+    let (client, seen) = scripted_as(None, replies);
+    let mut playback = Playback::new(client.clone());
+    playback.advance(&track).await.unwrap();
+    assert_eq!(read(&mut playback, 0).await.unwrap(), flac);
+    assert!(!client.needs_session_id());
+    playback.play.as_mut().unwrap().expires_at = 0;
+    assert_eq!(playback.maintain().await, Err(Error::Contract));
+    assert!(client.needs_session_id() && playback.wake_at().is_none());
+    assert_eq!(seen.lock().unwrap().len(), 3);
 }
 
 #[test]

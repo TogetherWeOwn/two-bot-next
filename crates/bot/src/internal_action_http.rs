@@ -70,8 +70,9 @@ use two_bot_core::{
         canonical_snowflake_id, require_field_str, require_snowflake, unmapped_event_key,
         validate_announcement, validate_event_input, validate_event_key, validate_idempotency_key,
         ActionError, AuthDecision, AuthHeaders, AuthenticatedRequest, ErrorCode,
-        GuildAddMemberRequest, InternalFlags, LeaderboardOptOutRequest, LeaderboardOptOutResult,
-        RoleAssignRequest, TokenBuckets, ACTIONS_PATH, LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES,
+        GuildAddMemberRequest, InternalFlags, LeaderboardHidesSyncRequest,
+        LeaderboardOptOutRequest, LeaderboardOptOutResult, RoleAssignRequest, TokenBuckets,
+        ACTIONS_PATH, LEADERBOARD_HIDES_SYNC_ACTION, LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES,
         SKEW_SECONDS, SUPPORTER_ROLE_SYNC_ACTION,
     },
     internal_settings::SettingsCommand,
@@ -644,7 +645,10 @@ async fn moderation_guild_facts(
         )
     };
     let guild = executor
-        .get_json_strict(&format!("/guilds/{guild_id}"))
+        .get_json_strict(
+            &format!("/guilds/{guild_id}"),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .map_err(|_| refuse())?
         .ok_or_else(refuse)?;
@@ -733,7 +737,10 @@ async fn moderation_fetched_member(
         )
     };
     let member = executor
-        .get_json_strict(&format!("/guilds/{guild_id}/members/{user_id}"))
+        .get_json_strict(
+            &format!("/guilds/{guild_id}/members/{user_id}"),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .map_err(|_| refuse())?;
     let Some(member) = member else {
@@ -1060,6 +1067,10 @@ impl ReceiverState {
         let class = RejectionClass::classify(failure.class_code, &key, action);
         self.action_metrics()
             .internal_action(family, class.as_str());
+        #[expect(
+            clippy::expect_used,
+            reason = "telemetry critical section performs only infallible counter updates"
+        )]
         let records = self
             .telemetry
             .lock()
@@ -1088,12 +1099,16 @@ impl ReceiverState {
             };
             let class = RejectionClass::classify(code, &key, action);
             metrics::global().internal_action(family, class.as_str());
-            log_records(
-                self.telemetry
-                    .lock()
-                    .expect("telemetry lock")
-                    .record(Rejection::new(code, key, action), now_ms()),
-            );
+            #[expect(
+                clippy::expect_used,
+                reason = "telemetry critical section performs only infallible counter updates"
+            )]
+            let records = self
+                .telemetry
+                .lock()
+                .expect("telemetry lock")
+                .record(Rejection::new(code, key, action), now_ms());
+            log_records(records);
         } else {
             metrics::global().internal_action(family, "executed");
         }
@@ -1101,6 +1116,10 @@ impl ReceiverState {
     }
 
     fn flush(&self, shutdown: bool) {
+        #[expect(
+            clippy::expect_used,
+            reason = "telemetry critical section performs only infallible flush/close updates"
+        )]
         let mut telemetry = self.telemetry.lock().expect("telemetry lock");
         let records = if shutdown {
             telemetry.close_window()
@@ -1573,6 +1592,10 @@ async fn receive(
         }
     };
     let verified = {
+        #[expect(
+            clippy::expect_used,
+            reason = "auth clock critical section only reads and advances monotonic timestamps"
+        )]
         let mut clock = state.clock.lock().expect("clock lock");
         AuthenticatedRequest::verify(
             &headers.auth,
@@ -1610,16 +1633,23 @@ async fn receive(
     }
     if state.config.leaderboard_opt_out_guild().is_some() {
         flags.enabled.insert(LEADERBOARD_OPT_OUT_ACTION.to_owned());
+        flags
+            .enabled
+            .insert(LEADERBOARD_HIDES_SYNC_ACTION.to_owned());
     }
     if state.config.supporter_role().is_some() {
         flags.enabled.insert(SUPPORTER_ROLE_SYNC_ACTION.to_owned());
     }
     let flags = if state.config.web_jobs_guild().is_some() {
-        InternalFlags::web_jobs_event_sync()
+        InternalFlags::web_jobs()
     } else {
         flags
     };
     let decision = {
+        #[expect(
+            clippy::expect_used,
+            reason = "rate-limit bucket critical section performs only infallible counter updates"
+        )]
         let mut buckets = state.buckets.lock().expect("buckets lock");
         burned.authorize(&flags, true, true, &mut buckets)
     };
@@ -1707,6 +1737,9 @@ async fn receive(
         return write_leaderboard_opt_out(state, &decision, headers.idempotency, &raw, id, key)
             .await;
     }
+    if decision.action == LEADERBOARD_HIDES_SYNC_ACTION {
+        return sync_leaderboard_hides(state, &decision, id, key, action).await;
+    }
     if decision.action == "automations.export" {
         return export_automations(state, &decision, id, key, action).await;
     }
@@ -1755,12 +1788,20 @@ async fn receive(
         Ok(channel) => channel,
         Err(error) => return reject(Failure::from_action(error), action),
     };
+    #[expect(
+        clippy::expect_used,
+        reason = "TWO_STAGING_GUILD_ID is a constant valid Discord snowflake"
+    )]
+    let guild_discord_id = DiscordId::new(two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID)
+        .expect("staging guild ID");
+    #[expect(
+        clippy::expect_used,
+        reason = "channel was validated as a Discord snowflake before building AuditSubject"
+    )]
+    let target_discord_id = DiscordId::new(channel).expect("validated channel ID");
     let subject = AuditSubject {
-        guild_id: Some(
-            DiscordId::new(two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID)
-                .expect("staging guild ID"),
-        ),
-        target_id: Some(DiscordId::new(channel).expect("validated channel ID")),
+        guild_id: Some(guild_discord_id),
+        target_id: Some(target_discord_id),
         ..AuditSubject::default()
     };
     let Some(caller) = state.config.caller_for(&decision.key_id) else {
@@ -2631,13 +2672,20 @@ async fn write_leaderboard_opt_out(
     if state.draining.load(Ordering::SeqCst) {
         return reject(Failure::code(ErrorCode::InProgress));
     }
+    use two_bot_core::internal_action_store::LeaderboardOptOutWrite;
     let replayed = match state
         .store
         .write_leaderboard_opt_out(&identity, request)
         .await
     {
-        Ok(Some(replayed)) => replayed,
-        Ok(None) => return reject(Failure::code(ErrorCode::VersionConflict)),
+        Ok(LeaderboardOptOutWrite::Stored { replayed }) => replayed,
+        Ok(LeaderboardOptOutWrite::KeyReused) => {
+            return reject(Failure::code(ErrorCode::VersionConflict))
+        }
+        // The bot holds no preference for this guild, and the website needs no retry.
+        Ok(LeaderboardOptOutWrite::GuildPurged) => {
+            return event_read_response(json!({"opted_out": false, "skipped": "guild_purged"}), id)
+        }
         Err(InternalStoreError::TransitionRefused) => return reject(Failure::reconciliation()),
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
@@ -2651,6 +2699,55 @@ async fn write_leaderboard_opt_out(
             .insert("idempotent-replay", HeaderValue::from_static("true"));
     }
     wire
+}
+
+/// Replace the website's hides. `applied` is true only when this list was stored.
+/// `skipped` tells the website that nothing is wrong (`superseded`) or that this
+/// database refuses the guild for good (`guild_purged`).
+async fn sync_leaderboard_hides(
+    state: &ReceiverState,
+    decision: &AuthDecision,
+    id: &str,
+    key: KeyLabel,
+    action: ActionLabel,
+) -> Response {
+    let reject = |failure| state.reject(failure, key.clone(), action, id);
+    let request = match LeaderboardHidesSyncRequest::validate(&decision.body) {
+        Ok(request) => request,
+        Err(error) => return reject(Failure::from_action(error)),
+    };
+    let guild = match state.config.web_jobs_guild() {
+        Some(guild) => guild.parse().ok(),
+        None => state.config.leaderboard_opt_out_guild(),
+    };
+    if guild != Some(request.guild_id) {
+        return reject(Failure::code(ErrorCode::ActionNotAllowed));
+    }
+    if state.draining.load(Ordering::SeqCst) {
+        return reject(Failure::code(ErrorCode::InProgress));
+    }
+    use two_bot_core::voice_seeding_store::{replace_web_hides, WebHides};
+    let outcome = match replace_web_hides(
+        state.store.pool(),
+        request.guild_id,
+        request.as_of_ms,
+        &request.member_ids,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => return reject(Failure::code(ErrorCode::Internal)),
+    };
+    state
+        .action_metrics()
+        .internal_action(internal_family(action), "executed");
+    let result = match outcome {
+        WebHides::Applied => json!({"applied": true}),
+        WebHides::Superseded => json!({"applied": false, "skipped": "superseded"}),
+        WebHides::GuildPurged => json!({"applied": false, "skipped": "guild_purged"}),
+        WebHides::Refused => json!({"applied": false}),
+    };
+    event_read_response(result, id)
 }
 
 /// Mutating `event.upsert` / `event.cancel`: validate the caller's `event_key`
@@ -2715,6 +2812,10 @@ async fn mutate_event(
         (
             EventCall::Upsert {
                 event_id,
+                #[expect(
+                    clippy::expect_used,
+                    reason = "upsert branch validated and populated event input above"
+                )]
                 input: input.expect("upsert validated its event input"),
             },
             if created {
@@ -2726,13 +2827,22 @@ async fn mutate_event(
     } else {
         (
             EventCall::Cancel {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "cancel branch resolved event_id mapping above"
+                )]
                 event_id: event_id.expect("cancel resolved a mapping"),
             },
             EventOutcome::Cancelled,
         )
     };
+    #[expect(
+        clippy::expect_used,
+        reason = "receiver guild_id is a validated Discord snowflake"
+    )]
+    let guild_discord_id = DiscordId::new(guild_id).expect("receiver guild ID");
     let subject = AuditSubject {
-        guild_id: Some(DiscordId::new(guild_id).expect("receiver guild ID")),
+        guild_id: Some(guild_discord_id),
         target_id,
         ..AuditSubject::default()
     };
@@ -2890,10 +3000,24 @@ async fn write_setting(
         Err(error) => return reject(Failure::from_action(error)),
     };
     let guild_id = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+    #[expect(
+        clippy::expect_used,
+        reason = "settings.set command parsed as a write command above"
+    )]
     let (_, actor, _) = command.write().expect("set parses as a write");
+    #[expect(
+        clippy::expect_used,
+        reason = "TWO_STAGING_GUILD_ID is a constant valid Discord snowflake"
+    )]
+    let guild_discord_id = DiscordId::new(guild_id).expect("staging guild ID");
+    #[expect(
+        clippy::expect_used,
+        reason = "actor was validated as a Discord snowflake during command parsing"
+    )]
+    let actor_discord_id = DiscordId::new(actor).expect("validated actor ID");
     let subject = AuditSubject {
-        guild_id: Some(DiscordId::new(guild_id).expect("staging guild ID")),
-        actor_id: Some(DiscordId::new(actor).expect("validated actor ID")),
+        guild_id: Some(guild_discord_id),
+        actor_id: Some(actor_discord_id),
         ..AuditSubject::default()
     };
     let Some(caller) = state.config.caller_for(&decision.key_id) else {
@@ -2916,6 +3040,10 @@ async fn write_setting(
     let store = SettingsStore::new(state.store.pool());
     match execute_settings(&store, guild_id, &command).await {
         Ok(outcome) => {
+            #[expect(
+                clippy::expect_used,
+                reason = "settings.set command parsed as a write command above"
+            )]
             let deleted = command.write().expect("set parses as a write").0.is_none();
             let terminal = TerminalResponse::Success {
                 resource_id: None,
@@ -2974,6 +3102,10 @@ async fn replay_setting(
         TerminalResponse::Success { .. } => {
             let rebuilt = SettingsCommand::parse("settings.set", body)
                 .map(|command| {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "claimed settings.set command always parses as a write"
+                    )]
                     let deleted = command.write().expect("claimed set is a write").0.is_none();
                     let outcome = if deleted { "unset" } else { "saved" };
                     json!({"key": command.key(), "outcome": outcome})
@@ -3146,9 +3278,19 @@ async fn import_automations(
         )));
     }
     let guild_id = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+    #[expect(
+        clippy::expect_used,
+        reason = "TWO_STAGING_GUILD_ID is a constant valid Discord snowflake"
+    )]
+    let guild_discord_id = DiscordId::new(guild_id).expect("staging guild ID");
+    #[expect(
+        clippy::expect_used,
+        reason = "actor was validated as a Discord snowflake above"
+    )]
+    let actor_discord_id = DiscordId::new(&actor).expect("validated actor ID");
     let subject = AuditSubject {
-        guild_id: Some(DiscordId::new(guild_id).expect("staging guild ID")),
-        actor_id: Some(DiscordId::new(&actor).expect("validated actor ID")),
+        guild_id: Some(guild_discord_id),
+        actor_id: Some(actor_discord_id),
         ..AuditSubject::default()
     };
     let Some(caller) = state.config.caller_for(&decision.key_id) else {
@@ -3481,12 +3623,12 @@ struct Failure {
 
 impl Failure {
     fn code(code: ErrorCode) -> Self {
-        Self::http(
-            StatusCode::from_u16(code.status()).expect("fixed HTTP status"),
-            code.as_str(),
-            code.retryable(),
-            code,
-        )
+        #[expect(
+            clippy::expect_used,
+            reason = "ErrorCode::status returns only valid fixed HTTP status codes"
+        )]
+        let status = StatusCode::from_u16(code.status()).expect("fixed HTTP status");
+        Self::http(status, code.as_str(), code.retryable(), code)
     }
 
     fn from_action(error: ActionError) -> Self {

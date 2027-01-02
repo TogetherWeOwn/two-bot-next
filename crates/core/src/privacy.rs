@@ -32,6 +32,122 @@ pub use crate::analytics_family::{
     category_of_event, community_category, toggle_column, AnalyticsCategory,
 };
 
+/// Message returned when a guild's gateway session record changed outside this
+/// process (erasure, restore, import, or takeover).
+pub const RECORD_CHANGED_MESSAGE: &str = "record changed from outside; checkpoint unchanged";
+
+/// Construct the typed error matching `GatewaySessionStore::record_changed`.
+#[must_use]
+pub fn record_changed_error() -> sqlx::Error {
+    sqlx::Error::InvalidArgument(RECORD_CHANGED_MESSAGE.into())
+}
+
+/// True when `error` is [`record_changed_error`].
+#[must_use]
+pub fn is_record_changed(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::InvalidArgument(message) if message == RECORD_CHANGED_MESSAGE)
+}
+
+/// Expected row state inside `gateway_sessions` that a side write must verify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedRecord {
+    pub session_id: String,
+    pub mark: Option<String>,
+    /// Own rows require an exact mark match; another bot's row may have moved
+    /// on as long as it does not carry a replay mark.
+    pub own: bool,
+}
+
+/// Snapshot of a guild's gateway session guard, carried into side writes so
+/// each write can take the shared `member_erasure` advisory lock and verify
+/// `gateway_sessions` inside its own transaction without a separate hold round trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayRecordGuard {
+    pub guild_id: String,
+    pub shard_id: i32,
+    pub stride: i32,
+    /// `None` corresponds to `Row::Unread` / `Row::Next(None)`.
+    pub expected: Option<ExpectedRecord>,
+}
+
+/// Take the shared guild `member_erasure` advisory lock until the transaction
+/// ends. Matches `member_erasure::hold_off` and must precede table locks.
+pub async fn hold_erasure_lock_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(format!("member_erasure:{guild_id}"))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Acquire the shared guild `member_erasure` advisory lock and the member
+/// privacy advisory lock in one statement, in canonical order (`member_erasure`
+/// before `privacy`, both before any table lock).
+pub async fn hold_erasure_and_member_lock_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0)),
+                pg_advisory_xact_lock(hashtextextended($2, 0))",
+    )
+    .bind(format!("member_erasure:{guild_id}"))
+    .bind(format!("privacy:{guild_id}:{member_id}"))
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// Verify that `gateway_sessions` still vouches for `guard`. Call in a fresh
+/// statement after [`hold_erasure_lock_in`] (or
+/// [`hold_erasure_and_member_lock_in`]) under `READ COMMITTED`.
+pub async fn record_vouches_in(
+    connection: &mut PgConnection,
+    guard: &GatewayRecordGuard,
+) -> Result<bool, sqlx::Error> {
+    match &guard.expected {
+        Some(expected) => {
+            sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM gateway_sessions
+                     WHERE guild_id = $1 AND shard_id % $3 = $2 AND session_id = $4
+                       AND (
+                           verified_checkpoint IS NOT DISTINCT FROM $5
+                           OR (NOT $6 AND (
+                               verified_checkpoint = $4 || ':' || seq::text
+                               OR verified_checkpoint = $4 || ':' || seq::text || ' gap'
+                           ))
+                       )
+                 )",
+            )
+            .bind(&guard.guild_id)
+            .bind(guard.shard_id)
+            .bind(guard.stride)
+            .bind(&expected.session_id)
+            .bind(expected.mark.as_deref())
+            .bind(expected.own)
+            .fetch_one(connection)
+            .await
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT NOT EXISTS (
+                     SELECT 1 FROM gateway_sessions
+                     WHERE guild_id = $1 AND shard_id = $2 AND verified_checkpoint IS NULL
+                 )",
+            )
+            .bind(&guard.guild_id)
+            .bind(guard.shard_id)
+            .fetch_one(connection)
+            .await
+        }
+    }
+}
+
 /// True when the pair holds a guild-scoped suppression row. Anonymous writes
 /// (`member_id = None`) are never suppressed: there is no member to match.
 pub async fn suppressed_in(
@@ -55,6 +171,66 @@ pub async fn suppressed(
     member_id: &str,
 ) -> Result<bool, sqlx::Error> {
     suppressed_in(&mut *pool.acquire().await?, guild_id, member_id).await
+}
+
+/// Order a write with this pair's opt-out and opt-in until the transaction
+/// ends. Take it before any table lock, as the opt-out does.
+pub async fn lock_member_change(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("privacy:{guild_id}:{member_id}"))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Take the pair lock, then report whether activity that began at
+/// `began_at_ms` must not be stored: the member is opted out, or it began
+/// before their last opt-out and would bring deleted data back.
+pub async fn analytics_refused_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+    began_at_ms: i64,
+) -> Result<bool, sqlx::Error> {
+    lock_member_change(connection, guild_id, member_id).await?;
+    // A separate statement, so it sees an opt-out that held the lock.
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
+             OR EXISTS (SELECT FROM privacy_opt_out_audit
+                        WHERE guild_id = $1 AND member_id = $2
+                          AND opted_out_at >= to_timestamp($3::double precision / 1000))",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(began_at_ms)
+    .fetch_one(connection)
+    .await
+}
+
+/// True when a user-deletion request for this `(guild_id, member_id)` completed
+/// at or after `began_at_ms`. Call after taking the writer's table lock under
+/// `READ COMMITTED` so a deletion that committed before the lock is visible.
+pub async fn deleted_since_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+    began_at_ms: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM retention_deletion_requests
+                        WHERE guild_id = $1 AND user_id = $2
+                          AND status = 'completed'
+                          AND completed_at >= to_timestamp($3::double precision / 1000))",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(began_at_ms)
+    .fetch_one(connection)
+    .await
 }
 
 /// True when the event's family is disabled for the guild. Events outside
@@ -126,15 +302,6 @@ pub fn scrubbed_member_join_metadata(metadata: Option<&str>, inviter: &str) -> O
     } else {
         Some(value.to_string())
     }
-}
-
-/// [`category_disabled_in`] over a pool for call sites with no open transaction.
-pub async fn category_disabled(
-    pool: &Pool<Postgres>,
-    guild_id: &str,
-    event_type: &str,
-) -> Result<bool, sqlx::Error> {
-    category_disabled_in(&mut *pool.acquire().await?, guild_id, event_type).await
 }
 
 /// True when a per-user write for this pair must be dropped: the member is

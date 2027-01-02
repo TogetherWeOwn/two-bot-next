@@ -41,7 +41,7 @@ use two_bot_core::{
     scheduled_store::{
         audit_scheduled, count_scheduled, delete_scheduled, get_scheduled, list_scheduled,
         list_scheduled_window, put_scheduled, resolve_scheduled_id as resolve_scheduled_id_store,
-        ScheduledAuditInput, ScheduledWrite, SCHEDULE_LIST_CAP,
+        ScheduledAuditInput, ScheduledMessageRow, ScheduledWrite, SCHEDULE_LIST_CAP,
     },
 };
 use two_bot_discord::ActionExecutor;
@@ -433,22 +433,7 @@ pub(crate) async fn schedule_list(
     match list_scheduled(pool, guild_id).await {
         Ok(mut rows) => {
             rows.sort_by(|a, b| (&a.next_run_at, &a.id).cmp(&(&b.next_run_at, &b.id)));
-            let mut lines: Vec<String> = rows
-                .iter()
-                .map(|row| {
-                    schedule_list_line_localized(
-                        &row.id,
-                        &row.channel_id,
-                        &row.next_run_at,
-                        row.interval_seconds,
-                        row.enabled,
-                        DeliveryHold::from_facts(
-                            row.claim_token.is_some() || row.claimed_at.is_some(),
-                            row.delivery_uncertain,
-                        ),
-                    )
-                })
-                .collect();
+            let mut lines: Vec<String> = rows.iter().map(schedule_row_line).collect();
             if rows.len() as i64 == SCHEDULE_LIST_CAP {
                 let mut count_failure_class: Option<&str> = None;
                 let total_opt = match count_scheduled(pool, guild_id).await {
@@ -465,8 +450,7 @@ pub(crate) async fn schedule_list(
                 {
                     lines.push(overflow);
                 }
-                if matches!(total_opt, Some(total) if total > SCHEDULE_LIST_CAP) {
-                    let total = total_opt.expect("guarded by the known-overflow match above");
+                if let Some(total) = total_opt.filter(|total| *total > SCHEDULE_LIST_CAP) {
                     let first_pages = schedule_list_first_pages(&lines, true);
                     let first_total = first_pages.len() as i64;
                     if page > first_total {
@@ -482,23 +466,8 @@ pub(crate) async fn schedule_list(
                                 hidden.sort_by(|a, b| {
                                     (&a.next_run_at, &a.id).cmp(&(&b.next_run_at, &b.id))
                                 });
-                                let mut hidden_lines: Vec<String> = hidden
-                                    .iter()
-                                    .map(|row| {
-                                        schedule_list_line_localized(
-                                            &row.id,
-                                            &row.channel_id,
-                                            &row.next_run_at,
-                                            row.interval_seconds,
-                                            row.enabled,
-                                            DeliveryHold::from_facts(
-                                                row.claim_token.is_some()
-                                                    || row.claimed_at.is_some(),
-                                                row.delivery_uncertain,
-                                            ),
-                                        )
-                                    })
-                                    .collect();
+                                let mut hidden_lines: Vec<String> =
+                                    hidden.iter().map(schedule_row_line).collect();
                                 let remaining = total - SCHEDULE_LIST_CAP - hidden.len() as i64;
                                 if remaining > 0 {
                                     hidden_lines.push(schedule_list_overflow_line(remaining));
@@ -756,6 +725,34 @@ impl DeliveryHold {
     }
 }
 
+/// A fenced send may already have posted. Its completion fields still
+/// describe the previous run, so they cannot establish a refusal.
+fn schedule_row_line(row: &ScheduledMessageRow) -> String {
+    let mut line = schedule_list_line_localized(
+        &row.id,
+        &row.channel_id,
+        &row.next_run_at,
+        row.interval_seconds,
+        row.enabled,
+        DeliveryHold::from_facts(
+            row.claim_token.is_some() || row.claimed_at.is_some(),
+            row.delivery_uncertain,
+        ),
+    );
+    if let (Some(ran_at), None, false) = (
+        &row.last_run_at,
+        &row.last_message_id,
+        row.delivery_uncertain,
+    ) {
+        line.push_str(&format!(
+            " Discord refused the last run{}, so nothing was posted. Check that the channel \
+             exists and that the bot can post there.",
+            localized_timestamp(ran_at)
+        ));
+    }
+    line
+}
+
 /// Render one list row with the delivery facts the store just read, before
 /// whole-row packing. State precedence is deterministic: delivery-fenced
 /// beats claimed, and both stay visible on disabled or restored rows (the
@@ -878,10 +875,11 @@ async fn audit(
 /// Complete the original ephemeral defer, never issue a second callback.
 async fn finish(executor: &ActionExecutor, interaction: &Interaction, content: impl AsRef<str>) {
     if let Err(err) = executor
-        .edit_interaction_response_with_blocked_retry(
+        .edit_interaction_response(
             interaction.application_id.get(),
             &interaction.token,
             content.as_ref(),
+            two_bot_discord::LanePolicy::Receipt,
         )
         .await
     {

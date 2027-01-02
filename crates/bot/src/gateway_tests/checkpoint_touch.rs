@@ -90,7 +90,6 @@ fn aged(session_id: &str, seq: u64, url: &str, age_ms: i64) -> GatewaySession {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn touch_moves_only_the_same_session_forward() {
     let db = TestDb::new().await;
     let saved = aged(QUIET_SESSION, 42, RESUME_URL, 10 * 60 * 1000);
@@ -159,7 +158,6 @@ fn presence(sequence: u64) -> Value {
 /// refused every production cold RESUME with op 9. The heartbeat ACK after
 /// them commits the cursor through the ordered writer.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_heartbeat_ack_commits_the_cursor_past_skipped_presence_updates() {
     if let Some(report) = std::env::var_os("TWO_GATEWAY_HEARTBEAT_REPORT") {
         measure_heartbeat_replay(std::path::Path::new(&report)).await;
@@ -337,7 +335,6 @@ async fn replay_heartbeat_advances(
 /// A sequence gap means a dispatch never reached the writer: an ACK-only
 /// advance must not move the cursor past it (a restart would skip it).
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
     let db = TestDb::new().await;
     let (go, wait) = tokio::sync::oneshot::channel();
@@ -453,7 +450,6 @@ async fn checkpoint_after_shutdown(frames: Vec<Value>) -> GatewaySession {
 /// by up to a heartbeat when SIGTERM arrived. The drained runner now commits
 /// the newest skipped presence cursor before it exits.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_cooperative_shutdown_commits_the_skipped_presence_cursor() {
     let row = checkpoint_after_shutdown(vec![presence(43), presence(44)]).await;
     assert_eq!(row.session_id, QUIET_SESSION);
@@ -466,7 +462,6 @@ async fn a_cooperative_shutdown_commits_the_skipped_presence_cursor() {
 /// A sequence gap means a dispatch never reached the writer: the shutdown
 /// commit must not move the cursor past it either.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_cooperative_shutdown_never_commits_across_a_sequence_gap() {
     let row = checkpoint_after_shutdown(vec![presence(44)]).await;
     assert_eq!(

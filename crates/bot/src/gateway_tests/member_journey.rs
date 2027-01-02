@@ -133,7 +133,6 @@ const INVITES: &str = r#"SELECT to_jsonb(t) FROM (
 ) t"#;
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn gateway_member_journey_matches_legacy_golden() {
     let db = TestDb::new().await;
     let result = AssertUnwindSafe(member_journey(&db)).catch_unwind().await;

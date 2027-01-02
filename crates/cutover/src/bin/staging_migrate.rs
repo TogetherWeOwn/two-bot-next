@@ -1,7 +1,8 @@
 //! Migration entrypoint with an explicit staging/production target.
 //!
 //! ```text
-//! staging-migrate --target staging|production --plan|--apply|--deletion-status|--absent-servers
+//! staging-migrate --target staging|production --plan|--apply|--deletion-status|
+//!     --community-facts|--absent-servers
 //!   --source-sha <40hex>
 //!   --staging-host <host> --staging-database <db> [--staging-branch-id <branch>]
 //!   (staging only)
@@ -42,7 +43,8 @@
 //!
 //! `--deletion-status` uses the plan binding to print private queue counts; see
 //! `two_bot_cutover::staging_migrate::run_deletion_status`. Never send its
-//! stdout to a log of this public repository.
+//! stdout to a log of this public repository. The same holds for
+//! `--community-facts`, which counts what the first expiry of that table deletes.
 //!
 //! `--absent-servers --application-id <bot id>` uses the same binding, on staging
 //! only. It also needs the bot's DISCORD_TOKEN, the bot's send lane in
@@ -54,8 +56,9 @@
 #![allow(clippy::print_stdout)]
 
 use two_bot_cutover::staging_migrate::{
-    run, run_absent_servers, run_deletion_status, run_release_classification, run_release_inverse,
-    Request, RunError, Target, PLAN_URL_ENV, PROD_PLAN_URL_ENV, PROD_URL_ENV, URL_ENV,
+    run, run_absent_servers, run_community_facts_census, run_deletion_status,
+    run_release_classification, run_release_inverse, Request, RunError, Target, PLAN_URL_ENV,
+    PROD_PLAN_URL_ENV, PROD_URL_ENV, URL_ENV,
 };
 
 fn main() {
@@ -67,6 +70,7 @@ fn real_main() -> i32 {
     let mut apply = None;
     let mut classify = false;
     let mut deletion_status = false;
+    let mut community_facts = false;
     let mut absent_servers = false;
     let mut values = std::collections::HashMap::new();
     let mut it = argv.iter();
@@ -75,6 +79,7 @@ fn real_main() -> i32 {
             "--plan" => apply = Some(false),
             "--apply" => apply = Some(true),
             "--deletion-status" => deletion_status = true,
+            "--community-facts" => community_facts = true,
             "--absent-servers" => absent_servers = true,
             "--classify-interrupted-release" => classify = true,
             "--target"
@@ -103,9 +108,11 @@ fn real_main() -> i32 {
             other => return refused(&format!("unknown argument {other}")),
         }
     }
-    let reading = deletion_status || absent_servers;
-    if reading && (apply.is_some() || classify || deletion_status == absent_servers) {
-        return refused("--deletion-status and --absent-servers each run alone");
+    let readings = [deletion_status, community_facts, absent_servers];
+    let readings = readings.iter().filter(|chosen| **chosen).count();
+    let reading = readings > 0;
+    if reading && (apply.is_some() || classify || readings > 1) {
+        return refused("--deletion-status, --community-facts and --absent-servers each run alone");
     }
     let Some(apply) = apply.or(reading.then_some(false)) else {
         return refused("choose exactly --plan or --apply");
@@ -186,6 +193,9 @@ fn real_main() -> i32 {
     match runtime.block_on(async {
         if deletion_status {
             return run_deletion_status(&req).await;
+        }
+        if community_facts {
+            return run_community_facts_census(&req).await;
         }
         if absent_servers {
             return run_absent_servers(&req, &get("--application-id")).await;

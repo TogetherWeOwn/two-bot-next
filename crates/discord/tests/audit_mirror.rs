@@ -7,9 +7,14 @@
 #[allow(dead_code)]
 mod common;
 
+use std::sync::Arc;
+
 use common::{MockRest, ScriptedResponse};
 use two_bot_core::audit::delivery_nonce;
 use two_bot_core::audit_mirror::{AuditMirror, MirrorError};
+use two_bot_core::send_admission::{
+    AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, TokenKey,
+};
 use two_bot_discord::ActionExecutor;
 
 #[path = "support/audit_history_evidence.rs"]
@@ -88,6 +93,40 @@ async fn post_mirror_classifies_each_discord_failure() {
             | ("uncertain", Err(MirrorError::Uncertain(_))) => {}
             (_, other) => panic!("status {status} produced {other:?}"),
         }
+        mock.shutdown().await;
+    }
+}
+
+/// A send lane that never admits a call.
+#[derive(Debug)]
+struct Refusing(TokenKey, AdmissionError);
+
+impl SendAdmission for Refusing {
+    fn token_key(&self) -> &TokenKey {
+        &self.0
+    }
+
+    fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        Box::pin(async { Err(self.1) })
+    }
+}
+
+/// Such a post never reached Discord, so it may be sent later.
+#[tokio::test]
+async fn a_post_that_the_send_lane_refuses_was_not_sent() {
+    let _ = two_bot_testsupport::rustls_provider().install_default();
+    for refusal in [AdmissionError::Blocked, AdmissionError::Storage] {
+        let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
+        let token = "s5-mirror-token";
+        let lane = Refusing(TokenKey::for_bot_token(token).unwrap(), refusal);
+        let origin = Some(mock.origin());
+        let exec = ActionExecutor::with_admission(token.to_owned(), origin, Arc::new(lane));
+        let outcome = exec
+            .unwrap()
+            .post_mirror(CHANNEL, "x", &delivery_nonce(&mock.origin()))
+            .await;
+        assert_eq!(outcome, Err(MirrorError::Rejected(refusal.to_string())));
+        assert_eq!(mock.requests().len(), 0);
         mock.shutdown().await;
     }
 }

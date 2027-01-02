@@ -143,26 +143,6 @@ pub fn metric_unavailable(dry_run: Option<bool>) -> PreviewMetricLabels {
     }
 }
 
-/// Derive the exemption knob *name* from the persisted exemption class for
-/// redelivery replay (§6). Never consults current config or member roles.
-/// A missing or invalid stored class returns `None`: replay fails closed as
-/// unavailable, never a guessed class or a fresh evaluation.
-#[must_use]
-pub fn replay_exemption_knob(stored_class: &str) -> Option<&'static str> {
-    match stored_class {
-        "exempt_channel" => Some("TWO_AUTOMOD_EXEMPT_CHANNEL_IDS"),
-        "bypass_role" => Some("TWO_AUTOMOD_BYPASS_ROLE_IDS"),
-        _ => None,
-    }
-}
-
-/// Canonical rendering for one committed invocation receipt (millis since epoch). The first reply and every replay
-/// render the stored receipt time through this function.
-#[must_use]
-pub fn format_preview_currency(receipt_ms: u64) -> String {
-    crate::funnel::format_iso_millis(receipt_ms as i64)
-}
-
 /// Fixed mode-consequence sentence: a consequence statement, not a sanction
 /// prediction (§§3.2, 5.2).
 #[must_use]

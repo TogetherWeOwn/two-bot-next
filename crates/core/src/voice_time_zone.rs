@@ -1,5 +1,6 @@
 //! Guild time zone for the voice name time tokens (`@@hour@@`, `@@weekday@@`,
 //! `@@month@@`, `@@daypart@@` and the date and time-of-day conditions).
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //!
 //! `settings.time_zone` accepts `UTC`/`GMT`, a fixed offset (`UTC+3`,
 //! `GMT-5`, `+05:30`, `-0800`) or one of the IANA names listed in this
@@ -19,7 +20,7 @@ enum Rule {
     /// Last Sunday of March to the last Sunday of October, 01:00 UTC.
     Europe,
     /// [`Rule::UnitedStates`] until the 2026-11-01 change, then permanent
-    /// daylight time (British Columbia and Alberta, tzdata 2026c).
+    /// daylight time (British Columbia, Alberta and Manitoba, tzdata 2026f).
     UnitedStatesThenPermanentDaylight,
     /// First Sunday of October 02:00 standard to the first Sunday of April
     /// 03:00 daylight (southern hemisphere).
@@ -35,7 +36,11 @@ const ZONES: &[(&str, i32, Rule)] = &[
     ("America/Detroit", -300, Rule::UnitedStates),
     ("America/Toronto", -300, Rule::UnitedStates),
     ("America/Chicago", -360, Rule::UnitedStates),
-    ("America/Winnipeg", -360, Rule::UnitedStates),
+    (
+        "America/Winnipeg",
+        -360,
+        Rule::UnitedStatesThenPermanentDaylight,
+    ),
     ("America/Denver", -420, Rule::UnitedStates),
     (
         "America/Edmonton",
@@ -115,6 +120,18 @@ pub fn offset_minutes(zone: &str, unix_seconds: i64) -> Option<i32> {
                 0
             },
     )
+}
+
+/// `America/Chicago` offset from UTC in minutes east at `unix_seconds`.
+#[must_use]
+pub fn chicago_offset_minutes(unix_seconds: i64) -> i32 {
+    const STANDARD: i32 = -360;
+    STANDARD
+        + if in_daylight(Rule::UnitedStates, STANDARD, unix_seconds) {
+            60
+        } else {
+            0
+        }
 }
 
 /// Whether `zone` is accepted by [`offset_minutes`].
@@ -287,5 +304,24 @@ mod tests {
             offset_minutes("America/Phoenix", utc(2026, 7, 1, 0, 0)),
             Some(-420)
         );
+    }
+
+    #[test]
+    fn winnipeg_stays_on_daylight_time_from_november_2026() {
+        for (at, winnipeg, chicago) in [
+            (utc(2025, 1, 15, 12, 0), -360, -360),
+            (utc(2026, 3, 8, 7, 59), -360, -360),
+            (utc(2026, 3, 8, 8, 0), -300, -300),
+            (utc(2026, 11, 1, 6, 59), -300, -300),
+            (utc(2026, 11, 1, 7, 0), -300, -360),
+            (utc(2027, 1, 15, 12, 0), -300, -360),
+            (utc(2027, 7, 1, 0, 0), -300, -300),
+            (utc(2027, 12, 1, 0, 0), -300, -360),
+        ] {
+            let offset = |zone| offset_minutes(zone, at);
+            assert_eq!(offset("America/Winnipeg"), Some(winnipeg), "{at}");
+            assert_eq!(offset(" america/winnipeg "), Some(winnipeg), "{at}");
+            assert_eq!(offset("America/Chicago"), Some(chicago), "{at}");
+        }
     }
 }

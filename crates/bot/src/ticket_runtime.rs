@@ -13,6 +13,7 @@ use std::{
 
 use serde_json::Value;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use tokio::{
     sync::{watch, Mutex},
     task::{JoinHandle, JoinSet},
@@ -20,10 +21,13 @@ use tokio::{
 };
 use twilight_model::{application::interaction::Interaction, guild::Permissions};
 use two_bot_core::{funnel::now_millis_for_test, metrics, settings::LiveSettings, tickets::*};
-use two_bot_cutover::tickets::{OpenResult, StoreError, TicketStore};
+use two_bot_cutover::{
+    retention::V12Cutover,
+    tickets::{OpenResult, StoreError, TicketStore},
+};
 use two_bot_discord::{
     executor::{ChannelPresence, TicketChannelRequest, TicketMessage},
-    ActionExecutor, DiscordError,
+    ActionExecutor, DiscordError, LanePolicy,
 };
 
 use crate::interaction_admission::{UserSlot, UserSlots, PER_USER_IN_FLIGHT};
@@ -136,6 +140,10 @@ impl TicketSupervisor {
         let mut this = self;
         let _ = (&mut this.task).await;
         let mut tasks = {
+            #[expect(
+                clippy::expect_used,
+                reason = "ticket task scope critical section performs only infallible task-list updates"
+            )]
             let mut tasks = this.runtime.tasks.lock().expect("ticket task scope");
             std::mem::take(&mut *tasks)
         };
@@ -213,6 +221,10 @@ where
     }
     tickets
         .sort_unstable_by(|a, b| (a.created_at, a.id.as_str()).cmp(&(b.created_at, b.id.as_str())));
+    #[expect(
+        clippy::expect_used,
+        reason = "ticket recovery cursor critical section only reads or updates Option<(i64, String)>"
+    )]
     let after = cursor.lock().expect("ticket recovery cursor").clone();
     if let Some((created_at, id)) = after {
         let behind = tickets
@@ -247,6 +259,10 @@ where
             break;
         }
         {
+            #[expect(
+                clippy::expect_used,
+                reason = "ticket recovery cursor critical section only reads or updates Option<(i64, String)>"
+            )]
             let mut guard = cursor.lock().expect("ticket recovery cursor");
             let key = (ticket.created_at, ticket.id.clone());
             if guard.as_ref().is_none_or(|current| key > *current) {
@@ -421,6 +437,9 @@ pub(crate) struct TicketRuntime {
     /// Boot deployment values for the three destinations and the cooldown; the
     /// live snapshot layers over these on every refresh.
     deployment: HashMap<String, String>,
+    /// When the two-year policy took effect. Only tickets opened from then on
+    /// are told two years.
+    cutover: V12Cutover,
     /// Last effective input, including ops. Suppress repeated parsing/logging
     /// without conflating the guild revision with an effective publication.
     live_vars: TaskMutex<Option<HashMap<String, String>>>,
@@ -507,6 +526,10 @@ impl Failure {
             | Self::TicketNotOpen => ErrorClass::Rest,
         }
     }
+    /// True only if another call has the send lane, so that nothing was sent.
+    fn send_lane_is_taken(&self) -> bool {
+        matches!(self, Self::Rest(error) if error.is_admission_blocked())
+    }
     /// True only for SQL storage failures (pool, connection or query), never
     /// for domain refusals. Warn enrichment skips its decorating store
     /// lookup then, instead of spending a second pool acquisition on a sick
@@ -576,6 +599,10 @@ impl<'a> OpenRetryGuard<'a> {
         if ticket.status != TicketStatus::Open {
             return None;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket open retry critical section performs only infallible map updates"
+        )]
         let mut retries = runtime.open_retries.lock().expect("ticket open retry set");
         let preexisting = retries.contains_key(&ticket.id);
         if !preexisting {
@@ -603,6 +630,10 @@ impl<'a> OpenRetryGuard<'a> {
     /// silent), failure backs the entry off with its reason code.
     fn settle(mut self, result: &Result<()>) {
         self.settled = true;
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket open retry critical section performs only infallible map updates"
+        )]
         let mut retries = self
             .runtime
             .open_retries
@@ -673,6 +704,7 @@ impl TicketRuntime {
             store: TicketStore::new(pool, config.guild_id.clone())?,
             executor,
             config: TaskMutex::new(config),
+            cutover: V12Cutover::from_env(),
             live_vars: TaskMutex::new(None),
             deployment,
             bot_id: AtomicU64::new(0),
@@ -739,6 +771,10 @@ impl TicketRuntime {
     }
 
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket task scope critical section performs only infallible task-list updates"
+        )]
         let mut tasks = self.tasks.lock().expect("ticket task scope");
         if self.stopping.load(Ordering::Acquire) {
             return;
@@ -765,6 +801,10 @@ impl TicketRuntime {
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket task scope critical section performs only infallible task-list updates"
+        )]
         let mut tasks = self.tasks.lock().expect("ticket task scope");
         if self.stopping.load(Ordering::Acquire) {
             return false;
@@ -795,6 +835,10 @@ impl TicketRuntime {
     /// Carries the interaction id only — no member or token labels.
     pub fn record_component_saturation(&self, interaction_id: u64) {
         two_bot_core::metrics::global().ticket_component_drop();
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket saturation log critical section only updates an Instant"
+        )]
         let mut last = self
             .last_component_drop_log
             .lock()
@@ -813,6 +857,10 @@ impl TicketRuntime {
     }
 
     fn stop_tasks(&self) {
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket task scope critical section performs only infallible task-list updates"
+        )]
         let mut tasks = self.tasks.lock().expect("ticket task scope");
         self.stopping.store(true, Ordering::Release);
         tasks.abort_all();
@@ -838,6 +886,10 @@ impl TicketRuntime {
     /// Serialize the read/compare/apply so concurrent refreshes cannot overwrite
     /// a newer config with an earlier read. Malformed values keep the last good.
     pub(crate) fn refresh_config_with(&self, live: Option<&LiveSettings>) {
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket config critical section performs only infallible config refresh"
+        )]
         let current = self.config.lock().expect("ticket config");
         Self::apply_refresh(&self.deployment, &self.live_vars, current, live);
     }
@@ -868,6 +920,10 @@ impl TicketRuntime {
             return;
         };
         let vars = layered_vars(deployment, &current.guild_id, live);
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket effective vars critical section only replaces Option"
+        )]
         let mut previous = live_vars.lock().expect("ticket effective vars");
         if previous.as_ref() == Some(&vars) {
             return;
@@ -894,13 +950,23 @@ impl TicketRuntime {
     /// published ops layer as well as guild rows.
     fn live_config(&self) -> TicketConfig {
         self.refresh_config_with(crate::settings_jobs::live().as_ref());
-        self.config.lock().expect("ticket config").clone()
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket config critical section only clones TicketConfig"
+        )]
+        let config = self.config.lock().expect("ticket config").clone();
+        config
     }
 
     /// Destinations for tests without a poller.
     #[cfg(test)]
     pub(crate) fn config_for_test(&self) -> TicketConfig {
-        self.config.lock().expect("ticket config").clone()
+        #[expect(
+            clippy::expect_used,
+            reason = "ticket config critical section only clones TicketConfig"
+        )]
+        let config = self.config.lock().expect("ticket config").clone();
+        config
     }
 
     fn bot_id(&self) -> Result<String> {
@@ -1016,10 +1082,9 @@ impl TicketRuntime {
                     },
                     TicketAction::Close => {
                         let prior = ticket.status.as_str();
-                        let (truncated, captured_at) = self.close(&ticket).await?;
+                        let (truncated, notice) = self.close(&ticket).await?;
                         emit_lifecycle("close", "closed", &ticket.id, prior, "staff_close");
-                        let period =
-                            two_bot_cutover::tickets::transcript_retention_label(captured_at);
+                        let period = notice.period();
                         Ok(if truncated {
                             format!("Ticket closed; transcript was truncated, saved for up to {period}.")
                         } else {
@@ -1037,7 +1102,7 @@ impl TicketRuntime {
         let bot_id = self.bot_id()?;
         let category = self
             .executor
-            .fetch_ticket_channel(&config.category_id)
+            .fetch_ticket_channel(&config.category_id, LanePolicy::TicketOpen)
             .await?;
         match category {
             ChannelPresence::Present(doc) => self.validate_channel(&doc, &config.category_id, 4)?,
@@ -1084,22 +1149,31 @@ impl TicketRuntime {
             }
             OpenResult::Refused(OpenDecision::Reserve) => return Err(Failure::InvalidEvidence),
         };
-        let channel = match self
+        let notice = match self.cutover.active_at(OffsetDateTime::now_utc()) {
+            Some(_) => TranscriptNotice::TwoYears,
+            None => TranscriptNotice::NinetyDays,
+        };
+        self.store.choose_notice(&ticket.id, notice).await?;
+        let request = TicketChannelRequest {
+            guild_id: &config.guild_id,
+            category_id: &config.category_id,
+            staff_role_id: &config.staff_role_id,
+            bot_id: &bot_id,
+            opener_id: opener,
+            username,
+            reservation_id: &ticket.id,
+        };
+        let created = self
             .executor
-            .create_ticket_channel(&TicketChannelRequest {
-                guild_id: &config.guild_id,
-                category_id: &config.category_id,
-                staff_role_id: &config.staff_role_id,
-                bot_id: &bot_id,
-                opener_id: opener,
-                username,
-                reservation_id: &ticket.id,
-            })
+            .create_ticket_channel(&request, LanePolicy::TicketOpen)
             .await
-        {
+            .map_err(Failure::from);
+        let channel = match created {
             Ok(channel) => channel,
             Err(error) => {
-                if error.is_safe_pre_mutation() {
+                let refused =
+                    matches!(&error, Failure::Rest(error) if error.is_safe_pre_mutation());
+                if refused || error.send_lane_is_taken() {
                     let prior = ticket.status.as_str();
                     if self.store.abandon_creating(&ticket.id).await? {
                         emit_lifecycle(
@@ -1119,21 +1193,20 @@ impl TicketRuntime {
                         );
                     }
                 }
-                return Err(error.into());
+                return Err(error);
             }
         };
-        self.store.record_channel(&ticket.id, &channel).await?;
-        self.store.activate(&ticket.id, &channel).await?;
+        let ticket = self.store.start_notice(&ticket.id, &channel).await?;
         if let Err(error) = self
-            .executor
-            .post_ticket_message(&channel, TicketMessage::Controls { opener_id: opener })
+            .post_notice(&ticket, &channel, LanePolicy::TicketOpen)
             .await
         {
             self.store
                 .queue_open_rollback(&ticket.id, now_millis_for_test())
                 .await?;
-            self.cleanup(&ticket.id, &channel).await?;
-            return Err(error.into());
+            self.cleanup(&ticket.id, &channel, LanePolicy::ticket_undo())
+                .await?;
+            return Err(error);
         }
         Ok(format!("Your ticket is ready: <#{channel}>."))
     }
@@ -1144,7 +1217,11 @@ impl TicketRuntime {
     async fn post_claim_marker(&self, channel: &str, staff_id: &str) {
         if self
             .executor
-            .post_ticket_message(channel, TicketMessage::Claimed { staff_id })
+            .post_ticket_message(
+                channel,
+                TicketMessage::Claimed { staff_id },
+                LanePolicy::FailFast,
+            )
             .await
             .is_err()
         {
@@ -1166,9 +1243,27 @@ impl TicketRuntime {
         }
     }
 
+    /// Post the controls with the ticket's own terms and keep Discord's receipt.
+    /// The first receipt opens a ticket that is still being created.
+    async fn post_notice(&self, ticket: &Ticket, channel: &str, policy: LanePolicy) -> Result<()> {
+        let receipt = self
+            .executor
+            .post_ticket_message(
+                channel,
+                TicketMessage::Controls {
+                    opener_id: &ticket.opener_id,
+                    notice: ticket.terms(),
+                },
+                policy,
+            )
+            .await?;
+        self.store.confirm_notice(&ticket.id, &receipt).await?;
+        Ok(())
+    }
+
     /// Runs the full close workflow and returns the transcript truncation
-    /// flag and capture timestamp for the member-visible reply.
-    async fn close(&self, ticket: &Ticket) -> Result<(bool, i64)> {
+    /// flag and the promised period for the member-visible reply.
+    async fn close(&self, ticket: &Ticket) -> Result<(bool, TranscriptNotice)> {
         {
             let mut probe = ticket.clone();
             probe
@@ -1188,6 +1283,7 @@ impl TicketRuntime {
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingHistoryAccess)))?;
         member_overwrite(&doc, &ticket.opener_id)
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingOpenerAccess)))?;
+        let notice = ticket.promised().ok_or(Failure::InvalidEvidence)?;
         let ticket = self
             .store
             .begin_close(&ticket.id, now_millis_for_test())
@@ -1200,16 +1296,20 @@ impl TicketRuntime {
         self.set_writes(&doc, channel, &ticket.opener_id, false)
             .await?;
         let (snapshot, truncated) = self.capture_history(channel).await?;
-        let transcript = self
-            .store
+        self.store
             .save_transcript(&ticket.id, started_at, now_millis_for_test(), snapshot)
             .await?;
-        self.cleanup(&ticket.id, channel).await?;
-        Ok((truncated, transcript.created_at))
+        self.cleanup(&ticket.id, channel, LanePolicy::FailFast)
+            .await?;
+        Ok((truncated, notice))
     }
 
     async fn channel_document(&self, channel: &str) -> Result<Value> {
-        match self.executor.fetch_ticket_channel(channel).await? {
+        match self
+            .executor
+            .fetch_ticket_channel(channel, LanePolicy::FailFast)
+            .await?
+        {
             ChannelPresence::Present(doc) => {
                 self.validate_channel(&doc, channel, 0)?;
                 Ok(doc)
@@ -1258,15 +1358,31 @@ impl TicketRuntime {
     /// A listing or recorded id only selects a candidate. Fetch and prove it
     /// before recording it or advancing rollback state; never launder listing
     /// evidence into authority to delete a different/private-unproven channel.
+    ///
+    /// An unanswered notice may have arrived. Only a channel that never held a
+    /// message proves otherwise. Any other channel gets the same notice again.
     async fn rollback_creating(
         &self,
         ticket: &Ticket,
         channel: &str,
         config: &TicketConfig,
     ) -> Result<()> {
-        let present = match self.executor.fetch_ticket_channel(channel).await? {
+        let present = match self
+            .executor
+            .fetch_ticket_channel(channel, LanePolicy::FailFast)
+            .await?
+        {
             ChannelPresence::Present(doc) => {
                 self.verify_creation_channel(&doc, ticket, channel, config)?;
+                let unanswered = ticket
+                    .notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.delivery == NoticeDelivery::Unknown);
+                if unanswered && doc.get("last_message_id") != Some(&Value::Null) {
+                    return self
+                        .post_notice(ticket, channel, LanePolicy::FailFast)
+                        .await;
+                }
                 true
             }
             ChannelPresence::Absent => false,
@@ -1280,7 +1396,9 @@ impl TicketRuntime {
             .queue_open_rollback(&ticket.id, now_millis_for_test())
             .await?;
         if present {
-            self.executor.delete_ticket_channel(channel).await?;
+            self.executor
+                .delete_ticket_channel(channel, LanePolicy::FailFast)
+                .await?;
         }
         self.store
             .finish_cleanup(&ticket.id, now_millis_for_test())
@@ -1372,20 +1490,20 @@ impl TicketRuntime {
         Ok(capture.finish())
     }
 
-    async fn cleanup(&self, id: &str, channel: &str) -> Result<()> {
+    async fn cleanup(&self, id: &str, channel: &str, policy: LanePolicy) -> Result<()> {
         let ticket = self.store.get(id).await?.ok_or(Failure::InvalidEvidence)?;
         if ticket.status != TicketStatus::CleanupPending
             || ticket.channel_id.as_deref() != Some(channel)
         {
             return Err(Failure::InvalidEvidence);
         }
-        match self.executor.fetch_ticket_channel(channel).await? {
+        match self.executor.fetch_ticket_channel(channel, policy).await? {
             ChannelPresence::Present(doc) => {
                 self.validate_channel(&doc, channel, 0)?;
                 if ticket.closing_started_at.is_none() {
                     self.verify_creation_channel(&doc, &ticket, channel, &self.live_config())?;
                 }
-                self.executor.delete_ticket_channel(channel).await?;
+                self.executor.delete_ticket_channel(channel, policy).await?;
             }
             ChannelPresence::Absent => {}
         }
@@ -1440,6 +1558,10 @@ impl TicketRuntime {
     /// stay zero-work here exactly as in the forward scan.
     async fn retry_open_rows(&self, rows_deadline: Instant) -> Option<ErrorClass> {
         let due: Vec<String> = {
+            #[expect(
+                clippy::expect_used,
+                reason = "ticket open retry critical section performs only infallible map updates"
+            )]
             let retries = self.open_retries.lock().expect("ticket open retry set");
             let now = Instant::now();
             let mut due: Vec<(&String, &OpenRetryEntry)> = retries
@@ -1538,10 +1660,14 @@ impl TicketRuntime {
     /// (`status_changed`) or it is gone (`missing_row`). Exactly one line per
     /// shed entry; the row's forward handling (if any) is unaffected.
     fn shed_open_retry(&self, ticket_id: &str, reason: &'static str) {
-        self.open_retries
-            .lock()
-            .expect("ticket open retry set")
-            .remove(ticket_id);
+        {
+            #[expect(
+                clippy::expect_used,
+                reason = "ticket open retry critical section only removes a key"
+            )]
+            let mut retries = self.open_retries.lock().expect("ticket open retry set");
+            retries.remove(ticket_id);
+        }
         tracing::info!(
             ticket_id = %ticket_id,
             retryable = false,
@@ -1643,7 +1769,8 @@ impl TicketRuntime {
                 self.rollback_creating(ticket, &channel_id, &config).await?;
             }
             RecoveryAction::RetryCleanup { channel_id } => {
-                self.cleanup(&ticket.id, &channel_id).await?
+                self.cleanup(&ticket.id, &channel_id, LanePolicy::FailFast)
+                    .await?
             }
             RecoveryAction::RecoverSavedClose { started_at } => {
                 let ticket = self
@@ -1656,13 +1783,18 @@ impl TicketRuntime {
                         .channel_id
                         .as_deref()
                         .ok_or(Failure::InvalidEvidence)?,
+                    LanePolicy::FailFast,
                 )
                 .await?;
             }
             RecoveryAction::RestoreOpenerThenReopen {
                 channel_id,
                 started_at,
-            } => match self.executor.fetch_ticket_channel(&channel_id).await? {
+            } => match self
+                .executor
+                .fetch_ticket_channel(&channel_id, LanePolicy::FailFast)
+                .await?
+            {
                 ChannelPresence::Absent => {
                     self.store
                         .abandon_unsaved_close(&ticket.id, started_at, now_millis_for_test())
@@ -1683,7 +1815,11 @@ impl TicketRuntime {
 
     async fn ensure_controls(&self, ticket: &Ticket, channel: &str) -> Result<()> {
         let config = self.live_config();
-        let doc = match self.executor.fetch_ticket_channel(channel).await? {
+        let doc = match self
+            .executor
+            .fetch_ticket_channel(channel, LanePolicy::FailFast)
+            .await?
+        {
             ChannelPresence::Present(doc) => {
                 self.validate_channel(&doc, channel, 0)?;
                 doc
@@ -1722,15 +1858,8 @@ impl TicketRuntime {
         if isolated > 0 {
             return Err(Failure::InvalidEvidence);
         }
-        self.executor
-            .post_ticket_message(
-                channel,
-                TicketMessage::Controls {
-                    opener_id: &ticket.opener_id,
-                },
-            )
-            .await?;
-        Ok(())
+        self.post_notice(ticket, channel, LanePolicy::FailFast)
+            .await
     }
 
     async fn ensure_panel(&self) -> Result<()> {
@@ -1753,7 +1882,11 @@ impl TicketRuntime {
                 return Err(Failure::InvalidEvidence);
             }
             self.executor
-                .post_ticket_message(&config.panel_channel_id, TicketMessage::Panel)
+                .post_ticket_message(
+                    &config.panel_channel_id,
+                    TicketMessage::Panel,
+                    LanePolicy::FailFast,
+                )
                 .await?;
         }
         Ok(())
@@ -1966,3 +2099,11 @@ mod capture_cap_acceptance_tests;
 #[cfg(test)]
 #[path = "ticket_open_explanation_acceptance_tests.rs"]
 mod open_explanation_acceptance_tests;
+
+#[cfg(test)]
+#[path = "ticket_notice_tests.rs"]
+mod notice_tests;
+
+#[cfg(test)]
+#[path = "ticket_lane_tests.rs"]
+mod lane_tests;

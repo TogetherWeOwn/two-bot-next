@@ -9,6 +9,8 @@ export interface RuleDef {
   summary: string;
   runbook: string;
   severity?: "ticket";
+  /** An event that already happened. The next sample must not call it resolved. */
+  event?: true;
 }
 
 export const JOB_INTERVAL_SECONDS: Record<string, number> = {
@@ -27,6 +29,8 @@ export const TICKER_STALE_JOBS: readonly string[] = ["scheduled_messages", "sett
 export const UNKNOWN_JOB_STALE_SECONDS = 7200;
 export const UNKNOWN_STALE_EXCLUDED: readonly string[] = ["session_checkpoint"];
 export const FAILURE_THRESHOLD = 3;
+/** Jobs whose first failure alerts. A retention alert that waits is a review that has not begun. */
+const EAGER_JOBS: readonly string[] = ["retention_alerts"];
 export const JOB_ERROR_CLASSES = [
   "database",
   "rest",
@@ -103,7 +107,9 @@ export const HANDLER_SATURATED_MIN_SLOW = 2;
 export const HANDLER_SATURATED_SHARE = 0.01;
 export const HANDLER_SATURATED_SAMPLES = 3;
 export const VOICE_HEAT_JOB = "voice_heat";
-export const JOB_RUNS_JOBS: readonly string[] = ["invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events", "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages", "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", VOICE_HEAT_JOB, "retention", "event_social", "giveaway_countdown", "giveaway_draw", "other"];
+/** An older container does not report these, so a scrape without them is valid. */
+export const OPTIONAL_JOBS: readonly string[] = [VOICE_HEAT_JOB, "retention_alerts", "member_count", "retention_unqueued"];
+export const JOB_RUNS_JOBS: readonly string[] = ["invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events", "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages", "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", VOICE_HEAT_JOB, "retention", "event_social", "retention_alerts", "member_count", "retention_unqueued", "giveaway_countdown", "giveaway_draw", "other"];
 export const JOB_RUNS_OUTCOMES: readonly string[] = ["success", "failure"];
 export const JOB_FAILURE_SHARE_RATIO = 0.1;
 export const JOB_FAILURE_SHARE_MIN_RUNS = 10;
@@ -118,7 +124,7 @@ export const VOICE_REST_STUCK_SAMPLES = 3;
 
 export const RULES: readonly RuleDef[] = [
   { id: "job_stale", summary: `scheduled job has no success for more than ${STALE_INTERVALS} intervals`, runbook: "runbook.md#alert-job-stale" },
-  { id: "job_consecutive_failures", summary: `scheduled job failed ${FAILURE_THRESHOLD}+ times in a row`, runbook: "runbook.md#alert-job-failures" },
+  { id: "job_consecutive_failures", summary: `scheduled job failed ${FAILURE_THRESHOLD}+ times in a row, or once if it delivers retention alerts`, runbook: "runbook.md#alert-job-failures" },
   { id: "rest_429_rate", summary: `Discord REST 429s exceed ${REST_429_RATIO * 100}% of requests`, runbook: "runbook.md#alert-rest-429" },
   { id: "rest_5xx_rate", summary: `Discord REST 5xx responses exceed ${REST_5XX_RATIO * 100}% of requests`, runbook: "runbook.md#alert-rest-5xx" },
   { id: "db_pool_saturated", summary: `database pool exhausted for ${POOL_SATURATED_SAMPLES} consecutive samples`, runbook: "runbook.md#alert-db-pool" },
@@ -171,6 +177,14 @@ export const RULES: readonly RuleDef[] = [
   { id: "voice_rest_stuck", summary: `voice REST attempt in flight past ${VOICE_REST_STUCK_SECONDS} s for ${VOICE_REST_STUCK_SAMPLES} consecutive samples`, runbook: "runbook.md#alert-voice-rest-stuck", severity: "ticket" },
   { id: "voice_global_backoff_capped", summary: `voice global-backoff caps increased between samples`, runbook: "runbook.md#alert-voice-global-backoff-capped", severity: "ticket" },
   { id: "gateway_drain_skips", summary: `gateway auxiliary drains skipped for schema gaps increased between samples`, runbook: "runbook.md#alert-gateway-drain-skips", severity: "ticket" },
+  { id: "retention_purge_unconfirmed", summary: `server purge held because the bot may be in the server`, runbook: "runbook.md#alert-retention-purge-unconfirmed" },
+  { id: "retention_purge_overdue", summary: `server purge past its 72 h deadline`, runbook: "runbook.md#alert-retention-purge-overdue" },
+  { id: "retention_deletion_overdue", summary: `member deletion request past its 72 h deadline`, runbook: "runbook.md#alert-retention-deletion-overdue" },
+  { id: "retention_deletion_missed", summary: `member deletion missed its 72 h deadline or may have, review each ID`, runbook: "runbook.md#alert-retention-deletion-missed", event: true },
+  { id: "retention_deletion_reviews_unread", summary: `list of missed member deletions unread for ${FAILURE_THRESHOLD} turns`, runbook: "runbook.md#alert-retention-deletion-reviews-unread" },
+  { id: "configured_guild_absent", summary: `bot is connected but not in its configured server`, runbook: "runbook.md#alert-configured-guild-absent" },
+  { id: "retention_alert_unrecorded", summary: `retention run could not store its alert`, runbook: "runbook.md#alert-retention-alert-unrecorded" },
+  { id: "retention_unqueued_servers", summary: `data of a server that the bot is not in, and no purge queued; the 72 h may be over`, runbook: "runbook.md#alert-retention-unqueued-servers" },
 ];
 
 export const RUNBOOK_BASE_URL = "https://github.com/TogetherWeOwn/two-bot-next/blob/main/docs/";
@@ -209,6 +223,9 @@ export interface MetricsAlertState {
   dbErrors: number;
   sendBlocked: number;
   sendBlockedStreak: number;
+  sendAdmitted?: number | undefined;
+  sendReadRecovered?: number | undefined;
+  sendReadRecoveredSeen?: boolean | undefined;
   breakerOpenStreak?: number;
   restRefusalInvalid?: number;
   restRefusalRejected?: number;
@@ -255,6 +272,8 @@ export interface MetricsAlertState {
   reconcileSeen?: boolean;
   retentionReplayNeeded?: number;
   retentionReplayNeededSeen?: boolean;
+  retentionPassedAt?: number | undefined;
+  retentionDeletionsMissed?: number | undefined;
   gatewayDrainSkips?: number;
   gatewayDrainSkipsSeen?: boolean;
   voiceDispatchTimeouts?: number;
@@ -647,7 +666,8 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     }
   }
   for (const s of gauge("two_bot_job_consecutive_failures")) {
-    if (s.value >= FAILURE_THRESHOLD) firing.push(`job_consecutive_failures:${s.labels["job"] ?? "other"}`);
+    const job = s.labels["job"] ?? "other";
+    if (s.value >= (EAGER_JOBS.includes(job) ? 1 : FAILURE_THRESHOLD)) firing.push(`job_consecutive_failures:${job}`);
   }
   const activeJobErrorClasses = new Map<string, string[]>();
   for (const s of gauge("two_bot_job_last_error_class")) {
@@ -670,17 +690,23 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
       firing.push(`ticker_stale:${job}`);
     }
   }
+  // The bot forgets its last pass when it restarts, so one that never gets through a
+  // pass would look fine. Deletions must not stop unseen.
+  let retentionPassedAt = prev.retentionPassedAt;
   for (const s of gauge("two_bot_job_last_success_timestamp_seconds")) {
     const job = s.labels["job"] ?? "";
+    let passedAt = s.value;
+    if (job === "retention") passedAt = retentionPassedAt = passedAt > 0 ? passedAt : retentionPassedAt ?? nowSeconds;
     if (job !== "" && JOB_INTERVAL_SECONDS[job] === undefined && !TICKER_STALE_JOBS.includes(job)
       && !UNKNOWN_STALE_EXCLUDED.includes(job)
-      && s.value > 0 && nowSeconds - s.value > UNKNOWN_JOB_STALE_SECONDS) {
+      && passedAt > 0 && nowSeconds - passedAt > UNKNOWN_JOB_STALE_SECONDS) {
       firing.push(`job_unknown_stale:${job}`);
     }
   }
 
-  if (!samples.some((s) => s.name === "two_bot_job_consecutive_failures" && s.labels.job === VOICE_HEAT_JOB)) {
-    firing.push(...prev.firing.filter((key) => key === `job_consecutive_failures:${VOICE_HEAT_JOB}` || key === `job_unknown_stale:${VOICE_HEAT_JOB}`));
+  for (const job of OPTIONAL_JOBS) {
+    if (samples.some((s) => s.name === "two_bot_job_consecutive_failures" && s.labels.job === job)) continue;
+    firing.push(...prev.firing.filter((key) => key === `job_consecutive_failures:${job}` || key === `job_unknown_stale:${job}`));
   }
 
   const haltRows = gauge("two_bot_audit_delivery_halt");
@@ -780,12 +806,42 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
   if (!dbReset && dbErrors - prevDbErrors >= DB_ERROR_MIN_ERRORS) firing.push("db_errors");
 
   let sendBlocked = 0;
+  let sendAdmitted = 0;
+  let sendAdmittedPresent = false;
   for (const s of gauge("two_bot_send_admissions_total")) {
     if (s.labels["outcome"] === "blocked") sendBlocked += s.value;
+    else if (s.labels["outcome"] === "admitted") {
+      sendAdmitted += s.value;
+      sendAdmittedPresent = true;
+    }
   }
+  const readRecovered = exactSeries(gauge("two_bot_send_admission_read_waits_recovered_total"), {});
   const prevSendBlocked = prev.sendBlocked ?? 0;
-  const sendReset = sendBlocked < prevSendBlocked;
-  const sendBlockedStreak = sendReset || sendBlocked === prevSendBlocked ? 0 : (prev.sendBlockedStreak ?? 0) + 1;
+  const prevSendAdmitted = prev.sendAdmitted ?? 0;
+  const prevSendAdmittedSeen = prev.sendAdmitted !== undefined;
+  const prevSendReadRecovered = prev.sendReadRecovered ?? 0;
+  const prevSendReadRecoveredSeen = prev.sendReadRecoveredSeen ?? false;
+  const sendReset = sendBlocked < prevSendBlocked
+    || (sendAdmittedPresent && prevSendAdmittedSeen && sendAdmitted < prevSendAdmitted)
+    || (readRecovered !== undefined && prevSendReadRecoveredSeen && readRecovered < prevSendReadRecovered);
+  let sendBlockedStreak: number;
+  if (sendReset) {
+    sendBlockedStreak = 0;
+  } else {
+    const blockedDelta = sendBlocked - prevSendBlocked;
+    const admittedDelta = sendAdmittedPresent && prevSendAdmittedSeen
+      ? sendAdmitted - prevSendAdmitted
+      : 0;
+    const recoveredDelta = readRecovered !== undefined && prevSendReadRecoveredSeen
+      ? readRecovered - prevSendReadRecovered
+      : 0;
+    const unrecoveredBlocked = Math.max(0, blockedDelta - recoveredDelta);
+    const laneStalled = blockedDelta > 0 && admittedDelta === 0;
+    sendBlockedStreak = laneStalled || unrecoveredBlocked > 0 ? (prev.sendBlockedStreak ?? 0) + 1 : 0;
+  }
+  const nextSendAdmitted = sendAdmittedPresent ? sendAdmitted : prev.sendAdmitted;
+  const nextSendReadRecovered = readRecovered !== undefined ? readRecovered : 0;
+  const nextSendReadRecoveredSeen = readRecovered !== undefined;
   if (sendBlockedStreak >= SEND_BLOCKED_SAMPLES) firing.push("send_admission_blocked");
 
   const wasPrefixVerdictFiring = prev.firing.includes("prefix_trigger_verdict_refusals");
@@ -1234,6 +1290,21 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     if (retentionSeen && retentionNow > prevRetention) firing.push(RETENTION_REPLAY_RULE);
   }
 
+  for (const [rule, rows] of [
+    ["retention_purge_unconfirmed", gauge("two_bot_retention_guild_purges_unconfirmed")],
+    ["retention_purge_overdue", gauge("two_bot_retention_guild_purges_overdue")],
+    ["retention_deletion_overdue", gauge("two_bot_retention_deletions_overdue")],
+    ["retention_alert_unrecorded", gauge("two_bot_retention_alert_unrecorded")],
+    ["retention_unqueued_servers", gauge("two_bot_retention_unqueued_servers")],
+    ["configured_guild_absent", gauge("two_bot_configured_guild_absent")],
+  ] as const) {
+    const count = exactSeries(rows, {});
+    if (count === undefined ? prev.firing.includes(rule) : count > 0) firing.push(rule);
+  }
+
+  // deletion-reviews.ts alerts for each of them. A total hides a restore that swaps two.
+  const retentionDeletionsMissed = exactSeries(gauge("two_bot_retention_deletions_missed"), {}) ?? prev.retentionDeletionsMissed;
+
   const drainSkipsNow = exactSeries(gauge("two_bot_gateway_drain_skips_total"), {});
   const prevDrainSkips = prev.gatewayDrainSkips ?? 0;
   const drainSkipsSeen = prev.gatewayDrainSkipsSeen ?? false;
@@ -1433,7 +1504,7 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
   const jobRunsNow: Record<string, { failure: number; total: number }> | undefined = (() => {
     const acc: Record<string, { failure: number; total: number }> = Object.create(null);
     for (const job of JOB_RUNS_JOBS) {
-      if (job === VOICE_HEAT_JOB && !jobRunsRows.some((row) => row.labels.job === job)) continue;
+      if (OPTIONAL_JOBS.includes(job) && !jobRunsRows.some((row) => row.labels.job === job)) continue;
       const success = exactSeries(jobRunsRows, { job, outcome: "success" });
       const failure = exactSeries(jobRunsRows, { job, outcome: "failure" });
       if (success === undefined || failure === undefined || !Number.isSafeInteger(success + failure)) return undefined;
@@ -1656,7 +1727,7 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     if (backoffCappedSeen && backoffCappedNow > prevBackoffCapped) firing.push(BACKOFF_CAPPED_RULE);
   }
 
-  return { firing, state: { firing, jobErrorClasses, rest429, rest5xx, restTotal, poolStreak, dbErrors, sendBlocked, sendBlockedStreak, prefixVerdictRefused: nextPrefixVerdict, prefixVerdictStreak: nextPrefixVerdictStreak, prefixVerdictSeen: nextPrefixVerdictSeen, breakerOpenStreak, restRefusalInvalid, restRefusalRejected, restRefusalSeen, restPendingStuckStreak, voiceOps, voiceFailures, voiceDeadLetters, voiceOrphans, voiceVoteKickFailures: voiceVoteKickFailures ?? prevVoiceVoteKickFailures, voiceVoteKickFailuresSeen: voiceVoteKickFailures !== undefined ? true : prevVoteKickSeen, voiceVoteKickFiring, gatewayMissed, gatewayMissedSeen: true, voiceLiveSelfHeal, voiceLiveSelfHealSeen, checkpointFailures, checkpointFailuresSeen: true, receiverRefusals, receiverRefusalsSeen: true, receiverRefusalStreaks, ...unpaired.fields, gatewayNotReadySeen, gatewayNotReadyStreak, dispatchDrops, dispatchDropStreaks, communityFactsDrainFailures, communityFactsDrainStreak, auditHaltStreak, eventStoreLagStreak, reconcileHealthy, reconcilePending, reconcileFailed, reconcileSeen, retentionReplayNeeded, retentionReplayNeededSeen, gatewayDrainSkips, gatewayDrainSkipsSeen, voiceDispatchTimeouts, voiceDispatchTimeoutsSeen, voiceWatchdogStucks, voiceWatchdogStucksSeen, voiceHaltRecoveries, voiceHaltRecoveriesSeen, restBreakerOpens, restBreakerOpensSeen, restGlobalPauses, restGlobalPausesSeen, feedFetchErrors, feedFetchErrorsSeen, eventsubReceiveGapStreak, reconcilePriorFailed, reconcilePriorFailedPassHealthy, reconcilePriorFailedPassPending, reconcilePriorFailedPassFailed, reconcilePriorFailedSeen, automodSanctionRefused, automodSanctionRefusedSeen, moderationEnforcementFailures, moderationEnforcementFailuresSeen, voiceRestStuckStreak, voiceBackoffCapped, voiceBackoffCappedSeen, joinBurn: joinBurn.ring, eventsubPosts, eventsubPostsSeen, errorBudgetBurn: errorBudgetBurn.ring, eventsubTampered, eventsubTamperedSeen, eventsubTamperedStreak, gatewayLatencyLast, gatewayLatencyDeadStreak, gatewayLatencySeen, gatewayReconnects, gatewayReconnectsSeen, gatewayReconnectStreak, handlerBuckets, handlerStreak, jobShareBase, jobShareSeen }, joinHeld: joinBurn.held, joinSlowCovered: joinBurn.slowCovered, voiceLiveNotReadyEvidence };
+  return { firing, state: { firing, jobErrorClasses, rest429, rest5xx, restTotal, poolStreak, dbErrors, sendBlocked, sendBlockedStreak, sendAdmitted: nextSendAdmitted, sendReadRecovered: nextSendReadRecovered, sendReadRecoveredSeen: nextSendReadRecoveredSeen, prefixVerdictRefused: nextPrefixVerdict, prefixVerdictStreak: nextPrefixVerdictStreak, prefixVerdictSeen: nextPrefixVerdictSeen, breakerOpenStreak, restRefusalInvalid, restRefusalRejected, restRefusalSeen, restPendingStuckStreak, voiceOps, voiceFailures, voiceDeadLetters, voiceOrphans, voiceVoteKickFailures: voiceVoteKickFailures ?? prevVoiceVoteKickFailures, voiceVoteKickFailuresSeen: voiceVoteKickFailures !== undefined ? true : prevVoteKickSeen, voiceVoteKickFiring, gatewayMissed, gatewayMissedSeen: true, voiceLiveSelfHeal, voiceLiveSelfHealSeen, checkpointFailures, checkpointFailuresSeen: true, receiverRefusals, receiverRefusalsSeen: true, receiverRefusalStreaks, ...unpaired.fields, gatewayNotReadySeen, gatewayNotReadyStreak, dispatchDrops, dispatchDropStreaks, communityFactsDrainFailures, communityFactsDrainStreak, auditHaltStreak, eventStoreLagStreak, reconcileHealthy, reconcilePending, reconcileFailed, reconcileSeen, retentionReplayNeeded, retentionReplayNeededSeen, retentionPassedAt, retentionDeletionsMissed, gatewayDrainSkips, gatewayDrainSkipsSeen, voiceDispatchTimeouts, voiceDispatchTimeoutsSeen, voiceWatchdogStucks, voiceWatchdogStucksSeen, voiceHaltRecoveries, voiceHaltRecoveriesSeen, restBreakerOpens, restBreakerOpensSeen, restGlobalPauses, restGlobalPausesSeen, feedFetchErrors, feedFetchErrorsSeen, eventsubReceiveGapStreak, reconcilePriorFailed, reconcilePriorFailedPassHealthy, reconcilePriorFailedPassPending, reconcilePriorFailedPassFailed, reconcilePriorFailedSeen, automodSanctionRefused, automodSanctionRefusedSeen, moderationEnforcementFailures, moderationEnforcementFailuresSeen, voiceRestStuckStreak, voiceBackoffCapped, voiceBackoffCappedSeen, joinBurn: joinBurn.ring, eventsubPosts, eventsubPostsSeen, errorBudgetBurn: errorBudgetBurn.ring, eventsubTampered, eventsubTamperedSeen, eventsubTamperedStreak, gatewayLatencyLast, gatewayLatencyDeadStreak, gatewayLatencySeen, gatewayReconnects, gatewayReconnectsSeen, gatewayReconnectStreak, handlerBuckets, handlerStreak, jobShareBase, jobShareSeen }, joinHeld: joinBurn.held, joinSlowCovered: joinBurn.slowCovered, voiceLiveNotReadyEvidence };
 }
 
 export function ruleFor(key: string): RuleDef | undefined {
@@ -1690,15 +1761,17 @@ export function transitionMessages(
 ): string[] {
   const out: string[] = [];
   const suffix = alertContextSuffix(context);
+  const unverified = after.includes("retention_purge_unconfirmed");
   for (const key of after.filter((k) => !before.includes(k))) {
     const rule = ruleFor(key);
     const runbook = rule ? runbookUrl(rule) : `${RUNBOOK_BASE_URL}runbook.md`;
     const errorClass = jobErrorClassForAlert(key, afterJobErrorClasses);
-    const classSuffix = errorClass ? ` (last error class: ${errorClass})` : "";
+    const classSuffix = errorClass ? ` (last error class: ${errorClass})`
+      : unverified && key === "retention_purge_overdue" ? " (at least one removal is unverified, the bot may still be in that server)" : "";
     const severity = rule?.severity ? ` (${rule.severity})` : "";
     out.push(`two-bot-next ALERT ${key}${classSuffix}${severity}: ${rule?.summary ?? key}. Runbook: ${runbook}.${suffix}`);
   }
-  for (const key of before.filter((k) => !after.includes(k))) {
+  for (const key of before.filter((k) => !after.includes(k) && !ruleFor(k)?.event)) {
     const errorClass = jobErrorClassForAlert(key, beforeJobErrorClasses);
     const classSuffix = errorClass ? ` (last error class: ${errorClass})` : "";
     out.push(`two-bot-next RESOLVED ${key}${classSuffix}.${suffix}`);

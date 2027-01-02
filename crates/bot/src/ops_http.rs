@@ -270,6 +270,9 @@ struct Summary {
     privileged_intent_grants: Option<crate::preflight::PrivilegedIntentGrants>,
     event_store: EventStoreRollup,
     backfill: BackfillSummary,
+    /// Absent while the Member count is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member_count: Option<crate::member_count::Report>,
     build_revision: &'static str,
     build_id: &'static str,
     deploy_id: &'static str,
@@ -338,6 +341,7 @@ async fn summary(
         privileged_intent_grants: state.privileged_intent_grants.get().cloned(),
         event_store,
         backfill,
+        member_count: crate::member_count::latest(),
         build_revision: report.build_revision,
         build_id: report.build_id,
         deploy_id: report.deploy_id,

@@ -327,6 +327,9 @@ async fn playlist_play_and_saves_send_only_recording_ids() {
     let busy = Fake(Vec::new(), Some(Reply::PoolBusy), Mutex::default());
     let busy = queue_playlist(&busy, &at, vec![MBID.into()]).await;
     assert!(busy.starts_with("All music slots are busy"));
+    let full = Fake(Vec::new(), Some(Reply::QueueFull), Mutex::default());
+    let full = queue_playlist(&full, &at, vec![MBID.into()]).await;
+    assert_eq!(full, QUEUE_FULL);
     let partial = Script(Mutex::new(vec![Reply::Done; 3].into()));
     let five = vec![MBID.to_owned(); 5];
     let partial = queue_playlist(&partial, &at, five.clone()).await;
@@ -944,6 +947,35 @@ async fn each_search_waits_only_as_long_as_its_caller() {
     assert_eq!(waits[2], TIMEOUT);
 }
 
+/// Finds one song after this long.
+struct Slow(Duration);
+
+impl MusicControl for Slow {
+    fn search<'a>(&'a self, _: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
+        Box::pin(async {
+            tokio::time::sleep(self.0).await;
+            Ok(vec![song(MBID, "Rain")])
+        })
+    }
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        Box::pin(async { Err(ControlError::Unavailable) })
+    }
+}
+
+/// Regression for #3409: NNTune's live search takes 0.7 to 1.4 seconds, and suggestions gave up
+/// after one. Discord waits three seconds.
+#[tokio::test(start_paused = true)]
+async fn suggestions_wait_for_a_live_search_but_not_past_discords_window() {
+    for (search_ms, songs) in [(700, 1), (1_400, 1), (60_000, 0)] {
+        let start = tokio::time::Instant::now();
+        let search = Arc::new(Slow(Duration::from_millis(search_ms)));
+        let sent = said_to(search, 4, "play", "x").await;
+        let choices = sent.data.unwrap().choices.unwrap();
+        assert_eq!(choices.len(), songs, "after a {search_ms} ms search");
+        assert!(start.elapsed() < Duration::from_secs(3), "{search_ms} ms");
+    }
+}
+
 async fn said(name: &str, option: Json, answer: Option<Reply>) -> String {
     let options: Vec<Json> = option.is_object().then_some(option).into_iter().collect();
     let sub = json!({"name": name, "type": 1, "options": options});
@@ -1328,9 +1360,22 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
 }
 
 #[tokio::test]
-async fn full_pool_replies_privately_to_play_and_play_next() {
-    for (name, next) in [("play", false), ("play-next", true)] {
-        let (music, served) = serve("200 OK", r#"{"kind":"pool_busy"}"#.to_owned()).await;
+async fn a_full_pool_or_queue_replies_privately_to_play_and_play_next() {
+    let pool = (
+        r#"{"kind":"pool_busy"}"#,
+        "All music slots are busy. Try again in a moment.",
+    );
+    let queue = (
+        r#"{"kind":"queue_full"}"#,
+        "The queue is full, so nothing was added. Try again when a song ends.",
+    );
+    for (name, next, (kind, expected)) in [
+        ("play", false, pool),
+        ("play-next", true, pool),
+        ("play", false, queue),
+        ("play-next", true, queue),
+    ] {
+        let (music, served) = serve("200 OK", kind.to_owned()).await;
         let commands = commands(Arc::new(music));
         let sub = json!({"name": name, "type": 1,
             "options": [{"name": "song", "type": 3, "value": MBID}]});
@@ -1361,10 +1406,7 @@ async fn full_pool_replies_privately_to_play_and_play_next() {
         assert_eq!(defer["data"]["flags"], 64);
         assert!(edit.starts_with("PATCH /api/v10/webhooks/2/token/messages/@original "));
         let edit: Json = serde_json::from_str(edit.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(
-            edit["content"],
-            "All music slots are busy. Try again in a moment."
-        );
+        assert_eq!(edit["content"], expected);
         assert_eq!(edit["allowed_mentions"]["parse"], json!([]));
     }
 }
@@ -1387,6 +1429,7 @@ async fn play_conflicts_and_upstream_failures_keep_their_existing_messages() {
         for (status, body) in [
             ("409 Conflict", ""),
             ("409 Conflict", r#"{"kind":"pool_busy"}"#),
+            ("409 Conflict", r#"{"kind":"queue_full"}"#),
             ("503 Service Unavailable", ""),
             ("422 Unprocessable Content", ""),
             ("200 OK", r#"{"kind":"unknown__"}"#),
@@ -1780,6 +1823,9 @@ impl MusicControl for SlowThenFast {
 
 #[tokio::test]
 async fn a_newer_autocomplete_replaces_the_search_still_running() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let logs = crate::tuning_test_support::Capture::default();
     let _guard = tracing::subscriber::set_default(logs.subscriber());
     let music = Arc::new(SlowThenFast(Notify::new(), Mutex::default()));
@@ -1834,7 +1880,7 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
     let records = logs.records();
     let [replaced, reply, released] = records.as_slice() else {
         panic!(
-            "expected exactly three autocomplete records, got {}",
+            "expected exactly three autocomplete records, got {}: {records:?}",
             records.len()
         );
     };
@@ -1855,6 +1901,9 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
 
 #[tokio::test(start_paused = true)]
 async fn play_autocomplete_reports_a_reply_timeout_without_logging_other_suggestions() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let logs = crate::tuning_test_support::Capture::default();
     let _guard = tracing::subscriber::set_default(logs.subscriber());
     for name in ["play", "play-next", "remove-favorite"] {
@@ -2051,6 +2100,60 @@ async fn music_failure_in_a_flow_shows_its_reference_and_success_does_not() {
     }
 }
 
+#[tokio::test]
+async fn unavailable_lyrics_show_the_flow_reference_and_other_answers_do_not() {
+    let interaction = interaction(2, "10", "music", json!({"name": "lyrics", "type": 1}));
+    let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+    let unavailable = format!("Lyrics unavailable right now\n-# Ref: {reference}");
+    let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+    let lyrics = |text| json!({"kind": "lyrics", "description": text}).to_string();
+    let failed = lyrics("Lyrics unavailable right now");
+    let none = lyrics("No lyrics for this song");
+    for (case, voice, status, body, expected) in [
+        (
+            "Worker down",
+            Some(20),
+            "503 Down",
+            "".into(),
+            &*unavailable,
+        ),
+        ("provider down", Some(20), "200 OK", failed, &*unavailable),
+        ("not in voice", None, "200 OK", lyrics("La"), NOT_IN_VOICE),
+        (
+            "no lyrics",
+            Some(20),
+            "200 OK",
+            none,
+            "No lyrics for this song",
+        ),
+        ("lyrics", Some(20), "200 OK", lyrics("La"), "La"),
+    ] {
+        let (worker, _served) = serve(status, body).await;
+        let discord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = RoomHttp::for_loopback_test(discord.local_addr().unwrap().port()).unwrap();
+        let fixture = commands(Arc::new(worker));
+        let commands = MusicCommands {
+            guild_id: fixture.guild_id,
+            music: fixture.music,
+            replies: Arc::new(http),
+            jobs: fixture.jobs,
+            busy: fixture.busy,
+            owns: fixture.owns,
+            lyrics: fixture.lyrics,
+        };
+        commands.observe(&event, &cache(voice));
+        let exchange = async {
+            let ack = "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            exchange_open(&discord, ack).await;
+            exchange_open(&discord, ack).await.0
+        };
+        let edit = tokio::time::timeout(Duration::from_secs(5), exchange).await;
+        let edit = edit.expect("Discord received the defer and the lyrics edit");
+        let edit: Json = serde_json::from_str(edit.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(edit["embeds"][0]["description"], expected, "{case}");
+    }
+}
+
 const THIRD: &str = "22222222-3333-4444-8555-666666666666";
 
 fn lacks(mbid: &str, title: &str, artist: &str) -> Song {
@@ -2109,6 +2212,9 @@ async fn a_missing_song_plays_live_when_one_candidate_is_clearly_meant() {
         "Live plays are used up for now. Try again later."
     );
     assert_eq!(calls[0].1, Control::LivePlay(OTHER.into(), false));
+    let fake = Fake(rows(), Some(Reply::QueueFull), Mutex::default());
+    let sub = json!({"name": "play", "type": 1, "options": [{"name": "song", "type": 3, "value": "lack artist"}]});
+    assert_eq!(text(&reply(fake, Some(20), 2, sub).await.0), QUEUE_FULL);
 }
 
 #[tokio::test]
@@ -2229,4 +2335,40 @@ async fn a_live_play_the_worker_cannot_start_tells_the_member_to_try_again() {
     let (music, _) = serve("503 Service Unavailable", String::new()).await;
     let at = Invocation::default();
     assert_eq!(live_play(&music, at, MBID, false).await, LIVE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_denied_start_or_restart_tells_the_member_why_and_is_not_an_outage() {
+    assert_start_refusal(
+        "403 Forbidden",
+        "You need to be in the voice channel and have permission to use music there.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_unverified_start_explains_the_failed_permission_check() {
+    assert_start_refusal(
+        "503 Service Unavailable\r\nx-music-permission: unverified",
+        "Discord couldn't verify your permission to use music in this voice channel. Try again.",
+    )
+    .await;
+}
+
+async fn assert_start_refusal(response: &str, expected: &str) {
+    for control in [
+        Control::Play(MBID.into()),
+        Control::PlayNext(MBID.into()),
+        Control::LivePlay(MBID.into(), false),
+        Control::Resume,
+        Control::Previous,
+    ] {
+        let (music, _) = serve(response, String::new()).await;
+        let at = Invocation::default();
+        let text = execute(&music, at, control, &mut Extras::default()).await;
+        assert_eq!(text, expected);
+    }
+    let (music, _) = serve(response, String::new()).await;
+    let text = queue_playlist(&music, &Invocation::default(), vec![MBID.into()]).await;
+    assert_eq!(text, expected);
 }

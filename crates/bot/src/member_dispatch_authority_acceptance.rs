@@ -2,9 +2,6 @@
 //! Runs through the real command router, member runtime, REST executor and
 //! disposable ledger. The interaction deliberately contains stale permission
 //! and resolved-target evidence. No live Discord or application database.
-//!
-//! CI already executes this child of command_runtime_tests in its ignored
-//! runtime lane. Do not move it into an unselected standalone ignored target.
 
 use super::*;
 use serde_json::{json, Value};
@@ -329,7 +326,6 @@ fn assert_refused(label: &str, verb: &str, evidence: &Evidence) {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn current_actor_permission_and_membership_override_the_interaction_for_every_verb() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
@@ -364,7 +360,6 @@ async fn current_actor_permission_and_membership_override_the_interaction_for_ev
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn current_target_protection_and_hierarchy_override_resolved_picker_data() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
@@ -399,7 +394,6 @@ async fn current_target_protection_and_hierarchy_override_resolved_picker_data()
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn wrong_identities_incomplete_roles_and_read_failures_refuse_without_effects() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
@@ -467,7 +461,6 @@ async fn wrong_identities_incomplete_roles_and_read_failures_refuse_without_effe
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn queued_ban_and_tempban_recheck_after_the_existing_member_lane_is_acquired() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
@@ -538,7 +531,6 @@ async fn queued_ban_and_tempban_recheck_after_the_existing_member_lane_is_acquir
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn valid_current_facts_and_nonmember_bans_still_work_and_completed_replay_never_mutates() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
@@ -661,7 +653,6 @@ async fn valid_current_facts_and_nonmember_bans_still_work_and_completed_replay_
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn a_failed_authority_read_on_redelivery_cannot_release_an_unknown_dispatch_fence() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;

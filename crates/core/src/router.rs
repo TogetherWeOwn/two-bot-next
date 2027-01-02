@@ -95,6 +95,9 @@ pub const TICKET_OPEN_ID: &str = "two:tickets:open";
 pub const TICKET_CLAIM_ID: &str = "two:tickets:claim";
 /// Ticket close button.
 pub const TICKET_CLOSE_ID: &str = "two:tickets:close";
+/// The two choices that `/privacy opt-out` offers under the opt-out policy.
+pub const PRIVACY_OPT_OUT_KEEP_ID: &str = "two:privacy:opt-out:keep";
+pub const PRIVACY_OPT_OUT_REVIEW_ID: &str = "two:privacy:opt-out:review";
 /// LFG signup select prefix (`src/announcements/discord.ts`).
 pub const LFG_PREFIX: &str = "two:lfg:";
 /// Self-role button/select prefix (`src/selfRoles/plan.ts`).
@@ -200,6 +203,7 @@ pub enum ComponentHandler {
     /// the moderator gate runs in the channel slice, which re-runs the slash
     /// adjudication on the pressing member before any read.
     LockdownPreview,
+    PrivacyOptOut,
     HelpPage,
 }
 
@@ -547,6 +551,11 @@ impl InteractionRouter {
         }
     }
 
+    /// Whether members can use LFG posts, in full or in the pilot.
+    pub fn serves_lfg(&self) -> bool {
+        self.gates.announcements || self.lfg_pilot.is_some()
+    }
+
     pub fn lfg_pilot_channel(&self, guild: Option<u64>, application: u64) -> Option<u64> {
         let (app, channel) = self.lfg_pilot?;
         (self.guild_ok(guild) && app == application).then_some(channel)
@@ -785,6 +794,12 @@ impl InteractionRouter {
             && self.route_builtin(name, None, None).is_none()
     }
 
+    /// Whether the voice sink's lobby controls are on.
+    #[must_use]
+    pub fn lobby_beacon_enabled(&self) -> bool {
+        self.lobby_beacon.get().is_some()
+    }
+
     fn guild_ok(&self, guild_id: Option<u64>) -> bool {
         guild_id.is_some_and(|g| Some(g) == self.gates.configured_guild)
     }
@@ -794,7 +809,9 @@ impl InteractionRouter {
         guild_id: Option<u64>,
         actor_permissions: Option<u64>,
     ) -> bool {
-        let row = command_permission(name).expect("builtin command has a permission row");
+        let Some(row) = command_permission(name) else {
+            return false;
+        };
         if row.allows(actor_permissions) {
             return true;
         }
@@ -969,21 +986,15 @@ impl InteractionRouter {
         }
 
         impl RowGate {
-            fn refusal(self) -> Option<RouterRefusal> {
+            fn check(self, gates: &RouterGates) -> Result<(), RouterRefusal> {
                 match self {
-                    Self::Always => None,
-                    Self::Automations => Some(RouterRefusal::AutomationsDisabled),
-                    Self::Announcements => Some(RouterRefusal::AnnouncementsDisabled),
-                    Self::Scorecard => Some(RouterRefusal::ScorecardDisabled),
-                }
-            }
-
-            fn enabled(self, gates: &RouterGates) -> bool {
-                match self {
-                    Self::Always => true,
-                    Self::Automations => gates.automations,
-                    Self::Announcements => gates.announcements,
-                    Self::Scorecard => gates.scorecard,
+                    Self::Always => Ok(()),
+                    Self::Automations if gates.automations => Ok(()),
+                    Self::Automations => Err(RouterRefusal::AutomationsDisabled),
+                    Self::Announcements if gates.announcements => Ok(()),
+                    Self::Announcements => Err(RouterRefusal::AnnouncementsDisabled),
+                    Self::Scorecard if gates.scorecard => Ok(()),
+                    Self::Scorecard => Err(RouterRefusal::ScorecardDisabled),
                 }
             }
         }
@@ -1131,17 +1142,15 @@ impl InteractionRouter {
         }
         let pilot_enabled =
             self.lfg_pilot.is_some() && LFG_PILOT_ORGANIZER_COMMANDS.contains(&name);
-        if !(row.gate.enabled(&self.gates) || pilot_enabled) {
-            return Some(SlashOutcome::Refuse {
-                refusal: row.gate.refusal().expect("gated row has a refusal"),
-            });
+        if !pilot_enabled {
+            if let Err(refusal) = row.gate.check(&self.gates) {
+                return Some(SlashOutcome::Refuse { refusal });
+            }
         }
-        if !Self::permission_allowed(name, guild_id, actor_permissions) {
-            return Some(SlashOutcome::Refuse {
-                refusal: row
-                    .permission_refusal
-                    .expect("restricted command has a permission refusal"),
-            });
+        if let Some(refusal) = row.permission_refusal {
+            if !Self::permission_allowed(name, guild_id, actor_permissions) {
+                return Some(SlashOutcome::Refuse { refusal });
+            }
         }
         Some(SlashOutcome::Handled {
             handler: row.handler,
@@ -1175,8 +1184,13 @@ impl InteractionRouter {
                 return ComponentOutcome::Ignore;
             }
             ComponentHandler::Tickets
+        } else if [PRIVACY_OPT_OUT_KEEP_ID, PRIVACY_OPT_OUT_REVIEW_ID].contains(&custom_id) {
+            if !self.guild_ok(guild_id) {
+                return ComponentOutcome::Ignore;
+            }
+            ComponentHandler::PrivacyOptOut
         } else if let Some(_suffix) = custom_id.strip_prefix(LFG_PREFIX) {
-            if !(self.gates.announcements || self.lfg_pilot.is_some()) || !self.guild_ok(guild_id) {
+            if !self.serves_lfg() || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
             ComponentHandler::LfgSignup
@@ -2259,6 +2273,34 @@ mod tests {
                 SlashOutcome::Unknown,
                 "voice={voice} voice_assistant={voice_assistant}"
             );
+        }
+    }
+
+    /// Regression for #3224: preparing a list changed who answers `/music`, so a list that
+    /// Discord refused left the command unanswered.
+    #[test]
+    fn only_a_command_list_discord_accepted_changes_who_answers_music() {
+        let saved = |name: &str| CustomCommand {
+            name: name.to_owned(),
+            description: "Stored custom row".to_owned(),
+            enabled: true,
+        };
+        for lyrics in [false, true] {
+            let router = router();
+            router.enable_music(lyrics);
+            let built_in = router.publish_set(&[]).unwrap();
+            assert!(!router.music_owns_command("music"), "nothing accepted yet");
+            router.confirm_music_publication(&built_in);
+            assert!(router.music_owns_command("music"));
+
+            let other = router.publish_set(&[saved("faq")]).unwrap();
+            router.confirm_music_publication(&other);
+            assert!(router.music_owns_command("music"), "/faq is not /music");
+
+            let custom = router.publish_set(&[saved("music")]).unwrap();
+            assert!(router.music_owns_command("music"), "only prepared");
+            router.confirm_music_publication(&custom);
+            assert!(!router.music_owns_command("music"));
         }
     }
 }

@@ -114,13 +114,16 @@ export class Scrobbler {
   }
 
   async playingNow(track: Track): Promise<void> {
-    if (!this.#credential || this.#sending || this.#state().due > Date.now()) return;
+    if (!this.#credential || this.#sending) return;
     const payload = encode(track);
     if (!payload) return;
     this.#sending = true;
     try {
+      if (this.#state().due > Date.now()) return;
       await this.#submit(this.#credential, "playing_now", [payload]);
       await this.#schedule(Date.now());
+    } catch {
+      console.warn("music_scrobble_playing_now_failed");
     } finally {
       this.#sending = false;
     }
@@ -167,13 +170,22 @@ export class Scrobbler {
     if (expired) this.#hooks.count("music_scrobble_dropped", expired);
   }
 
-  async #schedule(now: number, earliest = now): Promise<void> {
+  nextDue(now = Date.now()): number {
+    return this.#nextDue(now, this.#sending ? now + REQUEST_MS : now);
+  }
+
+  #nextDue(now: number, earliest: number): number {
     const oldest = this.#sql.exec<{ queued_at: number }>(
       "SELECT queued_at FROM scrobble_outbox ORDER BY queued_at LIMIT 1",
     ).toArray()[0];
-    if (!oldest) return;
+    if (!oldest) return Infinity;
     const due = this.#credential ? Math.max(earliest, this.#state().due) : Infinity;
-    await this.#hooks.wake(Math.min(due, oldest.queued_at + RETENTION_MS));
+    return Math.min(due, oldest.queued_at + RETENTION_MS);
+  }
+
+  async #schedule(now: number, earliest = now): Promise<void> {
+    const next = this.#nextDue(now, earliest);
+    if (next !== Infinity) await this.#hooks.wake(next);
   }
 
   async #submit(credential: Secret<string>, kind: ListenType, payload: string[]): Promise<Outcome> {

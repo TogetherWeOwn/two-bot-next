@@ -13,6 +13,17 @@ use std::{
     time::Duration,
 };
 
+/// Deletion work that needs a person, as the last retention run left it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetentionBacklog {
+    /// Server purges held because the bot may be in the server.
+    pub guild_purges_unconfirmed: u64,
+    /// Server purges that missed their deadline.
+    pub guild_purges_overdue: u64,
+    /// Member deletion requests that missed their deadline.
+    pub deletions_overdue: u64,
+}
+
 /// Scrape-time input, not a second retained guard or counter registry.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RestGuardSnapshot {
@@ -29,6 +40,10 @@ pub struct RestGuardSnapshot {
 }
 
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// The largest exposition the Worker reads. `test_script_intake.py` fails when
+/// this differs from the Worker's `MAX_METRICS_BODY_BYTES`.
+pub const MAX_SCRAPE_BYTES: usize = 128 * 1024;
 
 /// Unix seconds; 0 when the clock is unreadable (never in practice).
 fn unix_now() -> u64 {
@@ -149,6 +164,9 @@ pub const JOBS: &[&str] = &[
     "voice_heat",
     "retention",
     "event_social",
+    "retention_alerts",
+    "member_count",
+    "retention_unqueued",
     "giveaway_countdown",
     "giveaway_draw",
     "other",
@@ -182,7 +200,7 @@ impl JobErrorClass {
     }
 }
 
-/// Complete error-class allowlist. With `JOBS`, this yields 154 fixed series.
+/// Complete error-class allowlist. With `JOBS`, this yields 168 fixed series.
 pub const JOB_ERROR_CLASSES: &[JobErrorClass] = &[
     JobErrorClass::Database,
     JobErrorClass::Rest,
@@ -385,9 +403,9 @@ pub const MODERATION_ENFORCEMENT_OUTCOMES: &[&str] = &[
 ];
 /// Dispatch-lane names for `two_bot_dispatch_drops_total{lane}`, in the bot's
 /// `DISPATCH_LIMITS` order (messages, interactions, registry, privileged,
-/// busy, reactions). Length must equal the lane count; unknown names collapse
-/// to the trailing `reactions` slot only when the allowlist grows, never to a
-/// dynamic label.
+/// busy, reactions). The lane for text commands has no name of its own: its drops
+/// count as `messages`. Unknown names collapse to the trailing `reactions` slot
+/// only when the allowlist grows, never to a dynamic label.
 ///
 /// Saturation-drop policy (TOG-19878): the counter increments on **every**
 /// saturation drop in `spawn_first`, including the busy-lane path. Logs emit
@@ -788,11 +806,11 @@ struct Histogram {
 
 impl Histogram {
     fn observe(&mut self, duration: Duration, bounds: &[u64]) {
-        let micros = duration.as_micros().min(u64::MAX as u128) as u64;
+        let elapsed = crate::temporal::Span::from(duration);
         self.count = self.count.saturating_add(1);
-        self.sum_micros = self.sum_micros.saturating_add(micros);
+        self.sum_micros = self.sum_micros.saturating_add(elapsed.floor_micros());
         for (bucket, bound) in self.buckets.iter_mut().zip(bounds) {
-            if micros <= *bound {
+            if elapsed <= Duration::from_micros(*bound).into() {
                 *bucket = bucket.saturating_add(1);
             }
         }
@@ -869,6 +887,9 @@ struct Values {
     game_price_cache_hits: u64,
     game_price_link_renders: u64,
     rsvp_refused: u64,
+    choices_refused: u64,
+    dispatch_waits: u64,
+    sessions_refused: u64,
     onboarding_start: [u64; 2],
     latency_micros: Option<u64>,
     handler: Histogram,
@@ -938,6 +959,7 @@ struct Values {
     containment_store_errors: [u64; CONTAINMENT_STORE_OPS.len()],
     send_admissions: [u64; SEND_ADMISSION_OUTCOMES.len()],
     send_admission_blocked: [u64; SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()],
+    send_admission_read_waits_recovered: u64,
     prefix_trigger_refused: [u64; PREFIX_TRIGGER_REFUSED_REASONS.len()],
     dispatch_drops: [u64; DISPATCH_LANES.len()],
     raid_dropped_joins: [u64; JOIN_QUEUE_DROP_REASONS.len()],
@@ -969,6 +991,16 @@ struct Values {
     /// process restart, so the runbook pairs it with the error log line. No
     /// guild id, SQLSTATE or error text ever becomes a label.
     retention_replay_needed: u64,
+    /// `None` until the first retention run, so a restart cannot read as recovered.
+    retention_backlog: Option<RetentionBacklog>,
+    /// `None` until the first run that may raise an alert has ended.
+    retention_alert_unrecorded: Option<bool>,
+    retention_returns_unrecorded: u64,
+    /// `None` until this process has read it from the database.
+    retention_deletions_missed: Option<u64>,
+    retention_unqueued_servers: Option<u64>,
+    /// `None` until READY has listed the servers.
+    configured_guild_absent: Option<bool>,
     /// Ticket component interactions refused before spawning because the
     /// runtime or the member was saturated. Label-free counter; resets on
     /// process restart, so the runbook pairs it with the sampled saturation
@@ -1254,6 +1286,16 @@ impl Metrics {
         values.missed_events = values.missed_events.saturating_add(count);
     }
 
+    /// One choice or menu refused at reception: its member, or all members together, had
+    /// too many open. No job and no acknowledgement comes from it.
+    pub fn gateway_choice_refused(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.choices_refused = values.choices_refused.saturating_add(1);
+    }
+
     /// One RSVP interaction refused at reception: the in-flight RSVP bound
     /// (`RSVP_IN_FLIGHT_LIMIT`) was exhausted, so no prepare task spawned
     /// and nothing entered the serial drain. The dispatch advances without
@@ -1264,6 +1306,25 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.rsvp_refused = values.rsvp_refused.saturating_add(1);
+    }
+
+    /// The gateway dispatch queue was full, so reading paused until a slot freed.
+    pub fn gateway_dispatch_wait(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.dispatch_waits = values.dispatch_waits.saturating_add(1);
+    }
+
+    /// Discord refused to continue a gateway session, so events may be lost.
+    /// Counts sessions, never events.
+    pub fn gateway_session_refused(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.sessions_refused = values.sessions_refused.saturating_add(1);
     }
 
     pub fn onboarding_start(&self, completed: bool) {
@@ -1818,6 +1879,76 @@ impl Metrics {
         values.retention_replay_needed = values.retention_replay_needed.saturating_add(1);
     }
 
+    /// Replace the counts after every retention run.
+    pub fn set_retention_backlog(&self, backlog: RetentionBacklog) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_backlog = Some(backlog);
+    }
+
+    /// Could the last retention run not store its alert? The database keeps no trace of
+    /// that, so this must not depend on it. `returns` is what
+    /// [`Self::retention_returns_unrecorded`] said when the run began. The run knows
+    /// nothing of a later one.
+    pub fn set_retention_alert_unrecorded(&self, unrecorded: bool, returns: u64) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_alert_unrecorded =
+            Some(unrecorded || values.retention_returns_unrecorded > returns);
+    }
+
+    /// A server came back late, and nothing took that down.
+    pub fn retention_return_unrecorded(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_returns_unrecorded = values.retention_returns_unrecorded.saturating_add(1);
+        values.retention_alert_unrecorded = Some(true);
+    }
+
+    /// How often that has happened.
+    #[must_use]
+    pub fn retention_returns_unrecorded(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retention_returns_unrecorded
+    }
+
+    /// Member deletions that ever missed their deadline or may have. The database keeps
+    /// the count, so it goes on after a restart.
+    pub fn set_retention_deletions_missed(&self, missed: u64) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_deletions_missed = Some(missed);
+    }
+
+    /// At least this many servers have data and no queued purge, and the bot is not in
+    /// them. Only 0 is exact. `None` is unknown and takes the last count away.
+    pub fn set_retention_unqueued_servers(&self, servers: Option<u64>) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_unqueued_servers = servers;
+    }
+
+    /// Is the connected bot outside its configured server?
+    pub fn set_configured_guild_absent(&self, absent: bool) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.configured_guild_absent = Some(absent);
+    }
+
     /// One auxiliary leveling drain skipped for a missing table or grant.
     /// The checkpoint may advance without the failed awards. Label-free:
     /// SQLSTATE, member ids and error text belong nowhere in labels.
@@ -1888,6 +2019,19 @@ impl Metrics {
         let counter = &mut values.send_admission_blocked
             [bounded_index(route_class, SEND_ADMISSION_BLOCKED_ROUTE_CLASSES)];
         *counter = counter.saturating_add(1);
+    }
+
+    /// Refused send-admission attempts absorbed by a background read that
+    /// waited for the lane and then succeeded. Label-free; same unit as
+    /// `two_bot_send_admissions_total{outcome="blocked"}`.
+    pub fn send_admission_read_waits_recovered(&self, count: u64) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.send_admission_read_waits_recovered = values
+            .send_admission_read_waits_recovered
+            .saturating_add(count);
     }
 
     /// One verdict-refused prefix trigger (TOG-19932). Call once on the
@@ -2270,6 +2414,24 @@ impl Metrics {
             "two_bot_gateway_rsvp_refused_total",
             "counter",
             values.rsvp_refused,
+        );
+        scalar(
+            &mut out,
+            "two_bot_gateway_choices_refused_total",
+            "counter",
+            values.choices_refused,
+        );
+        scalar(
+            &mut out,
+            "two_bot_gateway_dispatch_waits_total",
+            "counter",
+            values.dispatch_waits,
+        );
+        scalar(
+            &mut out,
+            "two_bot_gateway_sessions_refused_total",
+            "counter",
+            values.sessions_refused,
         );
         header(
             &mut out,
@@ -2868,6 +3030,18 @@ impl Metrics {
         }
         header(
             &mut out,
+            "two_bot_send_admission_read_waits_recovered_total",
+            "counter",
+            "Blocked admission attempts absorbed by background reads that waited and succeeded.",
+        );
+        writeln!(
+            out,
+            "two_bot_send_admission_read_waits_recovered_total {}",
+            values.send_admission_read_waits_recovered
+        )
+        .unwrap();
+        header(
+            &mut out,
             "two_bot_gateway_prefix_trigger_refused_total",
             "counter",
             "Prefix refusals.",
@@ -3024,6 +3198,40 @@ impl Metrics {
             "counter",
             values.retention_replay_needed,
         );
+        if let Some(backlog) = values.retention_backlog {
+            for (name, count) in [
+                (
+                    "two_bot_retention_guild_purges_unconfirmed",
+                    backlog.guild_purges_unconfirmed,
+                ),
+                (
+                    "two_bot_retention_guild_purges_overdue",
+                    backlog.guild_purges_overdue,
+                ),
+                (
+                    "two_bot_retention_deletions_overdue",
+                    backlog.deletions_overdue,
+                ),
+            ] {
+                scalar(&mut out, name, "gauge", count);
+            }
+        }
+        if let Some(unrecorded) = values.retention_alert_unrecorded {
+            let name = "two_bot_retention_alert_unrecorded";
+            scalar(&mut out, name, "gauge", u64::from(unrecorded));
+        }
+        if let Some(absent) = values.configured_guild_absent {
+            let name = "two_bot_configured_guild_absent";
+            scalar(&mut out, name, "gauge", u64::from(absent));
+        }
+        if let Some(missed) = values.retention_deletions_missed {
+            let name = "two_bot_retention_deletions_missed";
+            scalar(&mut out, name, "gauge", missed);
+        }
+        if let Some(servers) = values.retention_unqueued_servers {
+            let name = "two_bot_retention_unqueued_servers";
+            scalar(&mut out, name, "gauge", servers);
+        }
         scalar(
             &mut out,
             "two_bot_ticket_component_drops_total",
@@ -3298,7 +3506,7 @@ mod tests {
             .all(|value| value.is_finite() && *value >= 0.0));
         assert_eq!(full.lines().count(), empty.lines().count());
         assert!(
-            full.len() < 128 * 1024,
+            full.len() < MAX_SCRAPE_BYTES,
             "must fit the Worker scrape body cap"
         );
         let pending = metrics.render_with_rest_guard(
@@ -3376,7 +3584,7 @@ mod tests {
         }
         let with_outcomes = full.len() + (metrics.render(None).len() - without_outcomes);
         assert!(
-            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < 128 * 1024 - 1024,
+            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < MAX_SCRAPE_BYTES - 1024,
             "{with_outcomes} bytes leaves less than 1 KiB of scrape headroom",
         );
     }
@@ -3588,7 +3796,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 22);
+            assert_eq!(JOBS.len(), 25);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3637,7 +3845,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 22);
+            assert_eq!(JOBS.len(), 25);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3946,6 +4154,26 @@ mod tests {
                 .count(),
             SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()
         );
+    }
+
+    #[test]
+    fn read_waits_recovered_counter_is_label_free_and_saturates() {
+        let metrics = Metrics::default();
+        let empty = metrics.render(None);
+        assert!(
+            empty.contains("# TYPE two_bot_send_admission_read_waits_recovered_total counter\n")
+        );
+        assert!(empty.contains("two_bot_send_admission_read_waits_recovered_total 0\n"));
+        metrics.send_admission_read_waits_recovered(2);
+        metrics.send_admission_read_waits_recovered(3);
+        let text = metrics.render(None);
+        assert!(text.contains("two_bot_send_admission_read_waits_recovered_total 5\n"));
+        assert!(!text.contains("two_bot_send_admission_read_waits_recovered_total{"));
+        metrics.send_admission_read_waits_recovered(u64::MAX);
+        assert!(metrics.render(None).contains(&format!(
+            "two_bot_send_admission_read_waits_recovered_total {}\n",
+            u64::MAX
+        )));
     }
 
     #[test]
@@ -4436,6 +4664,76 @@ mod tests {
     }
 
     #[test]
+    fn retention_backlog_gauges_are_absent_until_a_run_reports() {
+        let metrics = Metrics::default();
+        let gauges = |metrics: &Metrics| -> Vec<String> {
+            let text = metrics.render(None);
+            let gauge = |line: &&str| {
+                ["guild_purges", "deletions", "alert"]
+                    .iter()
+                    .any(|name| line.starts_with(&format!("two_bot_retention_{name}_")))
+            };
+            text.lines().filter(gauge).map(str::to_owned).collect()
+        };
+        assert!(gauges(&metrics).is_empty());
+        metrics.set_retention_backlog(RetentionBacklog::default());
+        metrics.set_retention_backlog(RetentionBacklog {
+            guild_purges_unconfirmed: 3,
+            guild_purges_overdue: 2,
+            deletions_overdue: 1,
+        });
+        assert_eq!(gauges(&metrics).len(), 3);
+        metrics.set_retention_alert_unrecorded(true, 0);
+        metrics.set_retention_deletions_missed(4);
+        assert_eq!(
+            gauges(&metrics),
+            [
+                "two_bot_retention_guild_purges_unconfirmed 3",
+                "two_bot_retention_guild_purges_overdue 2",
+                "two_bot_retention_deletions_overdue 1",
+                "two_bot_retention_alert_unrecorded 1",
+                "two_bot_retention_deletions_missed 4",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_count_of_unqueued_servers_is_not_zero() {
+        let metrics = Metrics::default();
+        let gauge = |servers| {
+            metrics.set_retention_unqueued_servers(servers);
+            let text = metrics.render(None);
+            let value = |line: &str| {
+                let value = line.strip_prefix("two_bot_retention_unqueued_servers ")?;
+                Some(value.to_owned())
+            };
+            text.lines().find_map(value)
+        };
+        assert_eq!(gauge(None), None);
+        assert_eq!(gauge(Some(0)).as_deref(), Some("0"));
+        assert_eq!(gauge(Some(2)).as_deref(), Some("2"));
+        assert_eq!(gauge(None), None, "the last count is gone");
+    }
+
+    #[test]
+    fn configured_guild_gauge_is_absent_until_ready() {
+        let metrics = Metrics::default();
+        let gauge = |metrics: &Metrics| {
+            let text = metrics.render(None);
+            let value = |line: &str| {
+                let value = line.strip_prefix("two_bot_configured_guild_absent ")?;
+                Some(value.to_owned())
+            };
+            text.lines().find_map(value)
+        };
+        assert_eq!(gauge(&metrics), None);
+        for (absent, value) in [(true, "1"), (false, "0")] {
+            metrics.set_configured_guild_absent(absent);
+            assert_eq!(gauge(&metrics).as_deref(), Some(value));
+        }
+    }
+
+    #[test]
     fn gateway_drain_skips_counter_is_label_free_and_saturates() {
         let metrics = Metrics::default();
         let text = metrics.render(None);
@@ -4897,14 +5195,22 @@ mod tests {
         assert!(text.contains("two_bot_gateway_disconnects_total 0\n"));
         assert!(text.contains("two_bot_gateway_missed_events_total 0\n"));
         assert!(text.contains("two_bot_gateway_rsvp_refused_total 0\n"));
+        assert!(text.contains("two_bot_gateway_choices_refused_total 0\n"));
+        assert!(text.contains("two_bot_gateway_sessions_refused_total 0\n"));
         metrics.gateway_disconnect();
         metrics.gateway_missed_events(0);
         metrics.gateway_missed_events(3);
         metrics.gateway_rsvp_refused();
+        metrics.gateway_choice_refused();
+        metrics.gateway_dispatch_wait();
+        metrics.gateway_session_refused();
         let text = metrics.render(None);
+        assert!(text.contains("two_bot_gateway_dispatch_waits_total 1\n"));
+        assert!(text.contains("two_bot_gateway_sessions_refused_total 1\n"));
         assert!(text.contains("two_bot_gateway_disconnects_total 1\n"));
         assert!(text.contains("two_bot_gateway_missed_events_total 3\n"));
         assert!(text.contains("two_bot_gateway_rsvp_refused_total 1\n"));
+        assert!(text.contains("two_bot_gateway_choices_refused_total 1\n"));
         {
             let mut values = metrics.0.lock().unwrap();
             values.disconnects = u64::MAX;

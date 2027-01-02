@@ -6,6 +6,7 @@ import { withSecurityHeaders } from "./security-headers.ts";
 export const OPS_CONFIG_PATH = "/ops/config";
 export const OPS_KILLSWITCH_PATH = "/ops/kill-switch";
 export const OPS_AUDIT_PATH = "/ops/audit";
+export const OPS_DELETION_REVIEWS_PATH = "/ops/deletion-reviews";
 
 export const OPS_CONFIG_KEY = "two-bot:ops-config:v1";
 export const OPS_KILLSWITCH_KEY = "two-bot:ops-killswitch:v1";
@@ -30,6 +31,7 @@ const PUT_REFUSED_FLAGS: ReadonlySet<string> = new Set([
   "TWO_ANTI_NUKE_TRUSTED_USER_IDS",
   "TWO_TEMP_VOICE_SYNTHETIC_HUMAN_IDS",
   "TWO_ASSISTANT_ENDPOINT",
+  "TWO_LIVE_SITE_ORIGIN",
   "TWO_ASSISTANT_MODEL",
   "TWO_SELF_ROLE_PANELS",
 ]);
@@ -96,7 +98,7 @@ export class OpsRefused extends Error {
   }
 }
 
-function validActor(actor: unknown): actor is string {
+export function validActor(actor: unknown): actor is string {
   return typeof actor === "string" && ACTOR_PATTERN.test(actor);
 }
 
@@ -296,7 +298,8 @@ export async function gateOpsRequest(request: Request, env: OpsEnv): Promise<Res
   const isConfig = path === OPS_CONFIG_PATH;
   const isKillswitch = path === OPS_KILLSWITCH_PATH;
   const isAudit = path === OPS_AUDIT_PATH;
-  if (!isConfig && !isKillswitch && !isAudit) return null;
+  const isReviews = path === OPS_DELETION_REVIEWS_PATH;
+  if (!isConfig && !isKillswitch && !isAudit && !isReviews) return null;
   if (request.url.includes("?") || url.search !== "") return text(404, "not found\n");
   if (!opsTokenConfigured(env)) {
     if (env.OPS_CONTROL_TOKEN && env.OPS_CONTROL_TOKEN.length < MIN_OPS_TOKEN_LENGTH && !opsShortTokenLogged) {
@@ -310,7 +313,7 @@ export async function gateOpsRequest(request: Request, env: OpsEnv): Promise<Res
     return text(404, "not found\n");
   }
   const allowedMethods =
-    isConfig ? "GET, PUT" : isKillswitch ? "GET, POST" : "GET";
+    isConfig ? "GET, PUT" : isKillswitch || isReviews ? "GET, POST" : "GET";
   if (!allowedMethods.split(", ").includes(request.method)) {
     return text(405, "method not allowed\n", allowedMethods);
   }
@@ -499,13 +502,13 @@ export class OpsControl {
   }
 }
 
-export function opsRefused(error: unknown, isRead: boolean): Response {
+export function opsRefused(error: unknown, isRead: boolean, requestId?: string): Response {
+  const reason = error instanceof OpsRefused ? error.reason : "operation_failed";
+  console.warn(JSON.stringify({ event: "ops_control_refused", reason, request_id: requestId }));
   if (error instanceof OpsRefused) {
     if (error.reason === "epoch_conflict") {
-      console.warn(JSON.stringify({ event: "ops_control_refused", reason: error.reason }));
       return json(409, { error: "ops_conflict", reason: error.reason });
     }
-    console.warn(JSON.stringify({ event: "ops_control_refused", reason: error.reason }));
     if (error.reason === "response_too_large") {
       return json(error.status, {
         error: "ops_unavailable", reason: error.reason, code: error.reason, next_action: "escalate_deployment",
@@ -522,7 +525,7 @@ export function opsRefused(error: unknown, isRead: boolean): Response {
     }
     return json(error.status, { error: "ops_unavailable", reason: error.reason });
   }
-  return json(503, { error: "ops_unavailable", reason: "operation_failed" });
+  return json(503, { error: "ops_unavailable", reason });
 }
 
 export { json as opsJson };

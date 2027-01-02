@@ -162,7 +162,12 @@ async fn post_message_suppresses_mentions() {
     .await;
     let exec = executor_for(&mock);
     let id = exec
-        .post_message(CHANNEL, "hello @everyone", None)
+        .post_message(
+            CHANNEL,
+            "hello @everyone",
+            None,
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .expect("post succeeds");
     assert_eq!(id, "99");

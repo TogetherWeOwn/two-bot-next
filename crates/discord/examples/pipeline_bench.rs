@@ -419,7 +419,12 @@ async fn measure(
             if (index + 1).is_multiple_of(config.rest_every) {
                 let started = Instant::now();
                 executor
-                    .post_message("10000", "synthetic benchmark reply", Some(sequence))
+                    .post_message(
+                        "10000",
+                        "synthetic benchmark reply",
+                        Some(sequence),
+                        two_bot_discord::LanePolicy::FailFast,
+                    )
                     .await?;
                 rest_latency.push(started.elapsed().as_secs_f64() * 1_000_000.0);
             }

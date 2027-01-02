@@ -75,7 +75,10 @@ async fn publish(pool: &PgPool, poll: &Job, key: &str, value: Option<Value>) {
 
 fn state() -> State {
     State {
-        capture_started_at: "2026-09-01T00:00:00.000Z".to_owned(),
+        capture: CaptureSpan::of(
+            parse_iso_millis("2026-09-01T00:00:00.000Z").unwrap(),
+            i64::MAX,
+        ),
         classifier_version: "community-v1".to_owned(),
         gates: ScorecardGates {
             enabled: true,
@@ -84,7 +87,7 @@ fn state() -> State {
         },
         inactivity_days: 14,
         inactivity_sweep: Mutex::new(None),
-        scorecard_lane: Mutex::new(()),
+        scorecard_lane: Mutex::new(None),
         probe_lease: Mutex::new(None),
     }
 }
@@ -249,7 +252,10 @@ async fn scorecard_tick_uses_published_corrections_and_boot_fallback() {
     let rest = executor(&mock);
     let mut state = state();
     state.gates.recommendations_enabled = true;
-    state.capture_started_at = "2026-09-28T06:15:00.000Z".to_owned();
+    state.capture = CaptureSpan::of(
+        parse_iso_millis("2026-09-28T06:15:00.000Z").unwrap(),
+        i64::MAX,
+    );
     for (now, stored, kill_switch) in [
         ("2026-09-28T06:15:00.000Z", Some(json!(2)), true),
         ("2026-10-05T06:15:00.000Z", None, false),

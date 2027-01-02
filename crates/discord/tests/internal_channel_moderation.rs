@@ -36,7 +36,6 @@ static SECRET: LazyLock<String> = LazyLock::new(|| {
 const OVERLAP_HOLD: Duration = Duration::from_secs(2);
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn delayed_unlock_cannot_overwrite_a_later_lockdown_cycle() {
     let db = TestDb::new().await;
     let pool_b = db.independent_pool().await;
@@ -111,7 +110,6 @@ async fn delayed_unlock_cannot_overwrite_a_later_lockdown_cycle() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn post_mutation_audit_failure_rolls_back_completion_and_retains_recovery() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -190,7 +188,6 @@ async fn post_mutation_audit_failure_rolls_back_completion_and_retains_recovery(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn rejected_repeated_lockdown_preserves_original_seed_and_unlock_failure_keeps_it() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -255,7 +252,6 @@ async fn rejected_repeated_lockdown_preserves_original_seed_and_unlock_failure_k
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn unlock_preserves_live_privacy_changes_instead_of_restoring_a_snapshot() {
     for prior in [None, Some("3072")] {
         let db = TestDb::new().await;
@@ -297,7 +293,6 @@ async fn unlock_preserves_live_privacy_changes_instead_of_restoring_a_snapshot()
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn unlock_send_bit_drift_aborts_without_consuming_the_recovery_seed() {
     let db = TestDb::new().await;
     let seed = seed_lockdown(&db, Some("3072")).await;
@@ -329,7 +324,6 @@ async fn unlock_send_bit_drift_aborts_without_consuming_the_recovery_seed() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn stale_channel_ticket_and_recovery_generation_cannot_finish_current_owner() {
     use two_bot_core::channel_moderation_store::{ChannelAuditRow, ChannelClaim};
     let db = TestDb::new().await;
@@ -407,7 +401,6 @@ async fn stale_channel_ticket_and_recovery_generation_cannot_finish_current_owne
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn ambiguous_permission_responses_retain_request_channel_and_recovery_fences() {
     for (action, prior_allow) in [
         ("moderation.lockdown", Some("3072")),
@@ -503,7 +496,6 @@ async fn ambiguous_permission_responses_retain_request_channel_and_recovery_fenc
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn recovery_read_failures_release_both_fences_and_preserve_original_seed() {
     for (action, has_seed) in [
         ("moderation.lockdown", false),
@@ -580,7 +572,6 @@ async fn recovery_read_failures_release_both_fences_and_preserve_original_seed()
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn rejected_channel_reservations_release_request_claim_and_allow_same_key_retry() {
     for repeated in [false, true] {
         let db = TestDb::new().await;
@@ -666,7 +657,6 @@ async fn rejected_channel_reservations_release_request_claim_and_allow_same_key_
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn unknown_channel_reservation_completion_retains_request_claim() {
     let db = TestDb::new().await;
     sqlx::query(
@@ -728,7 +718,6 @@ async fn unknown_channel_reservation_completion_retains_request_claim() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn rejected_recovery_writes_release_reservations_without_discord_mutation() {
     for repeated in [false, true] {
         let db = TestDb::new().await;
@@ -813,7 +802,6 @@ async fn rejected_recovery_writes_release_reservations_without_discord_mutation(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn purge_history_failures_are_retryable_without_any_deletion() {
     let mut failures = vec![
         (ScriptedResponse::status(503), ErrorCode::DiscordUnavailable),
@@ -916,7 +904,6 @@ async fn purge_history_failures_are_retryable_without_any_deletion() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn uncertain_purge_deletions_keep_same_key_and_distinct_key_fenced() {
     for count in [1, 2] {
         for status in [202, 302, 408, 503] {
@@ -1284,7 +1271,6 @@ async fn assert_audit(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn purge_counts_bulk_delete_and_replays_without_rest_or_duplicate_audit() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -1344,7 +1330,6 @@ async fn purge_counts_bulk_delete_and_replays_without_rest_or_duplicate_audit() 
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn slowmode_zero_and_signed_maximum_unicode_reason_survive_replay() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -1393,7 +1378,6 @@ async fn slowmode_zero_and_signed_maximum_unicode_reason_survive_replay() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn lockdown_and_unlock_restore_full_masks_and_replay_independently() {
     let db = TestDb::new().await;
     let allow = ((1u64 << 48) | 2048 | 1024).to_string();
@@ -1467,7 +1451,6 @@ async fn lockdown_and_unlock_restore_full_masks_and_replay_independently() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn missing_overwrite_is_deleted_on_unlock_and_untracked_unlock_refuses() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -1519,7 +1502,6 @@ async fn missing_overwrite_is_deleted_on_unlock_and_untracked_unlock_refuses() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn concurrent_lock_and_unlock_are_ordered_across_independent_pools() {
     let db = TestDb::new().await;
     let pool_b = db.independent_pool().await;
@@ -1585,7 +1567,6 @@ async fn concurrent_lock_and_unlock_are_ordered_across_independent_pools() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn uncertain_lockdown_keeps_seed_and_channel_fence_against_distinct_key_unlock() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -1640,7 +1621,6 @@ async fn uncertain_lockdown_keeps_seed_and_channel_fence_against_distinct_key_un
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn rejected_lockdown_removes_only_new_seed_and_allows_same_key_retry() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -1677,7 +1657,6 @@ async fn rejected_lockdown_removes_only_new_seed_and_allows_same_key_retry() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn permission_actor_and_guild_refusals_never_mutate() {
     let db = TestDb::new().await;
     let mock=MockRest::start(vec![ScriptedResponse::json(200,json!({"id":CHANNEL,"guild_id":"999999999999999999","type":0,"permission_overwrites":[]}))],ScriptedResponse::status(500)).await;
@@ -1726,7 +1705,6 @@ async fn permission_actor_and_guild_refusals_never_mutate() {
 /// reason next to the count actually deleted, and a replay returns the
 /// same payload without repeating any delete.
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn purge_stopped_early_reports_the_reason_in_the_result_and_the_audit_row() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -1802,7 +1780,6 @@ async fn purge_stopped_early_reports_the_reason_in_the_result_and_the_audit_row(
 /// A corrupt completed receipt must fail closed, not silently flatten an
 /// unrecognized reason into a successful replay or send another Discord request.
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn purge_corrupt_stop_reason_replay_fails_closed_without_discord_requests() {
     let db = TestDb::new().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
@@ -1862,7 +1839,6 @@ async fn purge_corrupt_stop_reason_replay_fails_closed_without_discord_requests(
 /// metadata and stored replay payload byte for byte, with no stop-reason
 /// key.
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn full_purge_audit_metadata_and_stored_payload_are_byte_identical_to_before() {
     let db = TestDb::new().await;
     let mock = MockRest::start(

@@ -30,7 +30,6 @@ async fn stamp(db: &TestDb) -> GatewaySession {
 /// session keeps the newer stamp, whichever upsert wrote it; a replacement
 /// session starts from its own reception time.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_late_dispatch_commit_never_moves_the_stamp_backwards() {
     let db = TestDb::new().await;
     for (label, with_job) in [("funnel upsert", false), ("job upsert", true)] {

@@ -1,5 +1,5 @@
 //! Raid runtime acceptance against the mock Discord double. The one database
-//! test is ignored and runs only on agent-testdb / the CI service container.
+//! test runs only on agent-testdb / the CI service container.
 
 #[path = "raid_tuning_refusal_acceptance_tests.rs"]
 mod tuning_refusal_acceptance;
@@ -359,7 +359,6 @@ impl TestSchema {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn raid_runtime_store_tuning_and_channel_are_live() {
     let db = TestSchema::new().await;
     let guild = GUILD.to_string();

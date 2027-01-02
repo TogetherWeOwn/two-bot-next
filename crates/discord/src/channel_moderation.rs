@@ -31,6 +31,7 @@ use two_bot_core::{
 
 use crate::{
     executor::PreviewChannel,
+    internal_channel_moderation::definitive_database_rejection,
     lockdown_preview::{
         cancel_custom_id, confirm_custom_id, parse_preview_custom_id, preview_audit_metadata,
         render_preview, PendingEntry, PendingStore, PreviewPress, RateLimiter, PREVIEW_EXPIRED,
@@ -97,8 +98,15 @@ impl ChannelReply {
     }
 }
 
+const NOT_STARTED_REPLY: &str =
+    "Could not read or save the channel's permissions from before the lockdown. \
+     Nothing was changed; try again shortly.";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ChannelRuntimeError {
+    /// Nothing was sent to Discord and the channel is free for the next command.
+    #[error("channel recovery storage failed before any Discord effect")]
+    NotStarted,
     #[error("channel moderation persistence failed; do not repeat Discord effects")]
     Database(#[from] sqlx::Error),
     #[error("invalid stored channel moderation result")]
@@ -358,20 +366,21 @@ impl ChannelModerationRuntime {
         };
         // Discord's initial response deadline is three seconds. Leave a margin
         // rather than using the executor's five-second mutation abort here.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.executor.answer_interaction_with_blocked_retry(
+        self.executor
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &defer,
-            ),
-        )
-        .await
-        .map_err(|_| ChannelResponseError::Defer)?
-        .map_err(|_| ChannelResponseError::Defer)?;
+                crate::LanePolicy::InteractionCallbackBefore(
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+                ),
+            )
+            .await
+            .map_err(|_| ChannelResponseError::Defer)?;
         let result = self.execute(router, interaction).await;
         let text = match &result {
             Ok(Some(reply)) => reply.text.as_str(),
+            Err(ChannelRuntimeError::NotStarted) => NOT_STARTED_REPLY,
             _ => "The channel action requires reconciliation; do not repeat it.",
         };
         // An armed lockdown preview carries its digest: attach the bound
@@ -383,11 +392,12 @@ impl ChannelModerationRuntime {
         };
         let edit = if collapse {
             self.executor
-                .edit_interaction_response_with_components_and_blocked_retry(
+                .edit_interaction_response_with_components(
                     interaction.application_id.get(),
                     &interaction.token,
                     text,
                     &[],
+                    crate::LanePolicy::ReceiptBounded,
                 )
                 .await
         } else if let Some(digest32) = preview_buttons {
@@ -423,29 +433,32 @@ impl ChannelModerationRuntime {
                 ],
             })];
             self.executor
-                .edit_interaction_response_with_components_and_blocked_retry(
+                .edit_interaction_response_with_components(
                     interaction.application_id.get(),
                     &interaction.token,
                     text,
                     &components,
+                    crate::LanePolicy::ReceiptBounded,
                 )
                 .await
         } else if matches!(&result, Ok(Some(reply)) if reply.outcome == "channel_inspect") {
             // Staff must see their bounded saved reason verbatim. The shared
             // private-view edit still disables all allowed_mentions explicitly.
             self.executor
-                .edit_interaction_response_without_mention_neutralization_with_blocked_retry(
+                .edit_interaction_response_without_mention_neutralization(
                     interaction.application_id.get(),
                     &interaction.token,
                     text,
+                    crate::LanePolicy::Receipt,
                 )
                 .await
         } else {
             self.executor
-                .edit_interaction_response_with_blocked_retry(
+                .edit_interaction_response(
                     interaction.application_id.get(),
                     &interaction.token,
                     text,
+                    crate::LanePolicy::Receipt,
                 )
                 .await
         };
@@ -615,6 +628,10 @@ impl ChannelModerationRuntime {
                 return Ok(reply);
             }
         };
+        #[expect(
+            clippy::expect_used,
+            reason = "request row channel_id was populated during request validation"
+        )]
         let channel = request
             .row
             .channel_id
@@ -628,15 +645,23 @@ impl ChannelModerationRuntime {
             self.audit_refusal(request, &reply).await?;
             return Ok(reply);
         }
-        let prepared = match self.prepare(action, request, expected).await? {
-            Ok(prepared) => prepared,
-            Err(text) => {
+        let prepared = match self.prepare(action, request, expected).await {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(text)) => {
                 let reply = ChannelReply::refused(text);
                 if !self.finish(&ticket, request, &reply, None).await? {
                     return Ok(ChannelReply::uncertain());
                 }
                 return Ok(reply);
             }
+            Err(ChannelRuntimeError::NotStarted) => {
+                let reply = ChannelReply::refused(NOT_STARTED_REPLY);
+                if !self.finish(&ticket, request, &reply, None).await? {
+                    return Ok(ChannelReply::uncertain());
+                }
+                return Err(ChannelRuntimeError::NotStarted);
+            }
+            Err(error) => return Err(error),
         };
         let (reply, cleanup) = match self.dispatch(&prepared.call).await {
             Ok(result) => {
@@ -1206,6 +1231,10 @@ impl ChannelModerationRuntime {
         request: &Request,
         expected: Option<PreviewedWrite>,
     ) -> Result<Result<Prepared, String>, ChannelRuntimeError> {
+        #[expect(
+            clippy::expect_used,
+            reason = "request row channel_id was populated during request validation"
+        )]
         let channel_id = request.row.channel_id.clone().expect("validated channel");
         let guild_id = request.row.guild_id.clone();
         let reason = request.row.reason.clone();
@@ -1213,6 +1242,10 @@ impl ChannelModerationRuntime {
             ModerationAction::Purge => Prepared {
                 call: ChannelCall::Purge {
                     channel_id,
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "purge request validation requires a numeric count"
+                    )]
                     count: request.numeric.expect("validated count"),
                     reason,
                 },
@@ -1222,6 +1255,10 @@ impl ChannelModerationRuntime {
             ModerationAction::Slowmode => Prepared {
                 call: ChannelCall::Slowmode {
                     channel_id,
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "slowmode request validation requires numeric seconds"
+                    )]
                     seconds: request.numeric.expect("validated seconds"),
                     reason,
                 },
@@ -1229,7 +1266,11 @@ impl ChannelModerationRuntime {
                 rejected_seed: None,
             },
             ModerationAction::Lockdown => {
-                let prior_record = self.store.get_lockdown(&channel_id).await?;
+                let prior_record = self
+                    .store
+                    .get_lockdown(&channel_id)
+                    .await
+                    .map_err(|_| ChannelRuntimeError::NotStarted)?;
                 if prior_record
                     .as_ref()
                     .is_some_and(|r| r.guild_id != guild_id)
@@ -1296,7 +1337,15 @@ impl ChannelModerationRuntime {
                         &reason,
                         &request.row.created_at,
                     )
-                    .await?;
+                    .await
+                    // An unknown commit may still land late, so it keeps the lane.
+                    .map_err(|failure| {
+                        if definitive_database_rejection(&failure) {
+                            ChannelRuntimeError::NotStarted
+                        } else {
+                            failure.into()
+                        }
+                    })?;
                 Prepared {
                     call: ChannelCall::PutOverwrite {
                         channel_id,
@@ -1317,7 +1366,11 @@ impl ChannelModerationRuntime {
                 }
             }
             ModerationAction::Unlock => {
-                let rec = self.store.get_lockdown(&channel_id).await?;
+                let rec = self
+                    .store
+                    .get_lockdown(&channel_id)
+                    .await
+                    .map_err(|_| ChannelRuntimeError::NotStarted)?;
                 if rec.as_ref().is_some_and(|r| r.guild_id != guild_id) {
                     return Ok(Err("Recovery guild does not match this channel.".to_owned()));
                 }
@@ -1389,6 +1442,10 @@ impl ChannelModerationRuntime {
             outcome: reply.outcome.clone(),
             idempotency_key: interaction.id.to_string(),
             metadata_json: json!({"stage": "validation", "cause": "missing_context"}).to_string(),
+            #[expect(
+                clippy::expect_used,
+                reason = "UTC OffsetDateTime always formats as RFC 3339"
+            )]
             created_at: time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("UTC formats"),
@@ -1542,6 +1599,10 @@ fn request(interaction: &Interaction, action: ModerationAction) -> Option<Reques
             outcome: "refused".to_owned(),
             idempotency_key: interaction.id.to_string(),
             metadata_json,
+            #[expect(
+                clippy::expect_used,
+                reason = "UTC OffsetDateTime always formats as RFC 3339"
+            )]
             created_at: time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("UTC formats"),
@@ -1587,6 +1648,10 @@ fn confirm_request_row(
             outcome: "refused".to_owned(),
             idempotency_key: confirm_id,
             metadata_json: json!({"preview_request_id": pending.preview_request_id}).to_string(),
+            #[expect(
+                clippy::expect_used,
+                reason = "UTC OffsetDateTime always formats as RFC 3339"
+            )]
             created_at: at
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("UTC formats"),

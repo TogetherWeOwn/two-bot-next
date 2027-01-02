@@ -303,6 +303,8 @@ async fn every_registered_job_reports_success_in_seconds() {
             crate::automod_gateway::JOB_NAME,
             crate::retention_jobs::NAME,
             crate::event_social::NAME,
+            crate::retention_alerts::NAME,
+            crate::retention_unqueued::NAME,
             crate::giveaway_runtime::REFRESH_JOB,
             crate::giveaway_runtime::DRAW_JOB,
         ])

@@ -22,7 +22,6 @@
 //!         guild: &str,
 //!         observation: &Mutex<()>,
 //!         shutdown: &watch::Receiver<bool>,
-//!         rank_heal: bool,
 //!         gate: &JobGate,
 //!     ) -> Result<(), ErrorClass>;
 //! }

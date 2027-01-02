@@ -27,6 +27,7 @@ use two_bot_core::backup::{
 pub fn print_server_usage() {
     println!("{}", crate::preflight::USAGE);
     print!("{}", crate::erasure_cli::USAGE);
+    print!("{}", crate::repeat_privacy_cli::USAGE);
     print!("{}", crate::moderation_cli::USAGE);
     print!("{}", crate::moderation_release_cli::USAGE);
     print!("{}", crate::member_cli::USAGE);
@@ -80,12 +81,7 @@ async fn open_pool_with_tls(
     url: &str,
     tls: two_bot_core::database_tls::TlsPolicy,
 ) -> Result<sqlx::PgPool, &'static str> {
-    two_bot_core::database_url::validate(url)?;
-    two_bot_core::database_tls::enforce(url, tls)?;
-    let options = two_bot_core::database_tls::apply(
-        two_bot_core::database_url::connect_options(url).map_err(|_| "invalid database URL")?,
-        tls,
-    );
+    let options = two_bot_core::database_tls::connect_options(url, tls)?;
     let options = options.options([backup_statement_timeout_option()]);
     backup_pool_options()
         .connect_with(options)
@@ -242,8 +238,8 @@ two-bot operator commands
       operations (code=guild_restore_apply_failed).
 ";
 
-/// The subcommands whose help is `USAGE`; `db` and `erase-member` parse
-/// their own.
+/// The subcommands whose help is `USAGE`; `db`, `erase-member` and
+/// `repeat-privacy` parse their own.
 const SUBCOMMANDS: [&str; 5] = [
     "backup",
     "restore",
@@ -318,6 +314,7 @@ pub async fn dispatch(args: &[String]) -> i32 {
     match args[0].as_str() {
         "db" => crate::database_roles_cli::dispatch(&args[1..]).await,
         "erase-member" => crate::erasure_cli::dispatch(&args[1..]).await,
+        "repeat-privacy" => crate::repeat_privacy_cli::dispatch(&args[1..]).await,
         "reconcile-member" => crate::member_cli::dispatch(&args[1..]).await,
         "reconcile-event" => crate::event_cli::dispatch(&args[1..]).await,
         "backup" => cmd_backup().await,
@@ -580,7 +577,7 @@ async fn cmd_restore(args: &[String]) -> i32 {
     match dump::restore(&pool, Path::new(&file)).await {
         Ok(report) => {
             println!("restore: dump taken {}", report.manifest.created_at);
-            warn_missing_dump_tables(&report.manifest);
+            warn_missing_dump_data(&report.manifest);
             println!(
                 "restore: migrations in dump: {}",
                 if report.manifest.schema_migrations.is_empty() {
@@ -605,6 +602,12 @@ async fn cmd_restore(args: &[String]) -> i32 {
             }
             for (table, count) in &report.initialized_tables {
                 eprintln!("restore: WARNING: {table}: initialized {count} schema-required baseline row(s), not archived data");
+            }
+            if report.queued_guild_purges > 0 {
+                eprintln!(
+                    "restore: {} server purge(s) queued: the target had purged or queued these servers, and the archive may be older. The bot deletes them only once Discord confirms it is out. Keep the website stopped until the queue is empty (runbook: Restore a backup)",
+                    report.queued_guild_purges
+                );
             }
             if report.missing_member_ban_ownership {
                 eprintln!(
@@ -698,13 +701,21 @@ fn voice_replay_warnings(manifest: &dump_file::DumpManifest) -> Vec<&'static str
     warnings
 }
 
-fn warn_missing_dump_tables(manifest: &dump_file::DumpManifest) {
+fn warn_missing_dump_data(manifest: &dump_file::DumpManifest) {
     let missing = manifest.missing_tables();
     if !missing.is_empty() {
         eprintln!(
             "restore: WARNING: v{} dump lacks tables that will be cleared (settings revision singleton resets to zero): {}",
             manifest.version,
             missing.join(", ")
+        );
+    }
+    let unmarked = manifest.missing_rowless_allocators();
+    if !unmarked.is_empty() {
+        eprintln!(
+            "restore: WARNING: v{} dump has no position for {}. A fresh target may reuse these ids",
+            manifest.version,
+            unmarked.join(", ")
         );
     }
 }
@@ -721,7 +732,7 @@ async fn cmd_restore_dry_run(file: &str, url: Option<&str>) -> i32 {
 
     println!("restore: --dry-run of {file}");
     println!("restore: dump taken {}", contents.manifest.created_at);
-    warn_missing_dump_tables(&contents.manifest);
+    warn_missing_dump_data(&contents.manifest);
     eprintln!("restore: apply refuses a destination with moderation history; preserve it and use a fresh migrated target");
     eprintln!("restore: apply quarantines all executable imported expiries, even accepted snapshots; keep moderation off pending authoritative reconciliation of both histories");
     if !contents
@@ -1115,15 +1126,8 @@ async fn governed_guild_config_api(
     }
     let url = env_var("TWO_DATABASE_URL").ok_or("TWO_DATABASE_URL admission authority required")?;
     let tls = tls_policy_from_env().map_err(|_| "Discord admission authority unavailable")?;
-    two_bot_core::database_url::validate(&url)
+    let options = two_bot_core::database_tls::connect_options(&url, tls)
         .map_err(|_| "Discord admission authority unavailable")?;
-    two_bot_core::database_tls::enforce(&url, tls)
-        .map_err(|_| "Discord admission authority unavailable")?;
-    let options = two_bot_core::database_tls::apply(
-        two_bot_core::database_url::connect_options(&url)
-            .map_err(|_| "Discord admission authority unavailable")?,
-        tls,
-    );
     let options = options.options([guild_config_statement_timeout_option()]);
     let pool = guild_config_admission_pool_options()
         .connect_with(options)

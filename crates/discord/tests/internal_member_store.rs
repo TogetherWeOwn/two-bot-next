@@ -53,7 +53,6 @@ fn executor(mock: &MockRest) -> ActionExecutor {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; CI explicitly runs this suite"]
 async fn dispatched_member_errors_keep_the_unknown_fence() {
     let db = TestDb::new().await;
     let store = InternalActionStore::new(db.pool.clone());
@@ -89,7 +88,6 @@ async fn dispatched_member_errors_keep_the_unknown_fence() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; CI explicitly runs this suite"]
 async fn replay_returns_recorded_member_outcome_without_another_rest_call() {
     let db = TestDb::new().await;
     let store = InternalActionStore::new(db.pool.clone());
@@ -186,7 +184,6 @@ async fn replay_returns_recorded_member_outcome_without_another_rest_call() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; CI explicitly runs this suite"]
 async fn redirects_never_persist_success_or_forward_credentials() {
     let db = TestDb::new().await;
     let store = InternalActionStore::new(db.pool.clone());
@@ -264,7 +261,6 @@ async fn redirects_never_persist_success_or_forward_credentials() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; CI explicitly runs this suite"]
 async fn uncertain_role_intent_retains_resolved_role_after_configuration_remapping() {
     let db = TestDb::new().await;
     let store = InternalActionStore::new(db.pool.clone());
@@ -395,7 +391,6 @@ async fn uncertain_role_intent_retains_resolved_role_after_configuration_remappi
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; CI explicitly runs this suite"]
 async fn uncertain_response_retains_fence_and_disabled_action_never_sends() {
     let db = TestDb::new().await;
     let store = InternalActionStore::new(db.pool.clone());
@@ -462,7 +457,6 @@ async fn uncertain_response_retains_fence_and_disabled_action_never_sends() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; CI explicitly runs this suite"]
 async fn repeated_json_key_refuses_before_claim_or_rest() {
     let db = TestDb::new().await;
     let store = InternalActionStore::new(db.pool.clone());

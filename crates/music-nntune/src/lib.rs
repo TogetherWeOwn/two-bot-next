@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -51,6 +51,8 @@ pub struct Client {
     session_id: Option<String>,
     /// The status of the first play-path refusal of this key, or zero.
     refused: AtomicU16,
+    /// NNTune gave this client a fixed grant and it has no session ID.
+    unpinned: AtomicBool,
     http: reqwest::Client,
     #[cfg(any(test, feature = "fixture"))]
     capture: Option<Capture>,
@@ -85,6 +87,7 @@ impl Client {
             key: key.to_owned(),
             session_id: None,
             refused: AtomicU16::new(0),
+            unpinned: AtomicBool::new(false),
             http,
             #[cfg(any(test, feature = "fixture"))]
             capture: None,
@@ -129,6 +132,11 @@ impl Client {
     /// NNTune refused this key on a play, heartbeat or end; no later play can succeed.
     pub fn refused(&self) -> Option<StatusCode> {
         StatusCode::from_u16(self.refused.load(Ordering::Relaxed)).ok()
+    }
+
+    /// NNTune gave a fixed grant, which needs [`Client::with_session_id`]; renewable grants do not.
+    pub fn needs_session_id(&self) -> bool {
+        self.unpinned.load(Ordering::Relaxed)
     }
 
     async fn api<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T, Error> {
@@ -323,6 +331,7 @@ impl Playback {
         play.session = session;
         if play.fixed() {
             if self.client.session_id.is_none() {
+                self.client.unpinned.store(true, Ordering::Relaxed);
                 return Err(Error::Contract);
             }
             self.uncertain = None;

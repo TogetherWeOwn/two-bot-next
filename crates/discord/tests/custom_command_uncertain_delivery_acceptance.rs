@@ -25,9 +25,6 @@
 //! and records `delivery_failed`, so the uncertain tests fail on the variant
 //! and on the definitive fact. Loopback REST only; the database is
 //! agent-testdb or the credential-free CI Postgres service.
-//!
-//! The required `sweep-ignored` CI leg runs the `#[ignore]` database tests,
-//! which satisfies the test-inventory gate.
 
 #[allow(dead_code)]
 mod common;
@@ -183,7 +180,6 @@ fn ok_receipt() -> ScriptedResponse {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn uncertain_completion_500_is_unknown_without_failed_fact_or_resend() {
     let pool = test_pool().await;
     seed_faq(&pool, "hello").await;
@@ -212,7 +208,6 @@ async fn uncertain_completion_500_is_unknown_without_failed_fact_or_resend() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn successful_completion_audit_is_preserved() {
     let pool = test_pool().await;
     seed_faq(&pool, "Hi {user} {username} in {server} {channel}").await;
@@ -246,7 +241,6 @@ async fn successful_completion_audit_is_preserved() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn absent_and_disabled_commands_stay_silent() {
     let pool = test_pool().await;
     seed_faq(&pool, "hello").await;
@@ -286,7 +280,6 @@ struct AuditRow {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn completion_audit_rows_carry_no_template_or_rendered_content() {
     let pool = test_pool().await;
     seed_faq(&pool, "audit marker xyzzy {user}").await;

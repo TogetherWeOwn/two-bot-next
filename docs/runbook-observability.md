@@ -75,7 +75,11 @@ logs, strip `RAY0000000` and lowercase the remainder. Sampled HTTP root spans
 carry the full `request_id` attribute. Every small plain-text GET error from the bot Worker (404, 401, 429, 5xx)
 shows `Ref:` with the response ID; `withRequestId` adds it, so signed POST
 bodies, JSON and larger bodies stay unchanged. `container_probe_failed` logs the
-same `request_id`. Unexpected HTTP exceptions and dashboard polls show `Ref:`
+same `request_id`. So do `ownership_refused`, `ops_control_refused`, `ops_proxy_failed` and the accepted
+ops change lines (`ops_config_put`, `ops_kill_switch`, `deletion_review_closed`). `ops_proxy_failed` is a 502 or 504
+on an ops read: `path` is the container route and `reason` is `fetch_failed`, `timeout`,
+`upstream_status` (with `upstream_status`), `body_failed` or `body_too_large`. An `ownership_refused` line from
+startup, a scheduled tick or a Music callback has no `request_id`. Unexpected HTTP exceptions and dashboard polls show `Ref:`
 too, as do Music Lyrics; a card refusal shows plain text and logs `music_interaction_refused`, which carries a
 bounded `reason` (`refused` or `rpc_failure`).
 Redirect failure logs and `worker_request_failed` include the full ID and a
@@ -108,7 +112,7 @@ launch evidence.
 ### Use the verified deploy output
 
 Use the first attempt of the successful `deploy-music-production` workflow
-dispatched from `main` with the `release` or `production` action. Take the full Music source
+dispatched from a `production-*` tag (from `main` before the tag rule) with the `release` or `production` action. Take the full Music source
 SHA from the dispatch input in the run title. Set `run_id` and `music_sha`
 from that run. The capture command selects the successful `music production`
 job from the run's first attempt.
@@ -137,7 +141,7 @@ job_id=$(gh run view "$run_id" -R TogetherWeOwn/two-bot-next --attempt 1 \
   --json workflowName,event,headBranch,conclusion,displayTitle,jobs |
   jq -er --arg sha "$music_sha" '
     select(.workflowName == "deploy-music-production" and .event == "workflow_dispatch"
-      and .headBranch == "main" and .conclusion == "success"
+      and (.headBranch == "main" or (.headBranch | startswith("production-"))) and .conclusion == "success"
       and (.displayTitle == "music release \($sha)" or .displayTitle == "music production \($sha)"))
     | [.jobs[] | select(.name == "music production" and .conclusion == "success")]
     | select(length == 1) | .[0].databaseId')

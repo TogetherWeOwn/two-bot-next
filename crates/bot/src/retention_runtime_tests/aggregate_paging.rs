@@ -53,17 +53,16 @@ struct Passes {
 impl Passes {
     fn new(pool: &PgPool, mode: RetentionMode) -> Self {
         Self {
-            action: job(pool.clone(), mode).action,
+            action: job(pool.clone(), mode, Arc::default()).action,
         }
     }
 
     async fn pass(&self) -> (Result<(), ErrorClass>, String) {
-        let capture = crate::tracing_capture::global();
-        let offset = capture.text().len();
+        let mark = crate::tracing_capture::global().mark();
         let result = tokio::time::timeout(Duration::from_secs(30), (self.action)())
             .await
             .expect("retention pass must complete within fixture deadline");
-        (result, capture.text()[offset..].to_owned())
+        (result, mark.text())
     }
 }
 

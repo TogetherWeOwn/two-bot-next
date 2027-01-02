@@ -82,6 +82,7 @@ from concurrent.futures import Future
 from urllib.parse import urlsplit
 
 from script_intake import (
+    METRICS_BODY_BYTES,
     decode_legacy_json,
     no_redirect_opener,
     read_with_overflow,
@@ -116,7 +117,6 @@ LIMIT_UNCERTAIN = "room user_limit write was not verified"
 
 MAX_BODY_BYTES = 64 * 1024
 BODY_CAP = MAX_BODY_BYTES
-METRICS_BODY_BYTES = 128 * 1024
 
 TIMING_CAP_SECONDS = 600.0
 TIMING_REFUSAL = ("timing input must be a finite number of seconds above 0 "
@@ -452,20 +452,15 @@ def evaluate(obs):
 
 def refusal_suffix(obs):
     refused = obs.get("refused_delta") or {}
-    total = sum(refused.values())
     received = obs.get("received_delta")
     if received is None and not refused:
         return ""
-    parts = []
-    if received is not None:
-        parts.append(f"received={received:g}")
-    for reason in sorted(refused):
-        if refused[reason]:
-            parts.append(f"{reason}={refused[reason]:g}")
-    if not parts:
+    refused_parts = [f"{reason}={refused[reason]:g}" for reason in sorted(refused) if refused[reason]]
+    if not refused_parts:
         if received is not None:
             return f"; joins received={received:g}, no refusals"
         return ""
+    parts = [f"received={received:g}", *refused_parts] if received is not None else refused_parts
     return "; joins " + ", ".join(parts)
 
 

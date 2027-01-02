@@ -168,14 +168,13 @@ Controller command (only when bounded admission is deployed):
 
 ```sh
 python3 scripts/cargo_cache.py run -- test -p two-bot-core --test automod_corpus -- --nocapture
-python3 scripts/cargo_cache.py run -- clippy -p two-bot-core --test automod_corpus -- -D warnings
+python3 scripts/cargo_cache.py run -- clippy -p two-bot-core --test automod_corpus -- -D warnings \
+  -A clippy::unwrap_used -A clippy::expect_used -A unfulfilled_lint_expectations
 cargo fmt --all -- --check
 ```
 
 Hosted `check` already runs `--workspace --test '*'` and all-target clippy, so this
 new integration target is included without adding workflows/dependencies.
-Required exact-head gates remain `check` (fmt/clippy/tests/cargo-deny), `pr-lint`
-and `gitleaks`. The PR must be independently reviewed and squash-merged.
 
 Initial controller evidence: bounded wrapper refused with exit 75,
 `not a real directory: /paperclip/.cache/two-bot-next-bounded`; Cargo was also not

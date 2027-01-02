@@ -13,8 +13,6 @@ use time::OffsetDateTime;
 
 use crate::audit::{delivery_nonce, AuditChannel, AuditEvent, AuditKind};
 
-pub const DELIVERY_LEASE_SECONDS: i64 = 300;
-pub const MAX_PENDING_ROWS: i64 = 25;
 /// Preflight-only failures park the row out of queue discovery for this long.
 /// Retry scheduling, never a POST attempt count; a later preparation clears it.
 pub const PREFLIGHT_DEFER_SECONDS: i64 = 60;
@@ -208,6 +206,68 @@ impl AuditStore {
         .await?
         .rows_affected()
             == 1)
+    }
+
+    /// Record a batch of audit rows inside one transaction after taking the
+    /// shared `member_erasure` lock and verifying `guard`. Returns whether each
+    /// row was newly inserted.
+    pub async fn record_batch_guarded(
+        &self,
+        rows: &[(&AuditEvent, Option<&str>)],
+        guard: &crate::privacy::GatewayRecordGuard,
+    ) -> Result<Vec<bool>, AuditStoreError> {
+        let mut prepared = Vec::with_capacity(rows.len());
+        for (event, mirror_channel_id) in rows {
+            let metadata: serde_json::Value = serde_json::from_str(&event.metadata_json)
+                .map_err(|_| AuditStoreError::Invalid("metadata JSON"))?;
+            if !metadata.is_object() || event.channel != AuditChannel::for_kind(event.kind) {
+                return Err(AuditStoreError::Invalid("metadata object or kind/channel"));
+            }
+            let mirror = mirror_channel_id.filter(|id| !id.is_empty());
+            let nonce = mirror.map(|_| delivery_nonce(&event.entry_id));
+            prepared.push((*event, mirror, nonce));
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        crate::privacy::hold_erasure_lock_in(&mut tx, &guard.guild_id).await?;
+        if !crate::privacy::record_vouches_in(&mut tx, guard).await? {
+            tx.rollback().await?;
+            return Err(AuditStoreError::Db(crate::privacy::record_changed_error()));
+        }
+        let mut outcomes = Vec::with_capacity(prepared.len());
+        for (event, mirror, nonce) in prepared {
+            let inserted = sqlx::query(
+                "INSERT INTO operational_audit_log
+                 (entry_id, event_kind, guild_id, occurred_at, actor_id, target_id,
+                  source_channel_id, destination_channel_id, message_id, action,
+                  metadata_json, created_at, mirror_channel_id, delivery_state, delivery_nonce)
+                 VALUES ($1,$2,$3,$4::timestamptz,$5,$6,$7,$8,$9,$10,$11,clock_timestamp(),$12,$13,$14)
+                 ON CONFLICT (entry_id) DO NOTHING",
+            )
+            .bind(&event.entry_id)
+            .bind(event.kind.as_str())
+            .bind(&event.guild_id)
+            .bind(&event.occurred_at)
+            .bind(&event.actor_id)
+            .bind(&event.target_id)
+            .bind(&event.source_channel_id)
+            .bind(&event.destination_channel_id)
+            .bind(&event.message_id)
+            .bind(&event.action)
+            .bind(&event.metadata_json)
+            .bind(mirror)
+            .bind(if mirror.is_some() { "pending" } else { "none" })
+            .bind(nonce)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+            outcomes.push(inserted);
+        }
+        tx.commit().await?;
+        Ok(outcomes)
     }
 
     pub async fn get(&self, entry_id: &str) -> Result<Option<StoredAudit>, AuditStoreError> {

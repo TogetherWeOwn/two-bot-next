@@ -19,6 +19,13 @@ the Worker and Durable Object in front of the Container, and public-repo hygiene
 secrets, private links or account identifiers here). The full analysis is the
 [threat model](docs/threat-model.md).
 
+## Music starts
+
+The selected player checks that the requesting member is in the voice channel and has
+View Channel, Connect and Use Application Commands there. A failed Discord check
+refuses the start. The Worker does not try another player's credentials after a refusal.
+Discord cannot make its last permission check atomic with playback.
+
 ## Secret handling
 
 Store credentials and credential-bearing URLs in `two_bot_core::Secret<T>`. `Debug`
@@ -31,7 +38,7 @@ rotate keys, encrypt memory, or provide zeroization.
 
 Do not print raw sqlx connection errors, parser errors, task panics, or remote HTTP bodies.
 They can echo credentials. Database URLs are parsed through
-`database_url::connect_options`; re-audit the query-key allowlist in `database_url.rs` on
+`database_tls::connect_options`; re-audit the query-key allowlist in `database_url.rs` on
 SQLx upgrades.
 
 

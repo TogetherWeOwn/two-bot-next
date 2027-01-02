@@ -458,10 +458,11 @@ impl InteractionRuntime {
     ) -> Result<bool, crate::DiscordError> {
         if self
             .executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &deferred_response(true),
+                crate::LanePolicy::InteractionCallback,
             )
             .await
             .is_err()
@@ -533,6 +534,20 @@ impl InteractionRuntime {
         interaction: Interaction,
         announcements_live: bool,
     ) -> Result<crate::rsvp::PreparedRsvp, crate::DiscordError> {
+        let start_by = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS);
+        self.prepare_before(interaction, announcements_live, start_by)
+            .await
+    }
+
+    /// [`Self::prepare`] for a press that had to wait: no acknowledgement starts
+    /// after `start_by`.
+    pub async fn prepare_before(
+        &self,
+        interaction: Interaction,
+        announcements_live: bool,
+        start_by: tokio::time::Instant,
+    ) -> Result<crate::rsvp::PreparedRsvp, crate::DiscordError> {
         let application_id = self
             .application_id
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -552,6 +567,7 @@ impl InteractionRuntime {
             &self.executor,
             interaction,
             announcements_live,
+            start_by,
         )
         .await
     }
@@ -564,6 +580,21 @@ impl InteractionRuntime {
             prepared,
             &self.pool,
             &self.executor,
+            self.classifier_provider(),
+        )
+        .await
+    }
+
+    /// [`Self::complete`] for an RSVP that must not hold up others.
+    pub async fn complete_giving_way(
+        &self,
+        prepared: crate::rsvp::PreparedRsvp,
+        way: crate::give_way::GiveWay,
+    ) -> Result<bool, crate::DiscordError> {
+        crate::rsvp::complete_rsvp_interaction(
+            prepared,
+            &self.pool,
+            &self.executor.giving_way(way),
             self.classifier_provider(),
         )
         .await
@@ -693,20 +724,30 @@ impl InteractionRuntime {
     /// ordered announcements bit from this instead of the poller snapshot.
     /// No process-global installation; production runtimes never set it.
     pub fn set_live_settings(&self, live: two_bot_core::settings::LiveSettings) {
-        *self
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical section only replaces an Option<LiveSettings>"
+        )]
+        let mut slot = self
             .live_override
             .lock()
-            .expect("interaction live override") = Some(live);
+            .expect("interaction live override");
+        *slot = Some(live);
     }
 
     /// Installed per-instance live source, if any. Gateway reception reads
     /// the poller snapshot when this is `None`, so production behavior is
     /// unchanged.
     pub fn live_settings_override(&self) -> Option<two_bot_core::settings::LiveSettings> {
-        self.live_override
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical section only clones an Option<LiveSettings>"
+        )]
+        let slot = self
+            .live_override
             .lock()
-            .expect("interaction live override")
-            .clone()
+            .expect("interaction live override");
+        slot.clone()
     }
 
     /// Current application pin (0 = unpinned). READY callers check this before
@@ -735,12 +776,6 @@ impl InteractionRuntime {
     pub fn test_application_id(&self) -> u64 {
         self.application_id
             .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Test-only lazy bot-user resolution: proves a READY-stored identity is
-    /// retained without HTTP even when the identity lookup would fail.
-    pub async fn test_resolved_bot_user_id(&self) -> u64 {
-        self.bot_user_id().await
     }
 
     /// A read-only lookup has a one-second budget, leaving time for the
@@ -774,10 +809,11 @@ impl InteractionRuntime {
         }
         let reply = result.unwrap_or_else(|error| error.replace("lfg-list", command));
         self.executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &text_response(InteractionReply::new(reply, true)),
+                crate::LanePolicy::InteractionCallback,
             )
             .await?;
         Ok(true)
@@ -820,10 +856,11 @@ impl InteractionRuntime {
                 .and_then(|pilot| crate::lfg_list::pilot_channel(pilot, interaction));
             if channel.is_none() {
                 self.executor
-                    .answer_interaction_with_blocked_retry(
+                    .answer_interaction(
                         interaction.id.get(),
                         &interaction.token,
                         &text_response(InteractionReply::new(PILOT_REFUSAL, true)),
+                        crate::LanePolicy::InteractionCallback,
                     )
                     .await?;
                 return Ok(true);
@@ -849,10 +886,11 @@ impl InteractionRuntime {
                 ..
             } => {
                 self.executor
-                    .answer_interaction_with_blocked_retry(
+                    .answer_interaction(
                         interaction.id.get(),
                         &interaction.token,
                         &refusal_response(refusal),
+                        crate::LanePolicy::InteractionCallback,
                     )
                     .await?;
                 return Ok(true);
@@ -957,13 +995,14 @@ impl InteractionRuntime {
         };
         if let Err(LfgError::CoolingDown) = &request {
             self.executor
-                .answer_interaction_with_blocked_retry(
+                .answer_interaction(
                     interaction.id.get(),
                     &interaction.token,
                     &text_response(InteractionReply::new(
                         LfgError::CoolingDown.to_string(),
                         true,
                     )),
+                    crate::LanePolicy::InteractionCallback,
                 )
                 .await?;
             return Ok(true);
@@ -984,10 +1023,11 @@ impl InteractionRuntime {
         // Acknowledge before locks, SQL or paced REST can exceed Discord's 3 s window.
         // https://docs.discord.com/developers/interactions/receiving-and-responding#interaction-response
         self.executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &deferred,
+                crate::LanePolicy::InteractionCallback,
             )
             .await?;
         let seat_edit_request = matches!(&request, Ok(LfgRequest::EditSeats { .. }));
@@ -1047,10 +1087,11 @@ impl InteractionRuntime {
             }
         };
         self.executor
-            .edit_interaction_response_with_blocked_retry(
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 &reply,
+                crate::LanePolicy::Receipt,
             )
             .await?;
         Ok(true)

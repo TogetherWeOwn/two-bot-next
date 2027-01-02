@@ -5,6 +5,7 @@ import { MUSIC_HOST } from "../src/music-bridge.ts";
 import { MusicBot } from "../src/music/bot.ts";
 import { sendCard, type CardUpdate } from "../src/music/card.ts";
 import emojis from "../src/music/emojis.json" with { type: "json" };
+import { discordAnswer } from "./fixtures/music-discord.ts";
 
 const GUILD = "100000000000000001";
 const A = "200000000000000001";
@@ -121,9 +122,8 @@ test("concurrent enqueues share a launch and require the member to still be in v
     return outcome.clone();
   } }) });
   t.mock.method(globalThis, "fetch", async (url: string) => {
-    assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
     if (replacement) values.set("session", { ...SESSION, epoch: 4 });
-    return Response.json({ user_id: member, channel_id: channel });
+    return discordAnswer(url, { guild: GUILD, voice: { [member]: channel } });
   });
   const recording = "10000000-0000-4000-8000-000000000001";
   const enqueue = (next = false) => instance.enqueue(room, member, recording, 1000, Date.now() + 40_000, next);
@@ -142,6 +142,28 @@ test("concurrent enqueues share a launch and require the member to still be in v
   replacement = true;
   assert.equal(await enqueue(true), 409);
   assert.equal(queued.length, 4, "neither a different channel nor a replaced lease reaches the queue");
+});
+
+test("a replacement during the final Discord reads blocks dispatch even if destroy leaves the player running", async (t) => {
+  const { instance, runtime, values } = bot(SESSION);
+  const member = "500000000000000001";
+  const pending: Promise<unknown>[] = [];
+  Object.assign(instance.ctx, { waitUntil: (work: Promise<unknown>) => pending.push(work) });
+  instance.destroy = async () => {};
+  const send = t.mock.fn(async () => new Response(null, { status: 410 }));
+  Object.assign(runtime, { getTcpPort: () => ({ fetch: send }) });
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (String(url).endsWith(`/channels/${A}`) && ++reads === 2) {
+      const save = new Request("https://music.internal/save", { method: "POST", body: JSON.stringify("replaced") });
+      assert.equal((await instance.checkpoint(3, KEY, save)).status, 204);
+      await Promise.all(pending);
+    }
+    return discordAnswer(url, { guild: GUILD, voice: { [member]: A } });
+  });
+  assert.equal(await instance.join(SESSION, member, Date.now() + 10_000), 409);
+  assert.equal((values.get("session") as typeof SESSION).phase, "retiring");
+  assert.equal(send.mock.callCount(), 0);
 });
 
 test("player controls never start the container or cross a replacement epoch during voice readback", async (t) => {
@@ -307,7 +329,7 @@ test("autoplay rechecks voice after guild admission and returns a name only on c
   assert.deepEqual(await (await pick("04".repeat(16))).json(), { attempt_id: "04".repeat(16), show_name: false });
   assert.deepEqual(calls.splice(0), ["admit", "voice", "confirm", "settle"]);
   show_name = true;
-  assert.deepEqual(await (await pick("05".repeat(16))).json(), { attempt_id: "05".repeat(16), show_name: true, display_name: "Name canary" });
+  assert.deepEqual(await (await pick("05".repeat(16))).json(), { attempt_id: "05".repeat(16), show_name: true });
 });
 
 test("similar autoplay uses the private catalogue and holds admission through the actor commit", async () => {
@@ -403,6 +425,25 @@ test("a launch hands its container the complete NNTune configuration", async () 
   const { NNTUNE_PLAYBACK_SESSION_ID: session, ...credentials } = bindings;
   assert.deepEqual(credentials, nntune);
   assert.match(String(session), /^[a-f0-9]{32}$/);
+});
+
+test("a slot with a missing or malformed app ID starts without a playback session", async () => {
+  const nntune = { NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com" };
+  const launched = async (app: string | undefined, qualification?: true) => {
+    const fresh = bot(undefined, false, 3);
+    Object.assign(fresh.instance.env, nntune, { MUSIC_BOT_APP_1: app, MUSIC_BOT_APP_2: OTHER_APP });
+    await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4, qualification });
+    const vars: Record<string, string> = JSON.parse(fresh.calls[0]!).startOptions.envVars;
+    return { vars, nntune: Object.fromEntries(Object.entries(vars).filter(([name]) => name.startsWith("NNTUNE_"))) };
+  };
+  for (const app of [undefined, "", "malformed-app", `0${APP}`, `${APP}x`, ` ${APP}`, `${APP}\n`, "4".repeat(21)]) {
+    const { vars, nntune: passed } = await launched(app);
+    assert.deepEqual(passed, nntune, JSON.stringify(app));
+    assert.equal(vars.MUSIC_IDENTITY, "1");
+    if (app) assert.ok(!Object.values(vars).includes(app), JSON.stringify(app));
+    assert.deepEqual((await launched(app, true)).nntune, {});
+  }
+  assert.match((await launched(APP)).nntune.NNTUNE_PLAYBACK_SESSION_ID!, /^[a-f0-9]{32}$/);
 });
 
 test("only the chosen application inventory reaches a normal launch, with its guild accent", async () => {

@@ -207,28 +207,9 @@ pub enum FeedRemovalEvidence {
     },
 }
 
-/// Outcome of an attempted relay pause. Only the `enabled`/`updated_at`
-/// columns ever change: URL, destination, seen-item/high-water state and the
-/// delivery/nonce ledger are preserved verbatim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FeedPauseOutcome {
-    /// The relay was enabled and is now paused.
-    Paused,
-    /// The relay was already paused; no columns changed.
-    AlreadyPaused,
-    /// No relay with that id exists in this guild; nothing changed.
-    Missing,
-    /// The relay stays enabled because unresolved pending delivery evidence
-    /// exists. Pausing would strand recovery behind disabled discovery
-    /// (`pending_deliveries` only reads enabled relays), so the member
-    /// retries after recovery settles. Already-admitted work is untouched.
-    RecoveryRequired,
-}
-
 /// Outcome of an attempted relay pause with pending-evidence count.
 ///
-/// Same variants as [`FeedPauseOutcome`]; the enabled-to-paused refusal
-/// carries the guild/relay-scoped `pending` rows observed under the fence.
+/// The enabled-to-paused refusal carries the guild/relay-scoped `pending` rows observed under the fence.
 /// Missing and already-paused return before the pending check, so restored
 /// paused+pending rows stay an idempotent no-op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,31 +247,9 @@ pub enum FeedResumeOutcome {
     Missing,
 }
 
-/// Pause one relay without deleting its history.
-///
-/// Serialized against delivery admission under the same per-relay fence as
-/// removal and fresh claims: either an in-flight claim lands first and this
-/// pause sees its pending row (refusal), or this pause commits first and
-/// later admission finds a disabled relay (no claim, no POST).
-/// Already-admitted work is never cancelled.
-pub async fn pause_feed(
-    pool: &Pool<Postgres>,
-    guild_id: &str,
-    id: &str,
-    now_ms: i64,
-) -> Result<FeedPauseOutcome, FeedStoreError> {
-    match pause_feed_with_evidence(pool, guild_id, id, now_ms).await? {
-        FeedPauseEvidence::Paused => Ok(FeedPauseOutcome::Paused),
-        FeedPauseEvidence::AlreadyPaused => Ok(FeedPauseOutcome::AlreadyPaused),
-        FeedPauseEvidence::Missing => Ok(FeedPauseOutcome::Missing),
-        FeedPauseEvidence::RecoveryRequired { .. } => Ok(FeedPauseOutcome::RecoveryRequired),
-    }
-}
-
 /// Guild/relay-scoped pause carrying the fenced pending-evidence count.
 ///
-/// Same fence, lock, audit and state semantics as [`pause_feed`]; only the
-/// enabled-to-paused refusal additionally reports how many unresolved
+/// The enabled-to-paused refusal reports how many unresolved
 /// `pending` rows the fenced decision observed. The projection is one
 /// bounded `count(*)`; no ledger content leaves the store.
 pub async fn pause_feed_with_evidence(

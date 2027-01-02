@@ -5,11 +5,11 @@ use time::OffsetDateTime;
 use two_bot_core::{
     event_instance_store::lock_guild,
     internal_actions::is_snowflake,
-    privacy::{category_off_in, suppressed_in, AnalyticsCategory},
+    privacy::{category_off_in, lock_member_change, suppressed_in, AnalyticsCategory},
     Snowflake,
 };
 
-use crate::privacy::{lock_analytics_settings, lock_member_change};
+use crate::privacy::lock_analytics_settings;
 
 pub struct NewAttendanceSession<'a> {
     pub guild_id: Snowflake,

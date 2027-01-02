@@ -81,6 +81,9 @@ impl TestDb {
                 sqlx::raw_sql(include_str!("../migrations/0002_leveling.sql"))
                     .execute(db.pool())
                     .await?;
+                sqlx::raw_sql(include_str!("../migrations/0433_privacy_opt_out.sql"))
+                    .execute(db.pool())
+                    .await?;
                 sqlx::raw_sql(include_str!("fixtures/mee6_import_seed.sql"))
                     .execute(db.pool())
                     .await?;
@@ -174,6 +177,7 @@ fn assert_plan(manifest: &ImportManifest) {
     assert_eq!(manifest.skipped_by_reason["duplicate_row"], 1);
     assert_eq!(manifest.skipped_by_reason["would_lower_imported_xp"], 1);
     assert_eq!(manifest.skipped_by_reason["exceeds_xp_ceiling"], 0);
+    assert_eq!(manifest.skipped_by_reason["opted_out"], 0);
     let lower = manifest
         .skipped
         .iter()

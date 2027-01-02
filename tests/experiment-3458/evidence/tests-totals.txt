@@ -1,0 +1,9 @@
+run      outcome   before  removed  added   after
+default  ok          2356       25      2    2333
+default  FAILED         5        0      0       5
+default  ignored      222       10      1     213
+opt-in   ok            30       10      1      21
+opt-in   FAILED        15        0      0      15
+opt-in   ignored        0        0      0       0
+all                  2628       45      4    2587
+20 tests fail in both, 20 of them with the same message

@@ -621,3 +621,257 @@ fn acceptance_current_publication_refresh_repairs_destinations_at_reused_revisio
         "deleting every stored row hands destinations back to deployment"
     );
 }
+
+/// Posts next to a lookup about the bot's servers. Everything is real except Discord: the
+/// store, the permission check, the client and the send lane.
+mod beside_a_lookup {
+    use super::*;
+    use crate::discord_test_common::{MockRest, ScriptedResponse};
+    use serde_json::Value;
+    use std::sync::atomic::AtomicBool;
+    use two_bot_core::audit::delivery_nonce;
+    use two_bot_core::audit_store::QuarantineReason;
+    use two_bot_core::send_admission::PgSendAdmission;
+
+    const TOKEN: &str = "audit-lookup-token";
+    const LIST: &str = "/api/v10/users/@me/guilds?limit=200";
+
+    type Hook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+    /// The real client. `allowed` runs once a post has its permission.
+    #[derive(Clone)]
+    struct AtTheFence {
+        discord: ActionExecutor,
+        allowed: Hook,
+    }
+
+    impl AuditMirror for AtTheFence {
+        async fn post_mirror_checked<Fut, E>(
+            &self,
+            channel_id: &str,
+            content: &str,
+            nonce: &str,
+            authorize: Fut,
+        ) -> Result<Result<String, MirrorError>, E>
+        where
+            Fut: std::future::Future<Output = Result<(), E>> + Send,
+            E: Send,
+        {
+            let authorize = async {
+                authorize.await?;
+                (self.allowed)().await;
+                Ok(())
+            };
+            self.discord
+                .post_mirror_checked(channel_id, content, nonce, authorize)
+                .await
+        }
+
+        async fn channel_document(&self, channel_id: &str) -> Result<MirrorChannel, MirrorError> {
+            self.discord.channel_document(channel_id).await
+        }
+
+        async fn channel_history(
+            &self,
+            channel_id: &str,
+            before: Option<&str>,
+            limit: u8,
+        ) -> Result<Vec<MirrorMessage>, MirrorError> {
+            self.discord
+                .channel_history(channel_id, before, limit)
+                .await
+        }
+    }
+
+    /// One event that waits for its post.
+    struct Scene {
+        db: TestDatabase,
+        rest: Arc<MockRest>,
+        runtime: AuditRuntime<AtTheFence>,
+    }
+
+    /// Discord keeps a post if `keeps`, and then answers with `answer`. It takes a second to
+    /// list the bot's servers.
+    async fn discord(keeps: bool, answer: ScriptedResponse) -> Arc<MockRest> {
+        let channel = Mutex::new(Vec::<Value>::new());
+        let rest = MockRest::with_responder(move |request| {
+            let mut channel = channel.lock().unwrap();
+            if request.path == LIST {
+                return ScriptedResponse::json(200, json!([])).delayed(Duration::from_secs(1));
+            }
+            if request.method == "POST" {
+                let sent: Value = serde_json::from_slice(&request.body).unwrap();
+                if keeps {
+                    let author = json!({"id": BOT});
+                    let post = json!({"id": "900", "author": author, "content": sent["content"]});
+                    channel.push(post);
+                }
+                return answer.clone();
+            }
+            if request.path.contains("/messages") {
+                return ScriptedResponse::json(200, json!(*channel));
+            }
+            let private = json!([{"id": GUILD, "type": 0, "allow": "0", "deny": "1024"}]);
+            let document =
+                json!({"id": AUDIT_CH, "guild_id": GUILD, "permission_overwrites": private});
+            ScriptedResponse::json(200, document)
+        })
+        .await;
+        Arc::new(rest)
+    }
+
+    fn accepted() -> ScriptedResponse {
+        ScriptedResponse::json(200, json!({"id": "900"}))
+    }
+
+    /// With `lookup`, a lookup takes the lane right after the first permission to post.
+    async fn scene(test: &str, rest: Arc<MockRest>, lookup: bool) -> Option<Scene> {
+        let db = database(test).await?;
+        let client = || {
+            let lane = PgSendAdmission::new(db.pool().clone(), TOKEN).unwrap();
+            let rest = Some(rest.origin());
+            ActionExecutor::with_admission(TOKEN.to_owned(), rest, Arc::new(lane)).unwrap()
+        };
+        let (lookups, wire, due) = (client(), Arc::clone(&rest), AtomicBool::new(lookup));
+        let allowed: Hook = Arc::new(move || {
+            let (lookups, wire) = (lookups.clone(), Arc::clone(&wire));
+            let due = due.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                if due {
+                    tokio::spawn(async move { lookups.servers().await });
+                    while !wire.requests().iter().any(|asked| asked.path == LIST) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            })
+        });
+        let (pool, discord) = (db.pool().clone(), client());
+        let connect: Connect<AtTheFence> = Box::new(move || {
+            let parts = Parts {
+                pool: pool.clone(),
+                mirror: AtTheFence {
+                    discord: discord.clone(),
+                    allowed: Arc::clone(&allowed),
+                },
+                bot_user_id: BOT.to_owned(),
+            };
+            Box::pin(async move { Ok(parts) })
+        });
+        let runtime = AuditRuntime::new(all_vars(), GUILD.to_owned(), connect).unwrap();
+        runtime.record(&event("post-1")).await.unwrap();
+        Some(Scene { db, rest, runtime })
+    }
+
+    impl Scene {
+        async fn sweep(&self) -> Option<DeliverOutcome> {
+            let mut swept = drained(&self.runtime).await;
+            assert!(swept.len() < 2);
+            swept.pop().map(|(_, outcome)| outcome)
+        }
+
+        /// The nonce of every post that reached Discord.
+        fn posts(&self) -> Vec<Value> {
+            let requests = self.rest.requests().into_iter();
+            requests
+                .filter(|request| request.method == "POST")
+                .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
+                .map(|sent| sent["nonce"].clone())
+                .collect()
+        }
+
+        async fn state(&self) -> (DeliveryState, Option<String>) {
+            let store = AuditStore::new(self.db.pool());
+            let row = store.get("post-1").await.unwrap().unwrap();
+            (row.state, row.mirror_message_id)
+        }
+
+        /// An unclear answer keeps the lane for a minute. That minute passes.
+        async fn lane_expires(&self) {
+            sqlx::query("UPDATE discord_send_admission SET in_flight_since_ms = 0")
+                .execute(self.db.pool())
+                .await
+                .unwrap();
+        }
+
+        async fn close(self) {
+            self.db.close().await.unwrap();
+        }
+    }
+
+    fn delivered() -> Option<DeliverOutcome> {
+        let message_id = "900".to_owned();
+        Some(DeliverOutcome::Delivered { message_id })
+    }
+
+    /// The lane refuses the post before anything is sent, so a later sweep sends it.
+    #[tokio::test]
+    async fn a_post_that_a_lookup_kept_from_the_lane_is_delivered_once() {
+        let rest = discord(true, accepted()).await;
+        let test = "a_post_that_a_lookup_kept_from_the_lane_is_delivered_once";
+        let Some(scene) = scene(test, rest, true).await else {
+            return;
+        };
+        let first = scene.sweep().await;
+        assert_eq!(scene.posts().len(), 0, "the lane was taken");
+        let outcomes = [first, scene.sweep().await, scene.sweep().await];
+        assert_eq!(
+            outcomes,
+            [Some(DeliverOutcome::Rejected), delivered(), None]
+        );
+        assert_eq!(scene.posts(), [json!(delivery_nonce("post-1"))]);
+        let done = (DeliveryState::Delivered, Some("900".to_owned()));
+        assert_eq!(scene.state().await, done);
+        scene.close().await;
+    }
+
+    /// The refused post needs a new permission. A halt in between stops it.
+    #[tokio::test]
+    async fn a_halt_after_the_refusal_stops_the_post() {
+        let rest = discord(true, accepted()).await;
+        let test = "a_halt_after_the_refusal_stops_the_post";
+        let Some(scene) = scene(test, rest, true).await else {
+            return;
+        };
+        assert_eq!(scene.sweep().await, Some(DeliverOutcome::Rejected));
+        let store = AuditStore::new(scene.db.pool());
+        assert!(store.engage_halt(OPERATOR).await.unwrap());
+        assert!(matches!(
+            scene.runtime.sweep().await.unwrap(),
+            Sweep::Halted
+        ));
+        assert_eq!(scene.posts().len(), 0);
+        assert!(store.disengage_halt().await.unwrap());
+        assert_eq!(scene.sweep().await, delivered());
+        assert_eq!(scene.posts().len(), 1);
+        scene.close().await;
+    }
+
+    /// Control. Here the post did reach Discord, and nobody knows what became of it.
+    #[tokio::test]
+    async fn a_post_without_a_clear_answer_is_never_sent_again() {
+        let silent = accepted().delayed(Duration::from_secs(60));
+        let lost = DeliverOutcome::Quarantined(QuarantineReason::MarkerMissing);
+        let message_id = "900".to_owned();
+        let found = DeliverOutcome::Reconciled { message_id };
+        for (case, keeps, answer, end) in [
+            ("lost", false, ScriptedResponse::status(500), lost),
+            ("kept", true, silent, found),
+        ] {
+            let rest = discord(keeps, answer).await;
+            let test = "a_post_without_a_clear_answer_is_never_sent_again";
+            let Some(scene) = scene(test, rest, false).await else {
+                return;
+            };
+            assert_eq!(
+                scene.sweep().await,
+                Some(DeliverOutcome::Ambiguous),
+                "{case}"
+            );
+            scene.lane_expires().await;
+            assert_eq!(scene.sweep().await, Some(end), "{case}");
+            assert_eq!(scene.sweep().await, None, "{case}");
+            assert_eq!(scene.posts().len(), 1, "{case}: sent once");
+            scene.close().await;
+        }
+    }
+}

@@ -39,9 +39,7 @@
 //!
 //! Test routing: the database tests below run enabled against the disposable
 //! test database (`TestDatabase` refuses anything but agent-testdb), never
-//! staging or production. They are skipped in the nightly broad sweep via
-//! `--skip` entries (see `.github/workflows/nightly.yml`), so the broad sweep
-//! stays green while slice suites run in their own lanes.
+//! staging or production.
 #![cfg(feature = "db")]
 
 use serde_json::{json, Value};
@@ -451,9 +449,6 @@ async fn stored_row(pool: &PgPool, key: &str) -> Vec<String> {
 /// channel and guild ids plus timestamps and the privacy-level enum only —
 /// with NO topic free text. The store is append-only, so lifecycle
 /// transitions land as separate rows.
-///
-/// Pending: no stage columns exist until the S8 migration lands, so run with
-/// `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s8_stage_lifecycle_persists_ids_and_privacy_enum_only() {
     let db = TestDb::new().await;
@@ -539,9 +534,6 @@ async fn event_store_s8_stage_lifecycle_persists_ids_and_privacy_enum_only() {
 /// plus the type enum and timestamps only. The bearer token and the free-text
 /// options / username stay in the live dispatch for the ACK path and never
 /// persist.
-///
-/// Pending: no interaction columns exist until the S8 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s8_interaction_create_observes_ids_and_command_enums_only() {
     let db = TestDb::new().await;
@@ -630,9 +622,6 @@ async fn event_store_s8_interaction_create_observes_ids_and_command_enums_only()
 /// S8 AC 1c: GUILD_AUDIT_LOG_ENTRY_CREATE fixtures persist the entry,
 /// guild, actor and target ids plus timestamps and the action-type enum only
 /// — with NO change-detail bodies, NO options and NO reason free text.
-///
-/// Pending: no audit-log columns exist until the S8 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s8_audit_log_entry_persists_ids_and_action_enum_only() {
     let db = TestDb::new().await;
@@ -691,9 +680,6 @@ async fn event_store_s8_audit_log_entry_persists_ids_and_action_enum_only() {
 
 /// S8 AC 3: duplicate delivery with the same `dedup_key` inserts once
 /// (resume-safe, `ON CONFLICT DO NOTHING`) across all three S8 captures.
-///
-/// Pending: no S8 columns exist until the S8 migration lands, so run with
-/// `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s8_duplicate_delivery_inserts_once() {
     let db = TestDb::new().await;
@@ -767,9 +753,6 @@ async fn event_store_s8_duplicate_delivery_inserts_once() {
 /// S8 AC 4 (privacy tripwire): fixtures carrying topic, token, option,
 /// username, change-detail and reason free text are rejected or never
 /// persisted.
-///
-/// Pending: no S8 columns exist until the S8 migration lands, so run with
-/// `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s8_privacy_tripwire_rejects_topic_token_and_change_details() {
     let db = TestDb::new().await;

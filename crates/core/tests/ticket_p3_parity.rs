@@ -24,6 +24,7 @@ fn reservation() -> Ticket {
         created_at: 0,
         closing_started_at: None,
         closed_at: None,
+        notice: None,
     }
 }
 

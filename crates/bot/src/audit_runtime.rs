@@ -5,7 +5,7 @@
 //! for the gateway and moderation recorders (reached through [`handle`]).
 //!
 //! `audit_retry` runs every 30 s (legacy `audit.retryPending()` sweep): one
-//! `drain_pending` call, which surfaces at most `MAX_PENDING_ROWS` (25) rows.
+//! `drain_pending_until` call, which surfaces at most 25 rows.
 //! While the persistent halt is engaged the sweep claims nothing; a halt that
 //! lands mid-sweep is honored per row by the service, which releases held
 //! claims unattempted. Every readable halt also sets the label-free
@@ -32,9 +32,9 @@ use sqlx::PgPool;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use two_bot_core::audit::{AuditChannelIds, AuditEvent};
 use two_bot_core::audit_mirror::AuditMirror;
-use two_bot_core::audit_service::{
-    AuditMirrorService, DeliverOutcome, DrainReport, MirrorConfig, RecordOutcome,
-};
+#[cfg(test)]
+use two_bot_core::audit_service::RecordOutcome;
+use two_bot_core::audit_service::{AuditMirrorService, DeliverOutcome, DrainReport, MirrorConfig};
 use two_bot_core::audit_store::AuditStore;
 use two_bot_core::metrics::Metrics;
 use two_bot_core::settings::LiveSettings;
@@ -444,17 +444,19 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
             .channels
             .clone();
         let mut slot = self.wired.lock().await;
-        match slot.as_ref() {
-            Some(wired) if wired.channels == current => {}
+        let wired = match slot.as_ref() {
+            Some(wired) if wired.channels == current => Arc::clone(wired),
             Some(wired) => {
                 let guild = self.guild.clone();
-                *slot = Some(Arc::new(Self::build_wired(
+                let built = Arc::new(Self::build_wired(
                     wired.pool.clone(),
                     wired.mirror.clone(),
                     wired.bot_user_id.clone(),
                     current,
                     &guild,
-                )));
+                ));
+                *slot = Some(Arc::clone(&built));
+                built
             }
             None => {
                 let Parts {
@@ -463,20 +465,23 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
                     bot_user_id,
                 } = (self.connect)().await?;
                 let guild = self.guild.clone();
-                *slot = Some(Arc::new(Self::build_wired(
+                let built = Arc::new(Self::build_wired(
                     pool,
                     mirror,
                     bot_user_id,
                     current,
                     &guild,
-                )));
+                ));
+                *slot = Some(Arc::clone(&built));
+                built
             }
-        }
-        Ok(slot.as_ref().expect("wired set above").clone())
+        };
+        Ok(wired)
     }
 
     /// Durably record one event (route + insert) for the next sweep to
     /// deliver. A failed write is `database`; nothing is sent either way.
+    #[cfg(test)]
     pub(crate) async fn record(&self, event: &AuditEvent) -> Result<RecordOutcome, ErrorClass> {
         self.wired()
             .await?
@@ -484,6 +489,37 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
             .record(event)
             .await
             .map_err(|_| ErrorClass::Database)
+    }
+
+    /// Record a batch of events in one transaction guarded by `guard`.
+    /// Propagates `record_changed_error` so the gateway stops; other failures
+    /// return `Ok(())` after logging entry IDs so the caller keeps the
+    /// existing warn-and-continue precedent.
+    pub(crate) async fn record_guarded(
+        &self,
+        events: &[AuditEvent],
+        guard: &two_bot_core::privacy::GatewayRecordGuard,
+    ) -> Result<(), sqlx::Error> {
+        let wired = match self.wired().await {
+            Ok(wired) => wired,
+            Err(_) => {
+                for event in events {
+                    tracing::warn!(entry_id = %event.entry_id, "audit_gateway_store_failed");
+                }
+                return Ok(());
+            }
+        };
+        if let Err(error) = wired.service.record_guarded(events, guard).await {
+            if let two_bot_core::audit_store::AuditStoreError::Db(db_error) = error {
+                if two_bot_core::privacy::is_record_changed(&db_error) {
+                    return Err(db_error);
+                }
+            }
+            for event in events {
+                tracing::warn!(entry_id = %event.entry_id, "audit_gateway_store_failed");
+            }
+        }
+        Ok(())
     }
 
     /// One retry sweep: read the halt, then drain at most one bounded batch.

@@ -3,8 +3,10 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use time::{Date, OffsetDateTime};
 
+use crate::funnel::format_iso_millis;
 use crate::leveling::{season_id_for_ms, XpAward};
 use crate::leveling_store::{credit_voice_seeding, lock_member_row, LevelingStoreError};
+use crate::privacy::{analytics_refused_in, deleted_since_in, lock_member_change, suppressed_in};
 use crate::voice_seeding::{
     qualified_starter_day, solo_days, SoloFlush, SparkCandidate, SOLO_VOICE_DAILY_CAP_MINUTES,
     SPARK_MIN_OVERLAP_SECONDS, SPARK_MIN_SOLO_LEAD_SECONDS,
@@ -34,6 +36,26 @@ impl Credit {
         }
         Ok(())
     }
+
+    /// Persist inside an existing `READ COMMITTED` transaction (such as one
+    /// returned by `GatewaySessionStore::hold_record`) so erasures serialize
+    /// with Voice Seeding writes (#3880).
+    pub async fn persist_in(
+        &self,
+        tx: Transaction<'_, Postgres>,
+        guild: u64,
+    ) -> Result<(), LevelingStoreError> {
+        match self {
+            Self::Solo(channel, flush) => {
+                let cap = SOLO_VOICE_DAILY_CAP_MINUTES;
+                record_solo_in(tx, guild, *channel, flush.clone(), cap).await?;
+            }
+            Self::Spark(channel, candidate) => {
+                record_spark_in(tx, guild, *channel, *candidate).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, sqlx::FromRow)]
@@ -44,40 +66,36 @@ struct Daily {
     qualified_starter_day: bool,
 }
 
-async fn begin_credit<'a>(
-    pool: &'a PgPool,
+/// `members` pairs each member with the start of their part of the evidence.
+/// The transaction must already be `READ COMMITTED`.
+async fn begin_credit_in(
+    tx: &mut Transaction<'_, Postgres>,
     guild: &str,
-    members: &[u64],
-) -> Result<Option<Transaction<'a, Postgres>>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
-        .await?;
+    members: &[(u64, u64)],
+) -> Result<bool, sqlx::Error> {
     // Match the analytics privacy writer's pair lock. Spark callers supply
     // snowflake order, so awards involving the same members cannot cycle.
-    for member in members {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("privacy:{guild}:{member}"))
-            .execute(&mut *tx)
-            .await?;
-        let suppressed: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)",
-        )
-        .bind(guild)
-        .bind(member.to_string())
-        .fetch_one(&mut *tx)
-        .await?;
-        if suppressed {
-            return Ok(None);
+    for &(member, began_at_ms) in members {
+        let began_at_ms = i64::try_from(began_at_ms).unwrap_or(i64::MAX);
+        if analytics_refused_in(tx, guild, &member.to_string(), began_at_ms).await? {
+            return Ok(false);
         }
     }
     sqlx::query(
         "LOCK TABLE member_levels, member_season_xp, member_voice_seeding_stats,
                     voice_seeding_daily, voice_spark_events, xp_awards IN ROW EXCLUSIVE MODE",
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    Ok(Some(tx))
+    // Checked after the table locks so a deletion request committed before
+    // this transaction acquired them is visible under READ COMMITTED (#3880).
+    for &(member, began_at_ms) in members {
+        let began_at_ms = i64::try_from(began_at_ms).unwrap_or(i64::MAX);
+        if deleted_since_in(tx, guild, &member.to_string(), began_at_ms).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 async fn recent(
@@ -125,6 +143,19 @@ pub async fn record_spark(
     channel: u64,
     candidate: SparkCandidate,
 ) -> Result<Option<[XpAward; 2]>, LevelingStoreError> {
+    let tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    record_spark_in(tx, guild, channel, candidate).await
+}
+
+/// Like [`record_spark`], using an existing `READ COMMITTED` transaction.
+pub async fn record_spark_in(
+    mut tx: Transaction<'_, Postgres>,
+    guild: u64,
+    channel: u64,
+    candidate: SparkCandidate,
+) -> Result<Option<[XpAward; 2]>, LevelingStoreError> {
     let lead_seconds = candidate
         .overlap_since_ms
         .saturating_sub(candidate.solo_eligible_since_ms)
@@ -146,9 +177,17 @@ pub async fn record_spark(
         "{guild}:{channel}:{low}:{high}:{}",
         candidate.overlap_since_ms
     );
-    let Some(mut tx) = begin_credit(pool, &guild, &[low, high]).await? else {
+    let evidence = [low, high].map(|member| {
+        let began_at_ms = if member == candidate.starter_id {
+            candidate.solo_eligible_since_ms
+        } else {
+            candidate.overlap_since_ms
+        };
+        (member, began_at_ms)
+    });
+    if !begin_credit_in(&mut tx, &guild, &evidence).await? {
         return Ok(None);
-    };
+    }
     sqlx::query("SELECT pg_advisory_xact_lock(483, hashtext($1))")
         .bind(format!("{guild}:{low}:{high}"))
         .execute(&mut *tx)
@@ -321,6 +360,20 @@ pub async fn record_solo(
     pool: &PgPool,
     guild: u64,
     channel: u64,
+    flush: SoloFlush,
+    cap_minutes: u64,
+) -> Result<Vec<XpAward>, LevelingStoreError> {
+    let tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    record_solo_in(tx, guild, channel, flush, cap_minutes).await
+}
+
+/// Like [`record_solo`], using an existing `READ COMMITTED` transaction.
+pub async fn record_solo_in(
+    mut tx: Transaction<'_, Postgres>,
+    guild: u64,
+    channel: u64,
     (member, range): SoloFlush,
     cap_minutes: u64,
 ) -> Result<Vec<XpAward>, LevelingStoreError> {
@@ -334,9 +387,9 @@ pub async fn record_solo(
         return Ok(Vec::new());
     }
     let guild = guild.to_string();
-    let Some(mut tx) = begin_credit(pool, &guild, &[member]).await? else {
+    if !begin_credit_in(&mut tx, &guild, &[(member, range.start)]).await? {
         return Ok(Vec::new());
-    };
+    }
     let (member, channel) = (member.to_string(), channel.to_string());
     lock_member_row(&mut tx, &guild, &member).await?;
     if !recent(&mut tx, range.start, range.end).await? {
@@ -409,6 +462,7 @@ pub async fn record_solo(
 
 /// Persist a Founding Regular badge after the runtime verifies the founding
 /// window and qualification. A repeated grant preserves the original window.
+/// An opted-out member gets no badge.
 pub async fn grant_founding_regular(
     pool: &PgPool,
     guild: u64,
@@ -425,40 +479,70 @@ pub async fn grant_founding_regular(
             "invalid founding badge scope".into(),
         ));
     }
+    let (guild, member) = (guild.to_string(), member.to_string());
+    let mut tx = pool.begin().await?;
+    lock_member_change(&mut tx, &guild, &member).await?;
+    if suppressed_in(&mut tx, &guild, &member).await? {
+        return Ok(false);
+    }
     let result = sqlx::query(
         "INSERT INTO member_badges (guild_id, member_id, badge_key, source_window)
          VALUES ($1, $2, 'founding_regular', $3)
          ON CONFLICT (guild_id, member_id, badge_key) DO NOTHING",
     )
-    .bind(guild.to_string())
-    .bind(member.to_string())
+    .bind(guild)
+    .bind(member)
     .bind(source_window)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() == 1)
 }
 
-/// Read the member's leaderboard preference. Readers also apply analytics
-/// suppression and member exclusions.
+/// Who asked for a leaderboard hide. A member stays hidden while any source
+/// holds, so clearing one never clears another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HideSource {
+    Discord,
+    Web,
+    Support,
+}
+
+impl HideSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::Web => "web",
+            Self::Support => "support",
+        }
+    }
+}
+
+/// Read one source of the member's leaderboard hide. Boards apply every
+/// source, analytics suppression and member exclusions.
 pub async fn leaderboard_opted_out(
     pool: &PgPool,
     guild: u64,
     member: u64,
+    source: HideSource,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2)",
+        "SELECT EXISTS (SELECT FROM leaderboard_hides
+                        WHERE guild_id = $1 AND member_id = $2 AND source = $3)",
     )
     .bind(guild.to_string())
     .bind(member.to_string())
+    .bind(source.as_str())
     .fetch_one(pool)
     .await
 }
 
-/// Set or clear the leaderboard preference and report whether it changed.
+/// Set or clear one source of the hide and report whether it changed.
 pub async fn set_leaderboard_opt_out<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     guild: u64,
     member: u64,
+    source: HideSource,
     opted_out: bool,
 ) -> Result<bool, sqlx::Error> {
     if guild == 0 || member == 0 {
@@ -467,14 +551,139 @@ pub async fn set_leaderboard_opt_out<'e>(
         ));
     }
     let statement = if opted_out {
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
     } else {
-        "DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2"
+        "DELETE FROM leaderboard_hides
+         WHERE guild_id = $1 AND member_id = $2 AND source = $3"
     };
     let result = sqlx::query(statement)
         .bind(guild.to_string())
         .bind(member.to_string())
+        .bind(source.as_str())
         .execute(executor)
         .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// What became of a website list. Only [`WebHides::Applied`] stored it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebHides {
+    /// The list is now the stored one.
+    Applied,
+    /// This guild already holds a list at least as new. Nothing changed.
+    Superseded,
+    /// A guild purge emptied this guild here. Nothing changed, so no member ID
+    /// of a purged guild comes back.
+    GuildPurged,
+    /// Another guild's database, or a time over a minute ahead, which would
+    /// refuse every correct list until then. Nothing changed.
+    Refused,
+}
+
+/// Replace every website hide with the website's full list as of `as_of_ms`.
+/// It decides under the same row lock a guild purge takes first, so a purge that
+/// commits first refuses the list, and one that commits after deletes it. A list
+/// or staff confirmation given for another guild no longer counts.
+pub async fn replace_web_hides(
+    pool: &PgPool,
+    guild: u64,
+    as_of_ms: i64,
+    members: &[String],
+) -> Result<WebHides, sqlx::Error> {
+    let guild = guild.to_string();
+    let as_of = format_iso_millis(as_of_ms);
+    let mut tx = pool.begin().await?;
+    let state: Option<(bool, bool, bool)> = sqlx::query_as(
+        "SELECT $1 = ANY (purged_guild_ids),
+                COALESCE(guild_id, $1) = $1
+                    AND $2::text::timestamptz <= now() + interval '1 minute',
+                COALESCE(hides_guild_id = $1 AND web_hides_synced_at >= $2::text::timestamptz, false)
+         FROM web_contract_meta WHERE singleton FOR UPDATE",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match state {
+        Some((true, _, _)) => return Ok(WebHides::GuildPurged),
+        None | Some((false, false, _)) => return Ok(WebHides::Refused),
+        Some((false, true, true)) => return Ok(WebHides::Superseded),
+        Some((false, true, false)) => {}
+    }
+    sqlx::query(
+        "UPDATE web_contract_meta
+         SET web_hides_synced_at = $2::text::timestamptz, hides_guild_id = $1,
+             support_hides_confirmed_at = CASE WHEN hides_guild_id = $1
+                                               THEN support_hides_confirmed_at END
+         WHERE singleton",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .execute(&mut *tx)
+    .await?;
+    // A hide saved after the list was read is not missing from it.
+    sqlx::query(
+        "DELETE FROM leaderboard_hides
+         WHERE guild_id = $1 AND source = 'web' AND member_id <> ALL($3)
+           AND opted_out_at <= $2::text::timestamptz",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .bind(members)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source, opted_out_at)
+         SELECT $1, member_id, 'web', $2::text::timestamptz
+         FROM unnest($3::text[]) AS hidden(member_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .bind(members)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(WebHides::Applied)
+}
+
+/// Support hides recorded for the guild, and whether staff confirmed that they
+/// cover every request staff know of. The count alone never means coverage.
+pub async fn support_coverage(pool: &PgPool, guild: u64) -> Result<(i64, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM leaderboard_hides WHERE guild_id = $1 AND source = 'support'),
+                EXISTS (SELECT FROM web_contract_meta
+                        WHERE singleton AND COALESCE(guild_id, $1) = $1
+                          AND hides_guild_id = $1
+                          AND support_hides_confirmed_at IS NOT NULL)",
+    )
+    .bind(guild.to_string())
+    .fetch_one(pool)
+    .await
+}
+
+/// Confirm or withdraw that coverage. Both services withhold their boards until
+/// it is confirmed. No hide changes either way. Returns false for another
+/// guild's database, and refuses to confirm once a guild purge deleted this
+/// guild's hides here. A website list given for another guild no longer counts.
+pub async fn set_support_coverage(
+    pool: &PgPool,
+    guild: u64,
+    confirmed: bool,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE web_contract_meta
+         SET support_hides_confirmed_at = CASE WHEN $2 THEN now() END,
+             hides_guild_id = CASE WHEN $2 THEN $1 ELSE hides_guild_id END,
+             web_hides_synced_at = CASE WHEN NOT $2 OR hides_guild_id = $1
+                                        THEN web_hides_synced_at END
+         WHERE singleton AND COALESCE(guild_id, $1) = $1
+           AND NOT ($2 AND $1 = ANY (purged_guild_ids))",
+    )
+    .bind(guild.to_string())
+    .bind(confirmed)
+    .execute(pool)
+    .await?;
     Ok(result.rows_affected() == 1)
 }

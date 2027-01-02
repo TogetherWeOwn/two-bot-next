@@ -3,10 +3,15 @@ include!("../tests/reference_docs.rs");
 fn generate_command_reference() -> Result<&'static str, &'static str> {
     let root = repository_root();
     let [(command_path, commands), (configuration_path, configuration)] = generated_documents();
-    let saved_configuration = std::fs::read_to_string(root.join(configuration_path))
-        .map_err(|_| "configuration_reference_unreadable")?;
-    check_document(configuration_path, &saved_configuration, &configuration)
-        .map_err(|_| "configuration_reference_stale")?;
+    if std::env::args().nth(1).as_deref() == Some("--all") {
+        std::fs::write(root.join(configuration_path), configuration)
+            .map_err(|_| "configuration_reference_unwritable")?;
+    } else {
+        let saved_configuration = std::fs::read_to_string(root.join(configuration_path))
+            .map_err(|_| "configuration_reference_unreadable")?;
+        check_document(configuration_path, &saved_configuration, &configuration)
+            .map_err(|_| "configuration_reference_stale")?;
+    }
 
     std::fs::create_dir_all(root.join("docs/generated"))
         .map_err(|_| "command_reference_directory_unwritable")?;

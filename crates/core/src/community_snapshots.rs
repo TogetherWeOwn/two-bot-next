@@ -12,13 +12,11 @@
 //!
 //! What this module owns:
 //! - tick cadences ([`LIVE_COUNTER_INTERVAL_MS`], [`RANK_SNAPSHOT_INTERVAL_MS`])
-//! - the Prospect → Legend ladder ([`RankKey`])
+//! - the Prospect → Member ladder ([`RankKey`])
 //! - raid-window grounding data ([`RAID_ANOMALIES`], [`window_bounds`])
 //! - rank-role matching ([`match_rank_roles`]) and its per-rung diagnostic
 //!   ([`diagnose_rank_roles`])
 //! - one-pass snapshot arithmetic ([`build_community_snapshot`])
-//! - the non-cumulative self-heal plan ([`plan_rank_heal`]): missing lower
-//!   rungs per member, granted by the rank tick before it publishes
 //! - the counter-only reading ([`build_counter_reading`])
 //! - skip outcomes ([`CounterSkip`], [`RankSkip`])
 //! - the single-flight primitive ([`JobGate`])
@@ -37,9 +35,12 @@
 //!   role ids and then reads only `humanMemberCount`; [`build_counter_reading`]
 //!   computes the same count directly, so counter ticks can never touch the
 //!   rank tables.
-//! - [`build_community_snapshot`] requires exactly the five ladder roles in
-//!   ladder order and returns `None` otherwise; legacy relied on
-//!   `fetchRankRoles` always returning five or null.
+//! - The ladder is Prospect and Member only. Legacy also had Soldier, Veteran
+//!   and Legend; their stored rows stay but nothing reads or refreshes them.
+//! - [`build_community_snapshot`] requires exactly the ladder roles in ladder
+//!   order and returns `None` otherwise.
+//! - Holding a higher rank without the lower one is a normal roster state, not
+//!   a refusal: the highest held role is the member's rank.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,26 +50,17 @@ pub const LIVE_COUNTER_INTERVAL_MS: u64 = 60 * 1000;
 /// Rank tick cadence (legacy `RANK_SNAPSHOT_INTERVAL_MS`).
 pub const RANK_SNAPSHOT_INTERVAL_MS: u64 = 10 * 60 * 1000;
 
-/// One rung of the Prospect → Legend ladder (legacy `RANKS`).
+/// One rung of the Prospect → Member ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RankKey {
     Prospect,
     Member,
-    Soldier,
-    Veteran,
-    Legend,
 }
 
 impl RankKey {
-    /// All five rungs in ladder order (lowest first).
-    pub const ALL: [Self; 5] = [
-        Self::Prospect,
-        Self::Member,
-        Self::Soldier,
-        Self::Veteran,
-        Self::Legend,
-    ];
+    /// Both rungs in ladder order (lowest first).
+    pub const ALL: [Self; 2] = [Self::Prospect, Self::Member];
 
     /// DB / contract key (`prospect`, …).
     #[must_use]
@@ -76,9 +68,6 @@ impl RankKey {
         match self {
             Self::Prospect => "prospect",
             Self::Member => "member",
-            Self::Soldier => "soldier",
-            Self::Veteran => "veteran",
-            Self::Legend => "legend",
         }
     }
 
@@ -88,9 +77,6 @@ impl RankKey {
         match self {
             Self::Prospect => "Prospect",
             Self::Member => "Member",
-            Self::Soldier => "Soldier",
-            Self::Veteran => "Veteran",
-            Self::Legend => "Legend",
         }
     }
 
@@ -100,9 +86,6 @@ impl RankKey {
         match self {
             Self::Prospect => 1,
             Self::Member => 2,
-            Self::Soldier => 3,
-            Self::Veteran => 4,
-            Self::Legend => 5,
         }
     }
 
@@ -252,7 +235,7 @@ pub fn diagnose_rank_roles(roles: &[(String, String)]) -> Vec<RankRungFailure> {
     out
 }
 
-/// Match the five rank roles by name, case-insensitive (legacy
+/// Match the rank roles by name, case-insensitive (legacy
 /// `fetchRankRoles`): each ladder label must match exactly one guild role, or
 /// the whole ladder is unusable (`None` → [`RankSkip::RankRoleMissing`]).
 /// Returns the roles in ladder order.
@@ -271,68 +254,6 @@ pub fn match_rank_roles(roles: &[(String, String)]) -> Option<Vec<RankRole>> {
         out.push(RankRole { key, role_id });
     }
     Some(out)
-}
-
-/// One missing lower rung in the supplied roster observation. It completes
-/// a cumulative ladder only while that member still holds a higher rank:
-/// callers must revalidate current member eligibility before applying it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RankHeal {
-    pub member_id: String,
-    pub key: RankKey,
-    pub role_id: String,
-}
-
-/// Missing lower rungs for every included human whose highest rank is not
-/// cumulative (moderators hand-granting a higher rank without the lower rungs
-/// used to fail the whole rank tick; the tick now grants these instead).
-/// Bots and raid-window accounts are excluded exactly like
-/// [`build_community_snapshot`]; unranked and already-nested members
-/// contribute nothing. Output is in roster order, ladder order within a
-/// member, so the bounded grant loop and the repair alert are deterministic.
-/// Empty on malformed input (the tick fails closed upstream instead).
-#[must_use]
-pub fn plan_rank_heal(
-    members: &[RosterMember],
-    rank_roles: &[RankRole],
-    raid_windows: &[RaidWindow],
-) -> Vec<RankHeal> {
-    if members.is_empty()
-        || rank_roles.len() != RankKey::ALL.len()
-        || !rank_roles.iter().map(|r| r.key).eq(RankKey::ALL)
-    {
-        return Vec::new();
-    }
-    let raid_accounts: HashSet<&str> = raid_windows
-        .iter()
-        .flat_map(|w| w.excluded_member_ids.iter().map(String::as_str))
-        .collect();
-    let role_ids: Vec<&str> = rank_roles.iter().map(|r| r.role_id.as_str()).collect();
-    let mut out = Vec::new();
-    for member in members.iter().filter(|m| {
-        !m.user_id.is_empty() && !m.is_bot && !raid_accounts.contains(m.user_id.as_str())
-    }) {
-        let held: HashSet<&str> = member.roles.iter().map(String::as_str).collect();
-        let Some(highest_index) = role_ids
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| held.contains(*id))
-            .map(|(i, _)| i)
-            .max()
-        else {
-            continue;
-        };
-        for (index, role_id) in role_ids.iter().enumerate().take(highest_index) {
-            if !held.contains(role_id) {
-                out.push(RankHeal {
-                    member_id: member.user_id.clone(),
-                    key: rank_roles[index].key,
-                    role_id: (*role_id).to_owned(),
-                });
-            }
-        }
-    }
-    out
 }
 
 /// One rank aggregate row (legacy `rankRows`).
@@ -358,14 +279,12 @@ pub struct MemberRank {
 pub struct CommunitySnapshot {
     /// Humans minus raid accounts (bots excluded too).
     pub human_member_count: usize,
-    /// Sum of `member_count` over the ladder (≤ human count when nested).
+    /// Sum of `member_count` over the ladder (≤ human count).
     pub ranked_member_count: usize,
     pub rank_rows: Vec<RankRow>,
     pub member_ranks: Vec<MemberRank>,
     /// Exact `scripts/raid-list.ts` removal set, for `member_exclusions`.
     pub excluded_member_ids: Vec<String>,
-    /// False when someone holds a higher rank without every lower one.
-    pub nested: bool,
     /// Roster entries (bots included) sitting in a raid window.
     pub raid_accounts_excluded: usize,
 }
@@ -392,13 +311,12 @@ pub enum RankSkip {
     DiscordReadFailed,
     RaidHistoryNotGrounded,
     RankRoleMissing,
-    RanksNotNested,
 }
 
 /// Build the full snapshot in one pass (legacy `buildCommunitySnapshot`):
 /// bots and raid-window accounts leave the denominator, the ladder aggregates
 /// and the per-member highest rank by the same decision. `None` on an empty or
-/// malformed roster, or a ladder that is not exactly the five rungs in order.
+/// malformed roster, or a ladder that is not exactly [`RankKey::ALL`] in order.
 #[must_use]
 pub fn build_community_snapshot(
     members: &[RosterMember],
@@ -426,7 +344,6 @@ pub fn build_community_snapshot(
     let mut holders: HashMap<RankKey, usize> = HashMap::new();
     let mut highest: HashMap<RankKey, usize> = HashMap::new();
     let mut member_ranks = Vec::with_capacity(included.len());
-    let mut nested = true;
 
     for member in &included {
         let held: HashSet<&str> = member.roles.iter().map(String::as_str).collect();
@@ -447,11 +364,6 @@ pub fn build_community_snapshot(
             });
             continue;
         };
-        for role_id in role_ids.iter().take(highest_index + 1) {
-            if !held.contains(role_id) {
-                nested = false;
-            }
-        }
         let key = rank_roles[highest_index].key;
         *highest.entry(key).or_insert(0) += 1;
         member_ranks.push(MemberRank {
@@ -480,7 +392,6 @@ pub fn build_community_snapshot(
         rank_rows,
         member_ranks,
         excluded_member_ids: raid_accounts.into_iter().map(str::to_owned).collect(),
-        nested,
         raid_accounts_excluded,
     })
 }
@@ -609,7 +520,7 @@ mod tests {
             .map(|(id, name)| (id.clone(), name.to_uppercase()))
             .collect();
         assert!(match_rank_roles(&upper).is_some());
-        assert!(match_rank_roles(&roles[..4]).is_none());
+        assert!(match_rank_roles(&roles[..1]).is_none());
         let mut dup = roles.clone();
         dup.push((
             "role-duplicate".to_owned(),
@@ -625,7 +536,7 @@ mod tests {
         let snapshot = build_community_snapshot(
             &[
                 member("prospect", &[RankKey::Prospect], false),
-                member("legend", &all, false),
+                member("member", &[RankKey::Member], false),
                 member("none", &[], false),
                 member("raid", &all, false),
                 member("bot", &all, true),
@@ -642,52 +553,18 @@ mod tests {
             .iter()
             .find(|r| r.key == RankKey::Prospect)
             .expect("prospect row");
-        assert_eq!(prospect.holders_count, 2);
+        assert_eq!(prospect.holders_count, 1);
         assert_eq!(prospect.member_count, 1);
         assert_eq!(
             snapshot
                 .rank_rows
                 .iter()
-                .find(|r| r.key == RankKey::Legend)
-                .expect("legend row")
+                .find(|r| r.key == RankKey::Member)
+                .expect("member row")
                 .member_count,
             1
         );
         assert_eq!(snapshot.ranked_member_count, 2);
-        assert!(snapshot.nested);
-    }
-
-    #[test]
-    fn rank_heal_plan_skips_bots_raid_blank_and_unranked() {
-        let plan = plan_rank_heal(
-            &[
-                member("bot", &[RankKey::Legend], true),
-                member("raid", &[RankKey::Legend], false),
-                member("unranked", &[], false),
-                RosterMember {
-                    user_id: String::new(),
-                    is_bot: false,
-                    roles: vec![role_ids()[&RankKey::Legend].clone()],
-                },
-                member("human", &[RankKey::Legend], false),
-            ],
-            &ladder(),
-            &[raid_window()],
-        );
-        assert!(
-            plan.iter().all(|grant| grant.member_id == "human"),
-            "{plan:?}"
-        );
-        assert_eq!(plan.len(), 4, "{plan:?}");
-        let excluded = plan_rank_heal(
-            &[member("raid", &[RankKey::Legend], false)],
-            &ladder(),
-            &[RaidWindow {
-                id: "raid".to_owned(),
-                excluded_member_ids: HashSet::from(["raid".to_owned()]),
-            }],
-        );
-        assert!(excluded.is_empty());
     }
 
     #[test]
@@ -704,7 +581,7 @@ mod tests {
         )
         .is_none());
         assert!(
-            build_community_snapshot(&[member("human", &[], false)], &ladder()[..4], &[],)
+            build_community_snapshot(&[member("human", &[], false)], &ladder()[..1], &[],)
                 .is_none()
         );
     }
@@ -736,23 +613,44 @@ mod tests {
     }
 
     #[test]
-    fn nested_ladder_never_overcounts_humans() {
+    fn highest_held_role_is_the_rank_and_never_overcounts_humans() {
         let snapshot = build_community_snapshot(
             &[
-                member("a", &[RankKey::Prospect, RankKey::Member], false),
-                member(
-                    "b",
-                    &[RankKey::Prospect, RankKey::Member, RankKey::Soldier],
-                    false,
-                ),
-                member("c", &[], false),
+                member("both", &[RankKey::Prospect, RankKey::Member], false),
+                member("member-only", &[RankKey::Member], false),
+                member("prospect-only", &[RankKey::Prospect], false),
+                member("none", &[], false),
             ],
             &ladder(),
             &[],
         )
         .expect("snapshot");
-        assert!(snapshot.nested);
-        assert!(snapshot.ranked_member_count <= snapshot.human_member_count);
+        let ranks: Vec<_> = snapshot.member_ranks.iter().map(|m| m.rank_key).collect();
+        assert_eq!(
+            ranks,
+            [
+                Some(RankKey::Member),
+                Some(RankKey::Member),
+                Some(RankKey::Prospect),
+                None
+            ]
+        );
+        let counts: Vec<_> = snapshot
+            .rank_rows
+            .iter()
+            .map(|r| (r.key, r.member_count, r.holders_count))
+            .collect();
+        assert_eq!(counts, [(RankKey::Prospect, 1, 2), (RankKey::Member, 2, 2)]);
+        assert_eq!(snapshot.ranked_member_count, 3);
+        assert_eq!(snapshot.human_member_count, 4);
+    }
+
+    #[test]
+    fn removed_ranks_do_not_parse() {
+        for key in ["soldier", "veteran", "legend"] {
+            assert_eq!(RankKey::parse(key), None);
+        }
+        assert_eq!(RankKey::parse("member"), Some(RankKey::Member));
     }
 
     #[test]

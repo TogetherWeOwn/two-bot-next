@@ -15,8 +15,7 @@
 //!   `(class, key, action)` bucket inside a tumbling window. At most
 //!   `max_tracked` buckets are tracked; overflow folds into one `other` bucket
 //!   per class. Each bucket emits at most `samples_per_window` samples plus
-//!   one summary when the window closes, so a window emits at most
-//!   [`RejectionTelemetry::max_records_per_window`] records however large the
+//!   one summary when the window closes, so the records per window are bounded however large the
 //!   flood.
 
 use std::collections::BTreeMap;
@@ -425,20 +424,6 @@ impl RejectionTelemetry {
         self.config
     }
 
-    /// Most records one window can emit:
-    /// `(max_tracked + RejectionClass::COUNT) * (samples_per_window + 1)`.
-    #[must_use]
-    pub fn max_records_per_window(&self) -> u64 {
-        let buckets = (self.config.max_tracked + RejectionClass::COUNT) as u64;
-        buckets * (u64::from(self.config.samples_per_window) + 1)
-    }
-
-    /// Keyed buckets held for the current window (overflow buckets excluded).
-    #[must_use]
-    pub fn tracked_len(&self) -> usize {
-        self.tracked.len()
-    }
-
     /// Count one rejection at `now_ms`. Returns the summaries of a window that
     /// has elapsed, then this rejection's sample if its bucket still has
     /// budget. Usually empty during a flood.
@@ -450,18 +435,21 @@ impl RejectionTelemetry {
 
         let Rejection { class, key, action } = rejection;
         let bucket_key = (class, key, action);
-        let (bucket, key, action) = if self.tracked.contains_key(&bucket_key) {
-            let bucket = self.tracked.get_mut(&bucket_key).expect("checked above");
-            (bucket, bucket_key.1, bucket_key.2)
-        } else if self.tracked.len() < self.config.max_tracked {
-            let (key, action) = (bucket_key.1.clone(), bucket_key.2);
-            (self.tracked.entry(bucket_key).or_default(), key, action)
-        } else {
-            (
+        let at_capacity = self.tracked.len() >= self.config.max_tracked;
+        let (bucket, key, action) = match self.tracked.entry(bucket_key) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let (_, key, action) = entry.key().clone();
+                (entry.into_mut(), key, action)
+            }
+            std::collections::btree_map::Entry::Vacant(entry) if !at_capacity => {
+                let (_, key, action) = entry.key().clone();
+                (entry.insert(Bucket::default()), key, action)
+            }
+            std::collections::btree_map::Entry::Vacant(_) => (
                 &mut self.overflow[class.index()],
                 KeyLabel::Other,
                 ActionLabel::Other,
-            )
+            ),
         };
 
         bucket.seen = bucket.seen.saturating_add(1);

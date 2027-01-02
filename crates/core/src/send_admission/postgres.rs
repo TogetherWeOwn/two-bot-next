@@ -1,10 +1,13 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::*;
 use crate::metrics;
 use sqlx::{postgres::PgRow, Acquire, Execute, Executor, PgPool, Postgres, Row};
 use tokio::time::Instant;
 
+#[path = "check.rs"]
+mod check;
 #[path = "strict.rs"]
 mod strict;
 
@@ -55,21 +58,6 @@ fn finite_delay(cooldown: Option<SendCooldown>) -> Option<i64> {
     }
 }
 
-/// A held lane self-heals past this age (database clock, ms). One admitted
-/// attempt holds the lane for a single HTTP exchange (5 s wire plus 5 s body
-/// budgets and receipt validation), and every in-process retry loop is bounded
-/// (5 tries, 5 s each, 500/1000/2000/4000 ms backoffs: under 35 s all-in), so
-/// 60 s can never be consumed by the same process retrying the same intent.
-/// Only a new process past 60 s can reclaim, and those carry new intents,
-/// except the idempotent boot registry PUT and effect-claim-governed resume
-/// paths, which own intent safety at their own layer (nonces, idempotent verbs,
-/// claim fences). Cross-restart resend of an uncertain mutation is therefore
-/// the consciously accepted trade for never wedging boot forever. Indefinite
-/// and finite-cooldown holds never heal: they are deliberate pacing, not dead
-/// holders. Reclaiming bumps the generation, so the dead holder's late
-/// completion lands as `StaleClaim` and cannot release the new holder.
-pub const IN_FLIGHT_LEASE_MS: i64 = 60_000;
-
 /// Postgres `undefined_column`: the build was deployed ahead of its migration
 /// (staging 2026-10-05 ran lease-stamped SQL while the ledger still ended at
 /// 0418, so every boot admission failed and the container never served). The
@@ -102,16 +90,94 @@ impl SendAdmission for PgSendAdmission {
         &self.key
     }
 
+    fn check_until(&self, at: Instant) -> ClaimFuture<'_> {
+        self.check(at)
+    }
+
     fn admit_strict(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         self.claim_strict()
     }
 
     fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
-        self.claim(None)
+        self.claim(None, Claim::Send)
     }
 
     fn admit_until(&self, at: Instant) -> ClaimFuture<'_> {
-        self.claim(Some(at))
+        self.claim(Some(at), Claim::Read)
+    }
+
+    fn admit_reply(&self) -> ClaimFuture<'_> {
+        self.claim(None, Claim::Reply)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Claim {
+    Send,
+    Read,
+    Reply,
+}
+
+/// Each read that this process has on the wire. Every part of the bot builds
+/// its own gate, so all gates share the list.
+static LIVE_READS: Mutex<Vec<ReadClaim>> = Mutex::new(Vec::new());
+static NEXT_READ_ID: AtomicU64 = AtomicU64::new(1);
+
+fn live_reads() -> MutexGuard<'static, Vec<ReadClaim>> {
+    LIVE_READS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The lane identity keeps parallel databases in one process from matching
+/// each other's `(key, generation, since_ms)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReadLane {
+    key: TokenKey,
+    host: String,
+    port: u16,
+    database: Option<String>,
+}
+
+impl ReadLane {
+    fn of(gate: &PgSendAdmission) -> Self {
+        let options = gate.pool.connect_options();
+        Self {
+            key: gate.key.clone(),
+            host: options.get_host().to_owned(),
+            port: options.get_port(),
+            database: options.get_database().map(str::to_owned),
+        }
+    }
+}
+
+/// One live read on the wire. `id` keeps `Drop` from deleting another read
+/// even if its `(lane, generation, since_ms)` ever match.
+#[derive(Clone)]
+struct ReadClaim {
+    id: u64,
+    lane: ReadLane,
+    generation: i64,
+    since_ms: i64,
+}
+
+/// Lists a read for as long as its permit exists.
+struct LiveRead(u64);
+
+impl LiveRead {
+    fn start(lane: ReadLane, generation: i64, since_ms: i64) -> Self {
+        let id = NEXT_READ_ID.fetch_add(1, Ordering::Relaxed);
+        live_reads().push(ReadClaim {
+            id,
+            lane,
+            generation,
+            since_ms,
+        });
+        Self(id)
+    }
+}
+
+impl Drop for LiveRead {
+    fn drop(&mut self) {
+        live_reads().retain(|claim| claim.id != self.0);
     }
 }
 
@@ -153,8 +219,9 @@ impl PgSendAdmission {
         bounded_claim_transaction!(at, transaction, drop(conn.detach()))
     }
 
-    fn claim(&self, at: Option<Instant>) -> ClaimFuture<'_> {
+    fn claim(&self, at: Option<Instant>, claim: Claim) -> ClaimFuture<'_> {
         Box::pin(async move {
+            self.unless_limited()?;
             let query = sqlx::query(
                 "INSERT INTO public.discord_send_admission \
                    (token_key, in_flight, generation, in_flight_since_ms) \
@@ -169,7 +236,7 @@ impl PgSendAdmission {
                    AND NOT discord_send_admission.indefinite \
                    AND discord_send_admission.hold_until_ms <= \
                      (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
-                 RETURNING generation",
+                 RETURNING generation, in_flight_since_ms",
             )
             .bind(&self.key.0);
             let row = match self.claim_row(at, query).await? {
@@ -185,34 +252,50 @@ impl PgSendAdmission {
                 }
             };
             if let Some(row) = row {
-                let generation: i64 = row.try_get("generation").map_err(|_| {
-                    metrics::global().db_error("admission");
-                    metrics::global().send_admission("storage_error");
-                    AdmissionError::Storage
-                })?;
-                metrics::global().send_admission("admitted");
-                return Ok(AdmissionPermit::new(Box::new(PgCompletion {
-                    gate: self.clone(),
-                    generation,
-                })));
+                return Ok(self.permit(claim, &row)?.0);
             }
+            // A read changes nothing at Discord, so a reply can take its place
+            // the way any claim takes the place of a dead holder.
+            let (generations, starts): (Vec<i64>, Vec<i64>) = match claim {
+                Claim::Reply => {
+                    let lane = ReadLane::of(self);
+                    live_reads()
+                        .iter()
+                        .filter(|read| read.lane == lane)
+                        .map(|read| (read.generation, read.since_ms))
+                        .unzip()
+                }
+                Claim::Send | Claim::Read => Default::default(),
+            };
             let query = sqlx::query(
-                "UPDATE public.discord_send_admission SET \
+                "WITH prior AS ( \
+                   SELECT token_key, in_flight AS was_in_flight \
+                   FROM public.discord_send_admission \
+                   WHERE token_key = $1 \
+                   FOR UPDATE \
+                 ) \
+                 UPDATE public.discord_send_admission AS lane SET \
                    in_flight = TRUE, \
-                   generation = generation + 1, \
+                   generation = lane.generation + 1, \
                    in_flight_since_ms = \
                      (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
-                 WHERE token_key = $1 AND in_flight \
-                   AND to_jsonb(discord_send_admission)->>'pending_settlement_generation' IS NULL \
-                   AND NOT indefinite \
-                   AND hold_until_ms <= \
+                 FROM prior \
+                 WHERE lane.token_key = prior.token_key \
+                   AND to_jsonb(lane)->>'pending_settlement_generation' IS NULL \
+                   AND NOT lane.indefinite \
+                   AND lane.hold_until_ms <= \
                      (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
-                   AND in_flight_since_ms <= \
-                     (extract(epoch FROM clock_timestamp()) * 1000)::bigint - $2 \
-                 RETURNING generation",
+                   AND (NOT lane.in_flight \
+                     OR lane.in_flight_since_ms <= \
+                       (extract(epoch FROM clock_timestamp()) * 1000)::bigint - $2 \
+                     OR (lane.generation, lane.in_flight_since_ms) IN \
+                       (SELECT * FROM unnest($3::bigint[], $4::bigint[]))) \
+                 RETURNING lane.generation, lane.in_flight_since_ms, prior.was_in_flight",
             )
             .bind(&self.key.0)
-            .bind(IN_FLIGHT_LEASE_MS);
+            .bind(IN_FLIGHT_LEASE_MS)
+            .bind(&generations)
+            .bind(&starts);
             let row = self.claim_row(at, query).await?.map_err(|_| {
                 metrics::global().db_error("admission");
                 metrics::global().send_admission("storage_error");
@@ -222,21 +305,41 @@ impl PgSendAdmission {
                 metrics::global().send_admission("blocked");
                 return Err(AdmissionError::Blocked);
             };
-            let generation: i64 = row.try_get("generation").map_err(|_| {
-                metrics::global().db_error("admission");
-                metrics::global().send_admission("storage_error");
-                AdmissionError::Storage
-            })?;
-            tracing::warn!(
-                generation,
-                "Discord send admission reclaimed a stale in-flight lane"
-            );
-            metrics::global().send_admission("admitted");
-            Ok(AdmissionPermit::new(Box::new(PgCompletion {
-                gate: self.clone(),
-                generation,
-            })))
+            let was_in_flight: bool = row.try_get("was_in_flight").unwrap_or(true);
+            let (permit, generation) = self.permit(claim, &row)?;
+            if was_in_flight {
+                if generations.contains(&(generation - 1)) {
+                    tracing::debug!(generation, "a Discord reply took the send lane from a read");
+                } else {
+                    tracing::warn!(
+                        generation,
+                        "Discord send admission reclaimed a stale in-flight lane"
+                    );
+                }
+            }
+            Ok(permit)
         })
+    }
+
+    /// The permit and generation of a claim that the database just saved.
+    fn permit(&self, claim: Claim, row: &PgRow) -> Result<(AdmissionPermit, i64), AdmissionError> {
+        let saved = row
+            .try_get("generation")
+            .and_then(|generation| Ok((generation, row.try_get("in_flight_since_ms")?)));
+        let (generation, since_ms) = saved.map_err(|_| {
+            metrics::global().db_error("admission");
+            metrics::global().send_admission("storage_error");
+            AdmissionError::Storage
+        })?;
+        metrics::global().send_admission("admitted");
+        let read = (claim == Claim::Read)
+            .then(|| LiveRead::start(ReadLane::of(self), generation, since_ms));
+        let completion = PgCompletion {
+            gate: self.clone(),
+            generation,
+            read,
+        };
+        Ok((AdmissionPermit::new(Box::new(completion)), generation))
     }
 }
 
@@ -276,6 +379,7 @@ impl PgSendAdmission {
             Ok(AdmissionPermit::new(Box::new(PgCompletion {
                 gate: self.clone(),
                 generation,
+                read: None,
             })))
         })
     }
@@ -284,6 +388,7 @@ impl PgSendAdmission {
 struct PgCompletion {
     gate: PgSendAdmission,
     generation: i64,
+    read: Option<LiveRead>,
 }
 
 impl SendCompletion for PgCompletion {
@@ -312,10 +417,16 @@ impl SendCompletion for PgCompletion {
                 metrics::global().db_error("admission");
                 AdmissionError::Storage
             })?;
-            if updated.rows_affected() != 1 {
-                return Err(AdmissionError::StaleClaim);
+            if updated.rows_affected() == 1 {
+                return Ok(());
             }
-            Ok(())
+            match (self.read, cooldown) {
+                (None, _) => Err(AdmissionError::StaleClaim),
+                (Some(_), None) => Ok(()),
+                // A reply took the lane, but what Discord told the read to wait
+                // still counts for every send.
+                (Some(_), Some(cooldown)) => self.gate.extend(cooldown).await,
+            }
         })
     }
 }
@@ -334,5 +445,36 @@ mod tests {
             assert_eq!(finite_delay(Some(SendCooldown::FiniteMs(ms))), None);
         }
         assert_eq!(finite_delay(Some(SendCooldown::Indefinite)), None);
+    }
+
+    #[test]
+    fn dropping_one_live_read_keeps_another_with_the_same_lane_generation_and_time() {
+        let key = TokenKey::for_bot_token("live-read-collision-unit-test").unwrap();
+        let lane = ReadLane {
+            key: key.clone(),
+            host: "127.0.0.1".to_owned(),
+            port: 5432,
+            database: Some("db_collision".to_owned()),
+        };
+        let other_db = ReadLane {
+            database: Some("db_other".to_owned()),
+            ..lane.clone()
+        };
+        let count = |target: &ReadLane| live_reads().iter().filter(|r| r.lane == *target).count();
+
+        let first = LiveRead::start(lane.clone(), 7, 1_790_000_000_000);
+        let second = LiveRead::start(lane.clone(), 7, 1_790_000_000_000);
+        let other = LiveRead::start(other_db.clone(), 7, 1_790_000_000_000);
+        assert_eq!((count(&lane), count(&other_db)), (2, 1));
+
+        drop(first);
+        assert_eq!(
+            (count(&lane), count(&other_db)),
+            (1, 1),
+            "dropping one live read must not remove another matching claim"
+        );
+        drop(second);
+        drop(other);
+        assert_eq!((count(&lane), count(&other_db)), (0, 0));
     }
 }

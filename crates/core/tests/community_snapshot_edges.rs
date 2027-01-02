@@ -16,7 +16,7 @@
 //!   forward window for inverted ranges (caller treats `from >= to` as
 //!   ungrounded);
 //! - full snapshots succeed on partial input, marking unranked members,
-//!   exclusions and nesting explicitly instead of failing the whole snapshot;
+//!   exclusions explicitly instead of failing the whole snapshot;
 //! - the single-flight gate prevents overlapping snapshot cycles.
 
 use two_bot_core::{
@@ -55,7 +55,7 @@ fn member(id: &str, held: &[RankKey], bot: bool) -> RosterMember {
 #[test]
 fn rank_roles_refuse_unladdered_partial_and_duplicate_sets() {
     let names = ladder_names();
-    assert!(match_rank_roles(&names[..4]).is_none());
+    assert!(match_rank_roles(&names[..1]).is_none());
     let mut duplicate = names.clone();
     duplicate.push((
         "role-duplicate".to_owned(),
@@ -64,8 +64,8 @@ fn rank_roles_refuse_unladdered_partial_and_duplicate_sets() {
     assert!(match_rank_roles(&duplicate).is_none());
     let mut duplicate_mid = names.clone();
     duplicate_mid.push((
-        "role-other-soldier".to_owned(),
-        RankKey::Soldier.label().to_owned(),
+        "role-other-member".to_owned(),
+        RankKey::Member.label().to_owned(),
     ));
     assert!(match_rank_roles(&duplicate_mid).is_none());
     let unladdered = vec![
@@ -92,14 +92,14 @@ fn snapshot_refuses_malformed_roster_and_ladder_shapes() {
     )
     .is_none());
     let humans = vec![member("human", &[], false)];
-    assert!(build_community_snapshot(&humans, &ladder()[..4], &[]).is_none());
+    assert!(build_community_snapshot(&humans, &ladder()[..1], &[]).is_none());
     assert!(build_community_snapshot(&humans, &[], &[]).is_none());
     let mut shuffled = ladder();
-    shuffled.swap(0, 4);
+    shuffled.swap(0, 1);
     assert!(build_community_snapshot(&humans, &shuffled, &[]).is_none());
     let mut extra = ladder();
     extra.push(RankRole {
-        key: RankKey::Legend,
+        key: RankKey::Member,
         role_id: "role-extra".to_owned(),
     });
     assert!(build_community_snapshot(&humans, &extra, &[]).is_none());

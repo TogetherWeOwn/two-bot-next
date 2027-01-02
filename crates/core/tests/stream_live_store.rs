@@ -1,7 +1,7 @@
 #![cfg(feature = "db")]
 
-//! Durable go-live dedup ledger tests. Database cases are `#[ignore]`d and
-//! run only against the disposable `agent-testdb` container (see
+//! Durable go-live dedup ledger tests. Database cases run only against the
+//! disposable `agent-testdb` container (see
 //! `crates/core/tests/feeds_store.rs` for the connection-guard pattern);
 //! the guard test below runs on every build.
 
@@ -15,15 +15,17 @@ use two_bot_core::stream_live_store::*;
 /// container, so sockets are rejected outright, and the documented empty
 /// test password is forced so an inherited `PGPASSWORD`/`.pgpass`
 /// credential can never leak into test connections. The workspace bootstrap
-/// database is accepted but never used: the check.yml coverage sweep exports
-/// it, and connecting to `agent_test` with an isolated schema keeps the sweep
-/// green instead of emitting guard panics that flake detection misattributes
-/// as test flakes.
+/// database is accepted but never used: CI exports it for every suite, and
+/// these tests connect to `agent_test` with an isolated schema.
 fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     if url.contains('?') || url.contains('#') {
         return Err("invalid test URL");
     }
-    let options: PgConnectOptions = url.parse().map_err(|_| "invalid test URL")?;
+    let options = two_bot_core::database_tls::connect_options(
+        url,
+        two_bot_core::database_tls::TlsPolicy::LocalOnly,
+    )
+    .map_err(|_| "invalid test URL")?;
     if options.get_host() != "agent-testdb" || options.get_socket().is_some() {
         return Err("refusing non-test host");
     }
@@ -177,7 +179,6 @@ fn claim(key: &str) -> LiveClaim {
 }
 
 #[tokio::test]
-#[ignore = "needs the disposable agent-testdb container"]
 async fn claim_is_owned_once_then_in_flight() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x9e17bfa9a053696fu64);
@@ -194,7 +195,6 @@ async fn claim_is_owned_once_then_in_flight() {
 }
 
 #[tokio::test]
-#[ignore = "needs the disposable agent-testdb container"]
 async fn failed_send_releases_the_claim_for_the_retry() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x9e17bfa9a053696fu64);
@@ -248,7 +248,6 @@ async fn age_claim(pool: &Pool<Postgres>, key: &str, seconds_ago: i64) {
 }
 
 #[tokio::test]
-#[ignore = "needs the disposable agent-testdb container"]
 async fn fresh_claim_cannot_be_reclaimed() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x51e551u64);
@@ -288,7 +287,6 @@ async fn fresh_claim_cannot_be_reclaimed() {
 }
 
 #[tokio::test]
-#[ignore = "needs the disposable agent-testdb container"]
 async fn stale_unposted_claim_is_taken_over_atomically() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x57a1eu64);
@@ -336,7 +334,6 @@ async fn stale_unposted_claim_is_taken_over_atomically() {
 }
 
 #[tokio::test]
-#[ignore = "needs the disposable agent-testdb container"]
 async fn started_claim_is_never_reclaimed_even_when_stale() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x9ead1e55u64);
@@ -376,7 +373,6 @@ async fn started_claim_is_never_reclaimed_even_when_stale() {
 }
 
 #[tokio::test]
-#[ignore = "needs the disposable agent-testdb container"]
 async fn delivered_rows_are_never_reclaimed() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x9e17bfa9a053696fu64);
@@ -429,7 +425,6 @@ async fn delivered_rows_are_never_reclaimed() {
 }
 
 #[tokio::test]
-#[ignore = "needs the disposable agent-testdb container"]
 async fn started_send_that_provably_failed_releases_for_the_retry() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x5e1dfa11u64);
@@ -459,7 +454,6 @@ async fn started_send_that_provably_failed_releases_for_the_retry() {
 }
 
 #[tokio::test]
-#[ignore = "needs the disposable agent-testdb container"]
 async fn reclaiming_a_missing_key_claims_it_fresh() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x9155119u64);
@@ -476,7 +470,6 @@ async fn reclaiming_a_missing_key_claims_it_fresh() {
 }
 
 #[tokio::test]
-#[ignore = "needs the disposable agent-testdb container"]
 async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
     let (pool, schema) = setup().await;
     const HORIZON_DAYS: i32 = 30;
@@ -580,5 +573,36 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
         ClaimOutcome::Claimed(_) => {}
         other => panic!("stale never-started claim must be taken over, got {other:?}"),
     }
+    cleanup(pool, &schema).await;
+}
+
+#[tokio::test]
+async fn an_old_offset_spelling_keeps_its_send_fence_and_lease() {
+    let (pool, schema) = setup().await;
+    let mut old = claim(&"a".repeat(64));
+    old.started_at = "2026-10-12T22:00:00.000+02:00".into();
+    let canonical = claim(&"b".repeat(64));
+    let token = claimed(claim_live(&pool, &old).await.unwrap());
+    assert_eq!(
+        claim_live(&pool, &canonical).await.unwrap(),
+        ClaimOutcome::InFlight
+    );
+    age_claim(&pool, &old.dedup_key, STALE_CLAIM_LEASE_SECS + 1).await;
+    let new_token = claimed(claim_live(&pool, &canonical).await.unwrap());
+    assert!(!mark_live_send_started(&pool, &old.dedup_key, &token)
+        .await
+        .unwrap());
+    assert!(
+        mark_live_send_started(&pool, &canonical.dedup_key, &new_token)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        claim_live(&pool, &old).await.unwrap(),
+        ClaimOutcome::Duplicate
+    );
+    let mut later = claim(&"c".repeat(64));
+    later.started_at = "2026-10-12T20:00:00.000000001Z".into();
+    claimed(claim_live(&pool, &later).await.unwrap());
     cleanup(pool, &schema).await;
 }

@@ -1,5 +1,7 @@
 //! Gateway evidence and single-writer delivery for the configured guild.
 mod controls;
+#[cfg(test)]
+mod quiet_tests;
 
 use super::*;
 use super::{
@@ -10,6 +12,7 @@ use sqlx::PgPool;
 use two_bot_core::{
     lobby_beacon::{Beacon, Dwell, BEACON_TTL},
     lobby_beacon_store::{self as store, BeaconSettings, Scope},
+    temporal::Moment,
     voice_alias::AliasTable,
     voice_seeding::{activation_enabled, P0_KEY},
 };
@@ -61,7 +64,10 @@ impl LobbyBeacons {
         let mut service = Self::new(guild, settings, pool, executor, aliases);
         service.name_policy = name_policy;
         let service = Arc::new(service);
-        service.restore().await.ok()?;
+        service
+            .restore(OffsetDateTime::now_utc().into())
+            .await
+            .ok()?;
         let weak = Arc::downgrade(&service);
         let wake = Arc::clone(&service.wake);
         tokio::spawn(async move {
@@ -100,19 +106,19 @@ impl LobbyBeacons {
         }
     }
 
-    pub async fn restore(&self) -> Result<(), sqlx::Error> {
+    /// `wall` is the time of the restart, so a card keeps the age that it really has.
+    pub async fn restore(&self, wall: Moment) -> Result<(), sqlx::Error> {
         let rows = store::load_open(&self.pool, self.guild).await?;
         let now = self.now();
         let mut state = self.state();
         for row in rows {
-            let age =
-                Duration::from_secs((wall_ms() / 1000).saturating_sub(row.created_unix_seconds));
+            let age = wall.elapsed_since(row.created_at).duration();
             let mut card = Beacon::new(
                 row.channel,
                 row.starter,
                 String::new(),
                 now.saturating_sub(age),
-                row.created_unix_seconds,
+                row.created_at.floor_discord_seconds(),
             );
             card.peak = row.peak;
             card.sparked = row.sparked;
@@ -243,7 +249,48 @@ impl LobbyBeacons {
         state.refresh(&self.aliases, self.now());
     }
 
+    /// Close the open cards of members who opted out of analytics.
+    async fn close_opted_out(&self) {
+        let open = |open: &OpenCard| open.card.closed.is_none();
+        if !self.state().cards.values().any(open) {
+            return;
+        }
+        match store::opted_out_starters(&self.pool, self.guild).await {
+            Ok(starters) => {
+                let now = self.now();
+                for card in self.state().cards.values_mut() {
+                    if open(card) && starters.contains(&card.card.starter) {
+                        card.card.close_for_privacy(now);
+                    }
+                }
+            }
+            Err(_) => warn!("lobby beacon opt-out check failed"),
+        }
+    }
+
+    /// Go quiet for members with a saved `/quiet always` who are left alone
+    /// under someone else's card, so that it stops inviting people to join them.
+    async fn quiet_lone_guests(&self) {
+        let guests = self.state().lone_guests();
+        if guests.is_empty() {
+            return;
+        }
+        match store::permanently_quiet(&self.pool, self.guild, &guests).await {
+            Ok(members) => {
+                let mut state = self.state();
+                for member in members {
+                    if let Some(channel) = state.locations.get(&member).copied() {
+                        state.quiet.insert(member, channel);
+                    }
+                }
+            }
+            Err(_) => warn!("lobby beacon quiet check failed"),
+        }
+    }
+
     pub async fn tick(&self, http: &RoomHttp) {
+        self.close_opted_out().await;
+        self.quiet_lone_guests().await;
         let now = self.now();
         let (channels, candidate) = {
             let mut state = self.state();
@@ -330,7 +377,13 @@ impl LobbyBeacons {
                 .get(&starter)
                 .cloned()
                 .unwrap_or_else(|| "member".to_owned());
-            let mut card = Beacon::new(channel, starter, name, self.now(), wall_ms() / 1000);
+            let mut card = Beacon::new(
+                channel,
+                starter,
+                name,
+                self.now(),
+                Moment::from(OffsetDateTime::now_utc()).floor_discord_seconds(),
+            );
             card.observe(&[starter], state.game(starter, &self.aliases), self.now());
             (dwell, card)
         };
@@ -395,7 +448,6 @@ mod tests {
     use twilight_model::gateway::payload::incoming::GuildCreate;
 
     #[tokio::test]
-    #[ignore = "requires a disposable test database"]
     async fn worker_posts_updates_and_reconciles_a_restored_card() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
         let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
@@ -509,7 +561,10 @@ mod tests {
             .await
             .expect("restore an unclosed receipt");
         service.state().cards.clear();
-        service.restore().await.expect("restore receipt");
+        service
+            .restore(OffsetDateTime::now_utc().into())
+            .await
+            .expect("restore receipt");
         assert!(service.state().cards[&200].card.closed.is_some());
         service.observe(&ready, &cache, || None);
         assert!(!service.state().may_send);
@@ -520,6 +575,41 @@ mod tests {
             .await
             .expect("closed receipt")
             .is_empty());
+
+        // An opt-out made in another process closes the card and deletes its row.
+        sqlx::query("UPDATE lobby_beacons SET status='open', closed_at=NULL")
+            .execute(db.pool())
+            .await
+            .expect("open receipt");
+        service
+            .restore(OffsetDateTime::now_utc().into())
+            .await
+            .expect("restore receipt");
+        let mut card = Beacon::new(200, 20, "Starter".to_owned(), service.now(), 0);
+        card.published(card.render());
+        service.state().cards.get_mut(&200).expect("card").card = card;
+        while edits.try_recv().is_ok() {}
+        sqlx::query("INSERT INTO privacy_opt_out_audit VALUES ('100', '21', now())")
+            .execute(db.pool())
+            .await
+            .expect("another member's opt-out");
+        service.tick(&http).await;
+        assert!(edits.try_recv().is_err());
+        assert!(service.state().cards[&200].card.closed.is_none());
+        sqlx::query("INSERT INTO privacy_opt_out_audit VALUES ('100', '20', now())")
+            .execute(db.pool())
+            .await
+            .expect("the starter's opt-out");
+        service.tick(&http).await;
+        let closed = edits.try_recv().expect("card closed on Discord");
+        let content = closed["content"].as_str().expect("closed text");
+        assert!(content.starts_with("**Closed") && !content.contains("Starter"));
+        assert!(service.state().cards.is_empty());
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM lobby_beacons")
+            .fetch_one(db.pool())
+            .await
+            .expect("count");
+        assert_eq!(kept, 0);
         server.abort();
         drop(service);
         db.close().await.expect("clean up fixture");
@@ -539,3 +629,6 @@ mod tests {
         assert!(activation_enabled(Some("1"), Some("execute")));
     }
 }
+
+#[cfg(test)]
+mod bug_1a8a0a11;

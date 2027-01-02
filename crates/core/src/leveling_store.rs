@@ -41,7 +41,7 @@
 //! access is async, so the bot-wiring slice owns the async bridge and calls
 //! these primitives.
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use super::funnel::{format_iso_millis, parse_iso_millis};
 use super::leveling::{
@@ -51,6 +51,10 @@ use super::leveling::{
     RewardConfigError, VoiceSeedingRank, XpAward, XpSource, AWARD_COOLDOWN_SECONDS, MAX_STORED_XP,
     MESSAGE_DAILY_CAP_XP, MESSAGE_SHORT_MIN_LEN, MESSAGE_XP, VOICE_DAILY_CAP_XP,
 };
+use super::privacy::{
+    analytics_refused_in, deleted_since_in, hold_erasure_and_member_lock_in, record_changed_error,
+    GatewayRecordGuard,
+};
 
 /// Leveling runtime failure: invalid input vs database error.
 #[derive(Debug, thiserror::Error)]
@@ -59,12 +63,132 @@ pub enum LevelingStoreError {
     InvalidTimestamp(String),
     #[error("invalid reward configuration: {0}")]
     InvalidRewards(#[from] RewardConfigError),
+    /// Nobody can say who is hidden right now, so no one is ranked.
+    #[error("leaderboard visibility is unknown")]
+    VisibilityUnknown,
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
 }
 
 fn validate_at(at_iso: &str) -> Result<i64, LevelingStoreError> {
     parse_iso_millis(at_iso).ok_or_else(|| LevelingStoreError::InvalidTimestamp(at_iso.to_owned()))
+}
+
+/// Lock every table an award writes, in the alphabetical order the retention
+/// sweep uses. Otherwise an award and a sweep can each wait for the other.
+/// `None` means the member's opt-out covers activity that began at `began_at_ms`.
+/// When `guard` is provided, the shared `member_erasure` advisory lock is taken
+/// in the same statement as the member privacy lock and `gateway_sessions` is
+/// verified in the same post-lock statement as the opt-out/deletion checks.
+async fn begin_award(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    began_at_ms: i64,
+    guard: Option<&GatewayRecordGuard>,
+) -> Result<Option<Transaction<'static, Postgres>>, sqlx::Error> {
+    let Some(guard) = guard else {
+        let mut tx = pool.begin().await?;
+        if analytics_refused_in(&mut tx, guild_id, member_id, began_at_ms).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        sqlx::query(
+            "LOCK TABLE member_levels, member_season_xp, xp_awards, xp_cooldowns
+             IN ROW EXCLUSIVE MODE",
+        )
+        .execute(&mut *tx)
+        .await?;
+        // Checked after the table locks so a deletion request committed before
+        // this transaction acquired them is visible under READ COMMITTED (#3880).
+        if deleted_since_in(&mut tx, guild_id, member_id, began_at_ms).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        return Ok(Some(tx));
+    };
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    hold_erasure_and_member_lock_in(&mut tx, &guard.guild_id, member_id).await?;
+    sqlx::query(
+        "LOCK TABLE member_levels, member_season_xp, xp_awards, xp_cooldowns
+         IN ROW EXCLUSIVE MODE",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Fresh snapshot after both advisory locks and table locks: verify the
+    // gateway session record and opt-out/deletion fences in one round trip.
+    let (vouches, refused): (bool, bool) = match &guard.expected {
+        Some(expected) => {
+            sqlx::query_as(
+                "SELECT
+                     EXISTS (
+                         SELECT 1 FROM gateway_sessions
+                         WHERE guild_id = $4 AND shard_id % $6 = $5 AND session_id = $7
+                           AND (
+                               verified_checkpoint IS NOT DISTINCT FROM $8
+                               OR (NOT $9 AND (
+                                   verified_checkpoint = $7 || ':' || seq::text
+                                   OR verified_checkpoint = $7 || ':' || seq::text || ' gap'
+                               ))
+                           )
+                     ),
+                     EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
+                     OR EXISTS (SELECT FROM privacy_opt_out_audit
+                                WHERE guild_id = $1 AND member_id = $2
+                                  AND opted_out_at >= to_timestamp($3::double precision / 1000))
+                     OR EXISTS (SELECT FROM retention_deletion_requests
+                                WHERE guild_id = $1 AND user_id = $2
+                                  AND status = 'completed'
+                                  AND completed_at >= to_timestamp($3::double precision / 1000))",
+            )
+            .bind(guild_id)
+            .bind(member_id)
+            .bind(began_at_ms)
+            .bind(&guard.guild_id)
+            .bind(guard.shard_id)
+            .bind(guard.stride)
+            .bind(&expected.session_id)
+            .bind(expected.mark.as_deref())
+            .bind(expected.own)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT
+                     NOT EXISTS (
+                         SELECT 1 FROM gateway_sessions
+                         WHERE guild_id = $4 AND shard_id = $5 AND verified_checkpoint IS NULL
+                     ),
+                     EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
+                     OR EXISTS (SELECT FROM privacy_opt_out_audit
+                                WHERE guild_id = $1 AND member_id = $2
+                                  AND opted_out_at >= to_timestamp($3::double precision / 1000))
+                     OR EXISTS (SELECT FROM retention_deletion_requests
+                                WHERE guild_id = $1 AND user_id = $2
+                                  AND status = 'completed'
+                                  AND completed_at >= to_timestamp($3::double precision / 1000))",
+            )
+            .bind(guild_id)
+            .bind(member_id)
+            .bind(began_at_ms)
+            .bind(&guard.guild_id)
+            .bind(guard.shard_id)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    };
+    if !vouches {
+        tx.rollback().await?;
+        return Err(record_changed_error());
+    }
+    if refused {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    Ok(Some(tx))
 }
 
 /// Core award path (legacy private `award`): cooldown-claim → XP upsert →
@@ -85,7 +209,9 @@ pub async fn award(
     if amount == 0 || amount > MAX_STORED_XP {
         return current_award(pool, guild_id, member_id).await;
     }
-    let mut tx = pool.begin().await?;
+    let Some(mut tx) = begin_award(pool, guild_id, member_id, at_ms, None).await? else {
+        return current_award(pool, guild_id, member_id).await;
+    };
 
     let cutoff_iso = format_iso_millis(at_ms - AWARD_COOLDOWN_SECONDS as i64 * 1000);
     let claimed: Option<(String,)> = sqlx::query_as(
@@ -235,6 +361,24 @@ async fn seconds_since_last_award(
     .fetch_optional(&mut **tx)
     .await?;
     Ok(row.map(|(last_ms,)| (at_ms - last_ms).max(0) as u64 / 1000))
+}
+
+/// When the member's message cooldown began, in milliseconds. [`award_message`]
+/// changes nothing for a message less than a minute later.
+pub async fn message_cooldown_start(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<Option<i64>, LevelingStoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT FLOOR(EXTRACT(EPOCH FROM last_awarded_at) * 1000)::bigint
+         FROM xp_cooldowns WHERE guild_id = $1 AND member_id = $2 AND source = $3",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(XpSource::Message.as_str())
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Today's (UTC day of the award) granted-award count and XP sum for one
@@ -475,6 +619,51 @@ async fn record_short_attempt(
     Ok(true)
 }
 
+/// The saved award of a message that Discord sent again, because the bot
+/// stopped before its checkpoint. It adds no XP, so `awarded` is 0.
+/// `leveled_up` says whether the message reached a new level the first time: the
+/// role is given after the XP is saved, so it may still be missing (#3498).
+/// `None` when this message earned nothing. Decay rows are seasonal losses and
+/// not part of the lifetime total.
+async fn replayed_award(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: &str,
+    member_id: &str,
+    at_norm: &str,
+    channel_id: Option<&str>,
+    total_xp: u64,
+) -> Result<Option<XpAward>, LevelingStoreError> {
+    // Awards are inserted under the member lock. Their ids preserve that
+    // order even when a voice award and a message share a timestamp.
+    let saved: Option<(i32, i64)> = sqlx::query_as(
+        "SELECT m.xp, (SELECT COALESCE(SUM(xp), 0) FROM xp_awards
+                       WHERE guild_id = m.guild_id AND member_id = m.member_id
+                         AND id > m.id AND source <> 'decay')
+         FROM xp_awards m
+         WHERE m.guild_id = $1 AND m.member_id = $2 AND m.source = 'message'
+           AND m.xp > 0 AND m.occurred_at = $3::text::timestamptz
+           AND m.channel_id IS NOT DISTINCT FROM $4",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(at_norm)
+    .bind(channel_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(saved.map(|(amount, later)| {
+        let reached = total_xp.saturating_sub(later as u64);
+        let previous_level = level_for_xp(reached.saturating_sub(amount as u64));
+        let level = level_for_xp(reached);
+        XpAward {
+            awarded: 0,
+            total_xp,
+            level,
+            previous_level,
+            leveled_up: level > previous_level,
+        }
+    }))
+}
+
 /// Award message XP (legacy `awardMessage` base [`MESSAGE_XP`]) through the
 /// anti-gaming policy (AC2): the short-message floor, the 15/5/0 daily
 /// ladder, the 150 XP UTC-day cap and same-channel burst halving adjudicate
@@ -482,7 +671,8 @@ async fn record_short_attempt(
 /// the seasonal projection (AC3). Lifetime XP, the MEE6 curve and role grants
 /// are unchanged; short, capped and ladder-exhausted attempts leave a
 /// decision-marked 0-XP audit row while cooldown and ceiling rejections stay
-/// silent like legacy.
+/// silent like legacy. A message that comes back after its award was saved
+/// reports that award again with `awarded` 0.
 ///
 /// Only transient shape travels here: the trimmed scalar count (`None` is
 /// unknown shape when MESSAGE_CONTENT is absent and preserves the existing
@@ -497,9 +687,61 @@ pub async fn award_message(
     content_length: Option<usize>,
     has_embed_or_attachment: bool,
 ) -> Result<XpAward, LevelingStoreError> {
+    award_message_inner(
+        pool,
+        guild_id,
+        member_id,
+        at_iso,
+        channel_id,
+        content_length,
+        has_embed_or_attachment,
+        None,
+    )
+    .await
+}
+
+/// [`award_message`] with the guild's gateway session guard verified inside
+/// the award transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn award_message_guarded(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    at_iso: &str,
+    channel_id: Option<&str>,
+    content_length: Option<usize>,
+    has_embed_or_attachment: bool,
+    guard: &GatewayRecordGuard,
+) -> Result<XpAward, LevelingStoreError> {
+    award_message_inner(
+        pool,
+        guild_id,
+        member_id,
+        at_iso,
+        channel_id,
+        content_length,
+        has_embed_or_attachment,
+        Some(guard),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn award_message_inner(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    at_iso: &str,
+    channel_id: Option<&str>,
+    content_length: Option<usize>,
+    has_embed_or_attachment: bool,
+    guard: Option<&GatewayRecordGuard>,
+) -> Result<XpAward, LevelingStoreError> {
     let at_ms = validate_at(at_iso)?;
     let at_norm = format_iso_millis(at_ms);
-    let mut tx = pool.begin().await?;
+    let Some(mut tx) = begin_award(pool, guild_id, member_id, at_ms, guard).await? else {
+        return current_award(pool, guild_id, member_id).await;
+    };
     lock_member_row(&mut tx, guild_id, member_id).await?;
     let previous_xp = total_in_tx(&mut tx, guild_id, member_id).await?;
     let since =
@@ -634,8 +876,25 @@ pub async fn award_message(
     };
     let ceiling = burst > 0 && burst > MAX_STORED_XP - previous_xp;
     if cooldown_blocked || ceiling {
+        // Only a message that is not newer than the last award can be a repeat.
+        let replayed = if since == Some(0) {
+            replayed_award(
+                &mut tx,
+                guild_id,
+                member_id,
+                &at_norm,
+                channel_id,
+                previous_xp,
+            )
+            .await?
+        } else {
+            None
+        };
         tx.rollback().await?;
-        return current_award(pool, guild_id, member_id).await;
+        return match replayed {
+            Some(award) => Ok(award),
+            None => current_award(pool, guild_id, member_id).await,
+        };
     }
     if is_short {
         let claimed =
@@ -679,6 +938,50 @@ pub async fn award_voice(
     at_iso: &str,
     channel_id: Option<&str>,
 ) -> Result<XpAward, LevelingStoreError> {
+    award_voice_inner(
+        pool,
+        guild_id,
+        member_id,
+        duration_seconds,
+        at_iso,
+        channel_id,
+        None,
+    )
+    .await
+}
+
+/// [`award_voice`] with the guild's gateway session guard verified inside the
+/// award transaction.
+pub async fn award_voice_guarded(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    duration_seconds: u64,
+    at_iso: &str,
+    channel_id: Option<&str>,
+    guard: &GatewayRecordGuard,
+) -> Result<XpAward, LevelingStoreError> {
+    award_voice_inner(
+        pool,
+        guild_id,
+        member_id,
+        duration_seconds,
+        at_iso,
+        channel_id,
+        Some(guard),
+    )
+    .await
+}
+
+async fn award_voice_inner(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    duration_seconds: u64,
+    at_iso: &str,
+    channel_id: Option<&str>,
+    guard: Option<&GatewayRecordGuard>,
+) -> Result<XpAward, LevelingStoreError> {
     let base = voice_xp_for_duration(duration_seconds);
     if base == 0 {
         validate_at(at_iso)?;
@@ -686,7 +989,14 @@ pub async fn award_voice(
     }
     let at_ms = validate_at(at_iso)?;
     let at_norm = format_iso_millis(at_ms);
-    let mut tx = pool.begin().await?;
+    // The duration is rounded down to a second, so the session may have begun
+    // up to 999 ms earlier.
+    let duration_ms = i64::try_from(duration_seconds.saturating_mul(1000).saturating_add(999))
+        .unwrap_or(i64::MAX);
+    let began_at_ms = at_ms.saturating_sub(duration_ms);
+    let Some(mut tx) = begin_award(pool, guild_id, member_id, began_at_ms, guard).await? else {
+        return current_award(pool, guild_id, member_id).await;
+    };
     lock_member_row(&mut tx, guild_id, member_id).await?;
     let since =
         seconds_since_last_award(&mut tx, guild_id, member_id, XpSource::Voice, at_ms).await?;
@@ -826,6 +1136,10 @@ pub async fn apply_seasonal_decay(
     let as_of_ms = validate_at(as_of_iso)?;
     let as_of_norm = format_iso_millis(as_of_ms);
     let mut tx = pool.begin().await?;
+    // An opt-out then waits for this tick, or commits first and is seen below.
+    sqlx::query("LOCK TABLE member_season_xp, xp_awards IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
     let mut decayed = 0u64;
     let mut after = None::<String>;
     while decayed < 25 {
@@ -835,6 +1149,8 @@ pub async fn apply_seasonal_decay(
              FROM member_season_xp WHERE guild_id = $1 AND season_id = $2
                AND ($3::text IS NULL OR member_id > $3)
                AND seasonal_xp > 0
+               AND NOT EXISTS (SELECT FROM privacy_opt_outs o
+                               WHERE o.guild_id = $1 AND o.member_id = member_season_xp.member_id)
                AND FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint <=
                    $4::bigint - (28::bigint + 7 * (GREATEST(decayed_weeks, 0)::bigint + 1)) * 86400000
              ORDER BY member_id LIMIT 25 FOR UPDATE",
@@ -978,17 +1294,147 @@ pub async fn profile(
     })
 }
 
-/// Read the command's lifetime rank and seeding line under the same visibility
-/// snapshot. Hidden members also disappear from the visible rank denominator.
-/// A point lookup supplies the target XP while one pass counts visible members
-/// and the subset that ranks ahead of the target.
-pub async fn visible_rank(
+/// The one rule for who a board may show, count or look up: no leaderboard
+/// hide from any source and no analytics opt-out. Expects the guild in `$1`.
+macro_rules! shown_on_boards {
+    ($member:literal) => {
+        concat!(
+            "(NOT EXISTS (SELECT FROM leaderboard_hides h
+                          WHERE h.guild_id = $1 AND h.member_id = ",
+            $member,
+            ") AND NOT EXISTS (SELECT FROM privacy_opt_outs a
+                               WHERE a.guild_id = $1 AND a.member_id = ",
+            $member,
+            "))"
+        )
+    };
+}
+
+/// Monotonic stamp captured with a board or rank snapshot so a caller can
+/// prove no hide source or web-sync contract row committed before the website
+/// confirmed its live list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibilityStamp {
+    pub web_list: String,
+    pub hides_revision: i64,
+}
+
+/// Open the one snapshot a board read runs in, or refuse unless every source of
+/// hides is known there, returning its `web_list` timestamp and monotonic
+/// `hides_revision`.
+async fn open_consistent_visibility(
     pool: &PgPool,
     guild_id: &str,
+) -> Result<(Transaction<'static, Postgres>, VisibilityStamp), LevelingStoreError> {
+    let mut snapshot = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT to_char(m.web_hides_synced_at AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                r.revision
+         FROM web_contract_meta m
+         JOIN leaderboard_hide_revision r ON r.singleton
+         WHERE m.singleton AND COALESCE(m.guild_id, $1) = $1
+           AND m.hides_guild_id = $1 AND $1 <> ALL (m.purged_guild_ids)
+           AND m.web_hides_synced_at IS NOT NULL
+           AND m.support_hides_confirmed_at IS NOT NULL",
+    )
+    .bind(guild_id)
+    .fetch_optional(&mut *snapshot)
+    .await?;
+    let Some((web_list, hides_revision)) = row else {
+        return Err(LevelingStoreError::VisibilityUnknown);
+    };
+    Ok((
+        snapshot,
+        VisibilityStamp {
+            web_list,
+            hides_revision,
+        },
+    ))
+}
+
+/// True only when coverage is still confirmed, not purged, `revision` equals
+/// `stamp.hides_revision`, and `web_hides_synced_at` equals both
+/// `stamp.web_list` and `confirmed_list` (as PostgreSQL `timestamptz`, so
+/// `.000Z` and `.000000Z` match). Malformed timestamps return `Ok(false)`.
+pub async fn visibility_unchanged(
+    pool: &PgPool,
+    guild_id: &str,
+    stamp: &VisibilityStamp,
+    confirmed_list: &str,
+) -> Result<bool, LevelingStoreError> {
+    if confirmed_list.is_empty() {
+        return Ok(false);
+    }
+    let result: Result<bool, sqlx::Error> = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM web_contract_meta m
+             JOIN leaderboard_hide_revision r ON r.singleton
+             WHERE m.singleton AND COALESCE(m.guild_id, $1) = $1
+               AND m.hides_guild_id = $1 AND $1 <> ALL (m.purged_guild_ids)
+               AND m.support_hides_confirmed_at IS NOT NULL
+               AND m.web_hides_synced_at = $2::text::timestamptz
+               AND m.web_hides_synced_at = $3::text::timestamptz
+               AND r.revision = $4
+         )",
+    )
+    .bind(guild_id)
+    .bind(&stamp.web_list)
+    .bind(confirmed_list)
+    .bind(stamp.hides_revision)
+    .fetch_one(pool)
+    .await;
+    match result {
+        Ok(unchanged) => Ok(unchanged),
+        Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("22007") => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Open the one snapshot a board read runs in, or refuse unless every source of
+/// hides is known there. `confirmed_list` is the list the website just said
+/// matches its members' choices, and it must be the list stored here. Staff must
+/// also have confirmed that earlier support hides are recorded: an empty table
+/// does not say so. Both must have been given for this guild, and a guild purge
+/// that deleted its hides here refuses it for good (migration 0516). Read the
+/// board from the returned transaction. A list that
+/// lands after this check may already be out of date, and could drop a hide.
+async fn known_visibility(
+    pool: &PgPool,
+    guild_id: &str,
+    confirmed_list: Option<&str>,
+) -> Result<Transaction<'static, Postgres>, LevelingStoreError> {
+    let mut snapshot = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM web_contract_meta
+                        WHERE singleton AND COALESCE(guild_id, $1) = $1
+                          AND hides_guild_id = $1 AND $1 <> ALL (purged_guild_ids)
+                          AND web_hides_synced_at = $2::text::timestamptz
+                          AND support_hides_confirmed_at IS NOT NULL)",
+    )
+    .bind(guild_id)
+    .bind(confirmed_list)
+    .fetch_one(&mut *snapshot)
+    .await?;
+    if known {
+        Ok(snapshot)
+    } else {
+        Err(LevelingStoreError::VisibilityUnknown)
+    }
+}
+
+async fn visible_rank_in(
+    snapshot: &mut Transaction<'static, Postgres>,
+    guild_id: &str,
+    viewer_id: &str,
     member_id: &str,
     at_ms: i64,
 ) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
-    let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(
+    let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(concat!(
         "WITH visibility AS (
              SELECT NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
                 AND NOT EXISTS (SELECT FROM member_exclusions WHERE guild_id = $1 AND member_id = $2)
@@ -1008,17 +1454,19 @@ pub async fn visible_rank(
              SELECT COUNT(*) FILTER (WHERE l.xp > m.xp OR (l.xp = m.xp AND l.member_id < $2)) AS ahead,
                     COUNT(*) AS member_count
              FROM member_levels l WHERE l.guild_id = $1
-               AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs h
-                               WHERE h.guild_id = $1 AND h.member_id = l.member_id)
+               AND (($4 AND l.member_id = m.member_id) OR ",
+        shown_on_boards!("l.member_id"),
+        ")
          ) AS tally
          LEFT JOIN member_voice_seeding_stats s ON s.guild_id = $1 AND s.member_id = $2 AND show_seeding
-         WHERE NOT EXISTS (SELECT FROM member_leaderboard_opt_outs
-                           WHERE guild_id = $1 AND member_id = $2)",
-    )
+         WHERE $4 OR ",
+        shown_on_boards!("$2"),
+    ))
     .bind(guild_id)
     .bind(member_id)
     .bind(format_iso_millis(at_ms))
-    .fetch_optional(pool)
+    .bind(viewer_id == member_id)
+    .fetch_optional(&mut **snapshot)
     .await?;
     Ok(row.map(|(xp, rank, count, sparks, streak, badge)| {
         (
@@ -1032,6 +1480,45 @@ pub async fn visible_rank(
             },
         )
     }))
+}
+
+/// Read the command's lifetime rank and seeding line. Anyone else gets `None`
+/// for a member hidden by any source. Members looking themselves up get their
+/// XP and the rank they would have under any of the four hides, and count
+/// themselves; hidden members disappear from everyone else's rank and count.
+/// An analytics opt-out still drops the member's seeding line, as its data is deleted.
+/// A point lookup supplies the target XP while one pass counts visible members
+/// and the subset that ranks ahead of the target.
+pub async fn visible_rank(
+    pool: &PgPool,
+    guild_id: &str,
+    viewer_id: &str,
+    member_id: &str,
+    at_ms: i64,
+    confirmed_list: Option<&str>,
+) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
+    visible_rank_in(&mut snapshot, guild_id, viewer_id, member_id, at_ms).await
+}
+
+/// Read lifetime rank and seeding line together with the snapshot's
+/// [`VisibilityStamp`] for cross-database confirmation checks.
+pub async fn visible_rank_stamped(
+    pool: &PgPool,
+    guild_id: &str,
+    viewer_id: &str,
+    member_id: &str,
+    at_ms: i64,
+) -> Result<
+    (
+        Option<(u64, Option<u64>, u64, VoiceSeedingRank)>,
+        VisibilityStamp,
+    ),
+    LevelingStoreError,
+> {
+    let (mut snapshot, stamp) = open_consistent_visibility(pool, guild_id).await?;
+    let rank = visible_rank_in(&mut snapshot, guild_id, viewer_id, member_id, at_ms).await?;
+    Ok((rank, stamp))
 }
 
 /// Leaderboard page (legacy `leaderboard`): XP descending, member id
@@ -1065,30 +1552,22 @@ pub async fn leaderboard(
         .collect())
 }
 
-/// Seasonal leaderboard page (AC3): `seasonal_xp` descending, member id
-/// ascending, 1-based page ranks, scoped to one `(guild_id, season_id)`.
-/// The limit clamps to 1–25 ([`clamp_leaderboard_limit`]), matching the
-/// legacy page shape. An empty season returns an empty page; callers must
-/// render the honest empty seasonal reply and never fall back to lifetime
-/// totals. Each entry's `xp` and `level` derive from `seasonal_xp`, exactly
-/// as [`leaderboard`] derives both from the XP column it reads.
-pub async fn seasonal_leaderboard(
-    pool: &PgPool,
+async fn seasonal_leaderboard_in(
+    snapshot: &mut Transaction<'static, Postgres>,
     guild_id: &str,
     season_id: &str,
     limit: u64,
 ) -> Result<Vec<LeaderboardEntry>, LevelingStoreError> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+    let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
         "SELECT xp.member_id, xp.seasonal_xp FROM member_season_xp xp
-         WHERE xp.guild_id = $1 AND xp.season_id = $2
-           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
-                           WHERE o.guild_id = $1 AND o.member_id = xp.member_id)
-         ORDER BY xp.seasonal_xp DESC, xp.member_id ASC LIMIT $3",
-    )
+         WHERE xp.guild_id = $1 AND xp.season_id = $2 AND ",
+        shown_on_boards!("xp.member_id"),
+        " ORDER BY xp.seasonal_xp DESC, xp.member_id ASC LIMIT $3",
+    ))
     .bind(guild_id)
     .bind(season_id)
     .bind(clamp_leaderboard_limit(limit) as i64)
-    .fetch_all(pool)
+    .fetch_all(&mut **snapshot)
     .await?;
     Ok(rows
         .into_iter()
@@ -1105,29 +1584,80 @@ pub async fn seasonal_leaderboard(
         .collect())
 }
 
+/// Seasonal leaderboard page (AC3): `seasonal_xp` descending, member id
+/// ascending, 1-based page ranks, scoped to one `(guild_id, season_id)`.
+/// The limit clamps to 1–25 ([`clamp_leaderboard_limit`]), matching the
+/// legacy page shape. An empty season returns an empty page; callers must
+/// render the honest empty seasonal reply and never fall back to lifetime
+/// totals. Each entry's `xp` and `level` derive from `seasonal_xp`, exactly
+/// as [`leaderboard`] derives both from the XP column it reads.
+pub async fn seasonal_leaderboard(
+    pool: &PgPool,
+    guild_id: &str,
+    season_id: &str,
+    limit: u64,
+    confirmed_list: Option<&str>,
+) -> Result<Vec<LeaderboardEntry>, LevelingStoreError> {
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
+    seasonal_leaderboard_in(&mut snapshot, guild_id, season_id, limit).await
+}
+
+/// Read a seasonal leaderboard page together with its [`VisibilityStamp`].
+pub async fn seasonal_leaderboard_stamped(
+    pool: &PgPool,
+    guild_id: &str,
+    season_id: &str,
+    limit: u64,
+) -> Result<(Vec<LeaderboardEntry>, VisibilityStamp), LevelingStoreError> {
+    let (mut snapshot, stamp) = open_consistent_visibility(pool, guild_id).await?;
+    let entries = seasonal_leaderboard_in(&mut snapshot, guild_id, season_id, limit).await?;
+    Ok((entries, stamp))
+}
+
+async fn seasonal_sparks_in(
+    snapshot: &mut Transaction<'static, Postgres>,
+    guild_id: &str,
+    season: &str,
+    limit: u64,
+) -> Result<Vec<(String, i64)>, LevelingStoreError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT d.member_id, SUM(d.sparks_started) AS sparks FROM voice_seeding_daily d
+         WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0 AND ",
+        shown_on_boards!("d.member_id"),
+        "
+           AND NOT EXISTS (SELECT FROM member_exclusions e
+                           WHERE e.guild_id = $1 AND e.member_id = d.member_id)
+         GROUP BY d.member_id ORDER BY sparks DESC, d.member_id ASC LIMIT $3",
+    ))
+    .bind(guild_id)
+    .bind(season)
+    .bind(clamp_leaderboard_limit(limit) as i64)
+    .fetch_all(&mut **snapshot)
+    .await?)
+}
+
 /// Sum starter credits across the season before ranking visible members.
 pub async fn seasonal_sparks(
     pool: &PgPool,
     guild_id: &str,
     season: &str,
     limit: u64,
+    confirmed_list: Option<&str>,
 ) -> Result<Vec<(String, i64)>, LevelingStoreError> {
-    Ok(sqlx::query_as(
-        "SELECT d.member_id, SUM(d.sparks_started) AS sparks FROM voice_seeding_daily d
-         WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0
-           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
-                           WHERE o.guild_id = $1 AND o.member_id = d.member_id)
-           AND NOT EXISTS (SELECT FROM privacy_opt_outs p
-                           WHERE p.guild_id = $1 AND p.member_id = d.member_id)
-           AND NOT EXISTS (SELECT FROM member_exclusions e
-                           WHERE e.guild_id = $1 AND e.member_id = d.member_id)
-         GROUP BY d.member_id ORDER BY sparks DESC, d.member_id ASC LIMIT $3",
-    )
-    .bind(guild_id)
-    .bind(season)
-    .bind(clamp_leaderboard_limit(limit) as i64)
-    .fetch_all(pool)
-    .await?)
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
+    seasonal_sparks_in(&mut snapshot, guild_id, season, limit).await
+}
+
+/// Read seasonal Rooms Sparked leaders together with their [`VisibilityStamp`].
+pub async fn seasonal_sparks_stamped(
+    pool: &PgPool,
+    guild_id: &str,
+    season: &str,
+    limit: u64,
+) -> Result<(Vec<(String, i64)>, VisibilityStamp), LevelingStoreError> {
+    let (mut snapshot, stamp) = open_consistent_visibility(pool, guild_id).await?;
+    let entries = seasonal_sparks_in(&mut snapshot, guild_id, season, limit).await?;
+    Ok((entries, stamp))
 }
 
 /// Stored reward ladder, ascending by level (legacy `roleRewards`).

@@ -83,8 +83,12 @@ fn sanitize_table() {
         ("@@@```", ""),
         ("  a \t\n b   c  ", "a b c"),
         ("plain name", "plain name"),
+        ("¨`\u{f71}", "\u{f71}\u{308}"),
+        ("e`\u{301}", "\u{e9}"),
+        ("e@\u{301}", "\u{e9}"),
     ] {
         assert_eq!(sanitize_channel_name(raw), expected, "{raw:?}");
+        assert_eq!(sanitize_channel_name(expected), expected, "{raw:?} twice");
     }
 }
 

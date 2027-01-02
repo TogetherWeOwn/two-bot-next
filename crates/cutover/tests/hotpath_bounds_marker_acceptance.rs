@@ -42,20 +42,6 @@
 //!         now_secs: i64,
 //!     ) -> Result<BurstHistoryPage, sqlx::Error>;
 //! }
-//!
-//! // crates/store/src/store.rs — membership with a history receipt, sync
-//! // like `MembershipStore::membership`.
-//! pub struct MembershipPage {
-//!     pub membership: Membership,
-//!     pub truncated: bool,
-//! }
-//! impl PgFunnelStore {
-//!     pub fn membership_paged(
-//!         &self,
-//!         guild_id: Snowflake,
-//!         member_id: Snowflake,
-//!     ) -> Option<MembershipPage>;
-//! }
 //! ```
 //!
 //! RED status on the unmodified tree: this target fails to compile
@@ -70,7 +56,6 @@
 
 use serde_json::json;
 use two_bot_cutover::settings::SettingsStore;
-use two_bot_store::PgFunnelStore;
 use two_bot_testsupport::TestDatabase;
 
 const OVER_CAP: usize = 30;
@@ -145,28 +130,6 @@ async fn guild_snapshot_returns_only_the_target_guild() {
     assert_eq!(
         snapshot.revision, revision,
         "the scoped snapshot carries the global revision"
-    );
-    db.close().await.unwrap();
-}
-
-const FGUILD: u64 = 111;
-const FMEMBER: u64 = 222;
-
-fn funnel_store(db: &TestDatabase) -> PgFunnelStore {
-    PgFunnelStore::new(db.pool().clone())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn member_page_unknown_member_is_none() {
-    let Some(bootstrap) = bootstrap_url("funnel page unknown") else {
-        return;
-    };
-    let db = fixture(&bootstrap).await;
-    assert!(
-        funnel_store(&db)
-            .membership_paged(FGUILD, FMEMBER)
-            .is_none(),
-        "no rows page to no membership"
     );
     db.close().await.unwrap();
 }

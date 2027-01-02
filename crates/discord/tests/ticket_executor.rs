@@ -5,6 +5,7 @@ mod common;
 use common::{MockRest, ScriptedResponse};
 use serde_json::{json, Value};
 use twilight_model::guild::Permissions;
+use two_bot_core::tickets::TranscriptNotice;
 use two_bot_discord::{
     executor::{ChannelPresence, TicketChannelRequest, TicketMessage},
     ActionExecutor,
@@ -35,7 +36,7 @@ async fn uncertain_creates_are_never_automatically_retried() {
     ] {
         let mock = MockRest::start(vec![], response).await;
         let error = executor(&mock)
-            .create_ticket_channel(&channel())
+            .create_ticket_channel(&channel(), two_bot_discord::LanePolicy::FailFast)
             .await
             .unwrap_err();
         assert!(!error.is_safe_pre_mutation());
@@ -50,7 +51,7 @@ async fn everyone_cannot_be_configured_as_staff() {
     let mut input = channel();
     input.staff_role_id = input.guild_id;
     assert!(executor(&mock)
-        .create_ticket_channel(&input)
+        .create_ticket_channel(&input, two_bot_discord::LanePolicy::FailFast)
         .await
         .unwrap_err()
         .is_safe_pre_mutation());
@@ -74,9 +75,13 @@ async fn only_numeric_unknown_channel_is_absence_evidence() {
     ] {
         let mock = MockRest::start(vec![], ScriptedResponse::json(status, body)).await;
         let rest = executor(&mock);
-        let read = rest.fetch_ticket_channel("600").await;
+        let read = rest
+            .fetch_ticket_channel("600", two_bot_discord::LanePolicy::FailFast)
+            .await;
         assert_eq!(matches!(read, Ok(ChannelPresence::Absent)), absent);
-        let delete = rest.delete_ticket_channel("600").await;
+        let delete = rest
+            .delete_ticket_channel("600", two_bot_discord::LanePolicy::FailFast)
+            .await;
         assert_eq!(delete.is_ok(), absent);
         assert_eq!(mock.requests().len(), 2);
         mock.shutdown().await;
@@ -116,12 +121,23 @@ async fn opener_freeze_and_restore_preserve_unmodeled_permission_bits() {
 async fn fixed_panel_and_controls_enforce_styles_and_controlled_mentions() {
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id":"700"}))).await;
     let rest = executor(&mock);
-    rest.post_ticket_message("600", TicketMessage::Panel)
+    rest.post_ticket_message(
+        "600",
+        TicketMessage::Panel,
+        two_bot_discord::LanePolicy::FailFast,
+    )
+    .await
+    .unwrap();
+    for notice in [TranscriptNotice::NinetyDays, TranscriptNotice::TwoYears] {
+        let opener_id = "500";
+        rest.post_ticket_message(
+            "600",
+            TicketMessage::Controls { opener_id, notice },
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .unwrap();
-    rest.post_ticket_message("600", TicketMessage::Controls { opener_id: "500" })
-        .await
-        .unwrap();
+    }
     let requests = mock.requests();
     let panel: Value = serde_json::from_slice(&requests[0].body).unwrap();
     let controls: Value = serde_json::from_slice(&requests[1].body).unwrap();
@@ -145,7 +161,15 @@ async fn fixed_panel_and_controls_enforce_styles_and_controlled_mentions() {
         controls["allowed_mentions"],
         json!({"parse":[],"roles":[],"users":["500"],"replied_user":false})
     );
-    assert!(controls["content"].as_str().unwrap().contains("90 days"));
+    let two_years: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(
+        controls["content"],
+        "<@500> A staff member will help you.\nTranscripts are retained for 90 days after closing."
+    );
+    assert_eq!(
+        two_years["content"],
+        "<@500> A staff member will help you.\nTranscripts are retained for 2 years after closing."
+    );
     mock.shutdown().await;
 }
 
@@ -153,9 +177,13 @@ async fn fixed_panel_and_controls_enforce_styles_and_controlled_mentions() {
 async fn claimed_marker_has_no_components_empty_mentions_and_validates_staff() {
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id":"701"}))).await;
     let rest = executor(&mock);
-    rest.post_ticket_message("600", TicketMessage::Claimed { staff_id: "501" })
-        .await
-        .unwrap();
+    rest.post_ticket_message(
+        "600",
+        TicketMessage::Claimed { staff_id: "501" },
+        two_bot_discord::LanePolicy::FailFast,
+    )
+    .await
+    .unwrap();
     let requests = mock.requests();
     assert_eq!(requests.len(), 1);
     let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
@@ -174,7 +202,11 @@ async fn claimed_marker_has_no_components_empty_mentions_and_validates_staff() {
         let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
         assert!(
             executor(&mock)
-                .post_ticket_message("600", TicketMessage::Claimed { staff_id: bad })
+                .post_ticket_message(
+                    "600",
+                    TicketMessage::Claimed { staff_id: bad },
+                    two_bot_discord::LanePolicy::FailFast,
+                )
                 .await
                 .is_err(),
             "staff id {bad:?} must reject"

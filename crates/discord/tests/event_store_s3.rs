@@ -30,11 +30,7 @@
 //!   per-activity labels. Presence is the highest-volume family, so the
 //!   insert path stays lean.
 //!
-//! Pending-test routing (established pattern): every test is ignored and
-//! skipped in the nightly broad sweep, so this card's CI stays green while
-//! the S3 build is outstanding; run with `-- --ignored` to see the gap. The
-//! S3 build card un-ignores these tests once the migration lands. DB tests
-//! run only against the disposable test database (`TestDatabase` refuses
+//! DB tests run only against the disposable test database (`TestDatabase` refuses
 //! anything but agent-testdb), never staging or production.
 #![cfg(feature = "db")]
 
@@ -229,9 +225,6 @@ async fn assert_no_json_columns(pool: &PgPool) {
 /// a resume redelivery received at a different instant carries a different
 /// key (Discord's PRESENCE_UPDATE has no event timestamp) and is not
 /// absorbed.
-///
-/// Pending: no presence columns exist until the S3 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s3_duplicate_delivery_inserts_once() {
     let db = TestDb::new().await;
@@ -273,9 +266,6 @@ async fn event_store_s3_duplicate_delivery_inserts_once() {
 
 /// S3 AC 2 (privacy tripwire): a fixture carrying custom-status text and
 /// activity details/URLs is rejected or never persisted.
-///
-/// Pending: no presence columns exist until the S3 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s3_privacy_tripwire_rejects_custom_status_text() {
     let db = TestDb::new().await;

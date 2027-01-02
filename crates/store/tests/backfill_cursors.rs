@@ -23,13 +23,13 @@
 //! Only agent-testdb or a CI service container is admitted, with the
 //! agent_test identity. DATABASE_URL is never consulted.
 //!
-//! Run: `cargo test -p two-bot-store --locked --test backfill_cursors -- --ignored`
+//! Run: `cargo test -p two-bot-store --locked --test backfill_cursors`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres};
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_store::{migrate, DB_POOL_MAX};
 
 /// The nine backfill families from the TOG-22852 plan (CEO decision).
@@ -82,7 +82,8 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL for DB tests");
-        let options = PgConnectOptions::from_str(&url).expect("invalid TEST_DATABASE_URL");
+        let options =
+            connect_options(&url, TlsPolicy::LocalOnly).expect("invalid TEST_DATABASE_URL");
         let ci_container = std::env::var("CI").as_deref() == Ok("true")
             && matches!(options.get_host(), "localhost" | "127.0.0.1" | "postgres");
         assert!(
@@ -116,7 +117,8 @@ impl Fixture {
     }
 
     async fn connect(url: &str, schema: &str) -> Pool<Postgres> {
-        let options = PgConnectOptions::from_str(url).expect("invalid TEST_DATABASE_URL");
+        let options =
+            connect_options(url, TlsPolicy::LocalOnly).expect("invalid TEST_DATABASE_URL");
         PgPoolOptions::new()
             .max_connections(DB_POOL_MAX)
             .connect_with(options.options([
@@ -148,7 +150,6 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn backfill_cursors_persist_per_family_insert_and_update() {
     let f = Fixture::new().await;
     for family in BACKFILL_FAMILIES {
@@ -187,7 +188,6 @@ async fn backfill_cursors_persist_per_family_insert_and_update() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn backfill_cursor_survives_crash_restart_and_never_resets_to_zero() {
     let mut f = Fixture::new().await;
     put(&f.pool, "members", "333333333333333333").await;
@@ -214,7 +214,6 @@ async fn backfill_cursor_survives_crash_restart_and_never_resets_to_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn concurrent_families_never_clobber_each_other() {
     let f = Fixture::new().await;
     let mut handles = Vec::new();
@@ -242,7 +241,6 @@ async fn concurrent_families_never_clobber_each_other() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn backfill_cursor_rows_hold_ids_cursors_timestamps_only() {
     let f = Fixture::new().await;
     put(&f.pool, "pins", "666666666666666666").await;

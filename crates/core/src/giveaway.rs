@@ -312,21 +312,12 @@ pub fn transition(
     }
 }
 
-/// Resume math: the deadline moves forward by the paused span, so pausing
-/// never shortens entry. A backwards clock resumes without moving the
-/// deadline, and the addition saturates instead of overflowing.
-#[must_use]
-pub fn resume_deadline_ms(ends_at_ms: i64, paused_at_ms: i64, resumed_at_ms: i64) -> i64 {
-    ends_at_ms.saturating_add(resumed_at_ms.saturating_sub(paused_at_ms).max(0))
-}
-
-/// Extend the deadline by `extra_seconds` (1 through 30 days). The addition
-/// saturates instead of overflowing.
-pub fn extend_deadline_ms(ends_at_ms: i64, extra_seconds: i64) -> Result<i64, GiveawayError> {
+#[cfg(feature = "db")]
+pub(crate) fn extension(extra_seconds: i64) -> Result<crate::temporal::Span, GiveawayError> {
     if !(EXTEND_MIN_SECONDS..=EXTEND_MAX_SECONDS).contains(&extra_seconds) {
         return Err(GiveawayError::InvalidExtension);
     }
-    Ok(ends_at_ms.saturating_add(extra_seconds.saturating_mul(1_000)))
+    Ok(std::time::Duration::from_secs(extra_seconds as u64).into())
 }
 
 /// True when the draw ticker owns this giveaway now: still open and past its deadline.

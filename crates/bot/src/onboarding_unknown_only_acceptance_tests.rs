@@ -51,6 +51,7 @@ impl TestSchema {
             include_str!("../../cutover/migrations/0333_guild_settings_revision.sql"),
             include_str!("../../cutover/migrations/0334_guild_settings_cas.sql"),
             include_str!("../../cutover/migrations/0433_privacy_opt_out.sql"),
+            include_str!("../../cutover/migrations/0496_steam_activity_join.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }
@@ -239,7 +240,6 @@ fn roles(state: &Arc<Mutex<DiscordState>>) -> HashSet<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_unknown_only_picker_preserves_roles_and_controls_still_apply() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

@@ -779,7 +779,7 @@ mod database {
     use super::*;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use sqlx::{ConnectOptions, PgPool, Row};
-    use std::str::FromStr;
+    use two_bot_core::database_tls::{connect_options, TlsPolicy};
 
     fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
         if url.contains(['?', '#']) {
@@ -790,13 +790,16 @@ mod database {
         {
             return Err("explicit agent_test empty password required");
         }
-        let options = PgConnectOptions::from_str(url).map_err(|_| "invalid test URL")?;
+        let options = connect_options(url, TlsPolicy::LocalOnly).map_err(|_| "invalid test URL")?;
         if options.get_host() != "agent-testdb"
             || options.get_port() != 5432
             || options.get_socket().is_some()
             || options.get_username() != "agent_test"
             || options.get_options().is_some()
-            || options.get_database() != Some("agent_test")
+            || !matches!(
+                options.get_database(),
+                Some("agent_test" | "two_bot_test_ci")
+            )
             || options
                 .to_url_lossy()
                 .password()
@@ -943,7 +946,6 @@ mod database {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb; CI explicitly runs this test"]
     async fn actions_persist_rows_and_preserve_other_events_and_guilds() {
         let db = TestDb::new().await;
         sqlx::query("INSERT INTO scheduled_events (guild_id, event_id, name, starts_at, status, updated_at) VALUES ($1, 'other', 'sentinel', $3, 'scheduled', $3), ('other-guild', $2, 'sentinel', $3, 'scheduled', $3)").bind(GUILD).bind(EVENT).bind(OBSERVED).execute(&db.pool).await.unwrap();

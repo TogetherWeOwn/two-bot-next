@@ -35,6 +35,6 @@ VALUES (repeat('a', 64), repeat('b', 64), 'role.assign', repeat('c', 64),
         'unknown', '111111111111111111', '333333333333333333', '333333333333333333');
 
 INSERT INTO retention_deletion_requests
-    (request_id, guild_id, user_id, requested_at, status, completed_at, receipt_id)
+    (request_id, guild_id, user_id, requested_at, status, completed_at, receipt_id, deadline_state)
 VALUES ('raw-retained-receipt', '222222222222222222', '555555555555555555',
-        '2026-01-01T00:00:00Z', 'completed', '2026-01-02T00:00:00Z', 'raw-retained-receipt-artifact');
+        '2026-01-01T00:00:00Z', 'completed', '2026-01-02T00:00:00Z', 'raw-retained-receipt-artifact', 'met');

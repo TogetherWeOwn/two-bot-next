@@ -155,7 +155,7 @@ pub struct MessageAwardInput {
 /// (`day_total_xp` at/above cap → 0) → ladder (index < 5 → 15, < 10 → 5,
 /// else 0) → burst halving (same-channel history >= 2 → halve, floor) →
 /// ceiling (`amount > headroom` → 0). Lifetime XP is never decayed here;
-/// seasonal decay is [`seasonal_xp_after_decay`].
+/// seasonal decay is [`seasonal_xp_after_decay_weeks`].
 #[must_use]
 pub fn adjudicate_message_award(input: MessageAwardInput) -> XpAward {
     let previous_level = level_for_xp(input.previous_xp);
@@ -218,16 +218,6 @@ pub fn voice_minutes(duration_seconds: u64) -> u64 {
 #[must_use]
 pub fn voice_xp_for_duration(duration_seconds: u64) -> u64 {
     (voice_minutes(duration_seconds) * VOICE_XP_PER_MINUTE).min(VOICE_DAILY_CAP_XP)
-}
-
-/// Seasonal XP after inactivity decay (AC2): no decay within the 28-day
-/// grace window, then 10 % per overdue week, multiplicative
-/// (`value = value * 9 / 10` per week, integer floor). Lifetime XP is never
-/// decayed — decay applies to the seasonal projection only, written by a
-/// batch job alongside `source='decay'` audit rows.
-#[must_use]
-pub fn seasonal_xp_after_decay(seasonal_xp: u64, days_inactive: u64) -> u64 {
-    seasonal_xp_after_decay_weeks(seasonal_xp, seasonal_decay_total_weeks(days_inactive))
 }
 
 /// Overdue weeks for `days_inactive` under the seasonal-decay grace: 0 inside
@@ -319,15 +309,15 @@ pub fn season_id_for_ms(ms: i64) -> String {
 /// but leaves level, rank and member count ungrouped.
 #[must_use]
 pub fn grouped_number(n: u64) -> String {
-    let digits = n.to_string().into_bytes();
-    let mut out = Vec::with_capacity(digits.len() + digits.len() / 3);
-    for (i, b) in digits.iter().enumerate() {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(b',');
+            out.push(',');
         }
-        out.push(*b);
+        out.push(ch);
     }
-    String::from_utf8(out).expect("grouped digits are ASCII")
+    out
 }
 
 /// Rendered display-name bound for the `/rank` reply, in characters. Par with

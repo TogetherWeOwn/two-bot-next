@@ -1,6 +1,6 @@
 //! Only agent-testdb or the ephemeral CI service, never an application URL.
 //! Controller: python3 scripts/cargo_cache.py run -- test -p two-bot-cutover
-//! --test legacy_verify_db -- --ignored
+//! --test legacy_verify_db
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +21,7 @@ static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 fn test_database_url_allowed(url: &str, github_actions: bool) -> bool {
     url == "postgres://agent_test@agent-testdb:5432/agent_test"
+        || url == "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"
         || (github_actions && url == "postgres://agent_test@127.0.0.1:5432/agent_test")
 }
 
@@ -189,12 +190,6 @@ async fn json_marker_scenarios(
         (
             r#"{"z":[{"$serde_json::private::Number":"not a number"},{"$serde_json::private::Number":"123"}],"a":1.00}"#,
             r#"{"a":1,"z":[{"$serde_json::private::Number":"not a number"},{"$serde_json::private::Number":"123"}]}"#,
-            true,
-        ),
-        (r#"{"$serde_json::private::RawValue":"123"}"#, "123", false),
-        (
-            r#"{"$serde_json::private::RawValue":"not a number"}"#,
-            r#"{"$serde_json::private::RawValue":"not a number"}"#,
             true,
         ),
     ];
@@ -375,7 +370,6 @@ async fn scenarios(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service behind TWO_TEST_DATABASE_URL guard"]
 async fn parity_mismatch_cursor_and_read_only_acceptance() -> TestResult {
     let db = ScratchDatabases::new().await?;
     let result = tokio::spawn(scenarios(

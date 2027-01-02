@@ -30,7 +30,6 @@ use two_bot_cutover::self_role_store::SelfRoleStore;
 use two_bot_discord::ActionExecutor;
 
 use crate::{
-    command_runtime::new_id,
     jobs::{self, ErrorClass, Job},
     self_role_runtime::{
         Admission, RuntimeError, Selection, SelfRoleRequest, SelfRoleRuntime, StoreErrorKind,
@@ -123,6 +122,8 @@ pub(crate) struct SelfRoleService {
     panels: Vec<SelfRolePanel>,
     dry_run: bool,
     recovery_cursor: AtomicUsize,
+    /// Timestamp of the newest reaction order; see [`Self::reaction_order_ms`].
+    last_reaction_ms: Mutex<u64>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -148,6 +149,7 @@ impl SelfRoleService {
             panels: gates.panels,
             dry_run: gates.dry_run,
             recovery_cursor: AtomicUsize::new(0),
+            last_reaction_ms: Mutex::new(0),
             live_override: Mutex::new(None),
         })
     }
@@ -228,6 +230,10 @@ impl SelfRoleService {
 
     /// Effective live source: the test override when set, else the poller.
     fn live_source(&self) -> Option<LiveSettings> {
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical sections only clone or replace Option<LiveSettings>"
+        )]
         self.live_override
             .lock()
             .expect("self-role live override")
@@ -396,12 +402,27 @@ impl SelfRoleService {
         }
     }
 
+    /// `now`, or the first later millisecond that no reaction has used. Reactions
+    /// have no ID from Discord, so two in one millisecond would sort by chance and
+    /// a single-choice panel could refuse the later one as superseded.
+    fn reaction_order_ms(&self, now: u64) -> u64 {
+        #[expect(
+            clippy::expect_used,
+            reason = "reaction order critical section performs only saturating integer max and assignment"
+        )]
+        let mut last = self.last_reaction_ms.lock().expect("reaction order");
+        *last = now.max(last.saturating_add(1));
+        *last
+    }
+
     /// Mint one delivery identity/order BEFORE detached gateway work. Reaction
     /// remove has no member; neither path trusts cached roles for authorization.
     pub fn reaction_input(
         &self,
         reaction: &GatewayReaction,
         remove: bool,
+        session: &str,
+        sequence: u64,
     ) -> Option<SelfRoleInput> {
         if reaction.guild_id?.get().to_string() != self.runtime.guild_id
             || reaction.user_id.get().to_string() == self.runtime.bot_id
@@ -423,8 +444,10 @@ impl SelfRoleService {
             EmojiReactionType::Unicode { name } => Some(name.as_str()),
         };
         let option_key = reaction_option_key(panel, emoji_id.as_deref(), emoji_name)?;
-        let event_id = format!("reaction:{}", new_id());
-        let now = two_bot_core::funnel::now_millis_for_test().max(0) as u64;
+        use sha2::{Digest, Sha256};
+        let session = hex::encode(Sha256::digest(session.as_bytes()));
+        let event_id = format!("reaction:gateway:{session}:{sequence}");
+        let now = self.reaction_order_ms(two_bot_core::funnel::now_millis_for_test().max(0) as u64);
         let request = SelfRoleRequest {
             event_order: event_order_for_event_id(&event_id, now),
             event_id,
@@ -438,6 +461,38 @@ impl SelfRoleService {
             panel: panel.clone(),
             request,
         })
+    }
+
+    pub async fn enqueue_reaction(
+        &self,
+        input: &mut SelfRoleInput,
+        replaced: Option<&str>,
+    ) -> Result<bool, RuntimeError> {
+        let snapshot = self.live_source().map(|live| live.snapshot());
+        let panels =
+            panels_from_snapshot(&self.runtime.guild_id, &self.panels, snapshot.as_deref());
+        if !panels.contains(&input.panel) {
+            return Ok(false);
+        }
+        let revision = snapshot.as_ref().map_or(0, |snapshot| snapshot.revision());
+        match self
+            .runtime
+            .enqueue_reaction(
+                &input.request,
+                &input.panel,
+                revision,
+                self.dry_run,
+                replaced,
+            )
+            .await
+        {
+            Ok(Some(order)) => {
+                input.request.event_order = order;
+                Ok(true)
+            }
+            Ok(None) | Err(RuntimeError::CatalogueChanged) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn handle(&self, input: &SelfRoleInput) -> SelfRoleResult {
@@ -570,7 +625,7 @@ impl SelfRoleService {
                 return SelfRoleResult::Pending;
             }
         };
-        let result = if self.dry_run {
+        let result = if self.dry_run || prepared.event.dry_run {
             self.runtime
                 .settle_dry_run(&mut prepared, panel)
                 .await

@@ -34,8 +34,9 @@ use twilight_model::{
 use two_bot_core::{
     member_moderation::{
         DiscordError as MemberDiscordError, MemberAuthority, MemberError, MemberExecution,
-        MemberModerationService, MemberOutcome, MemberResult, MAX_TEMPBAN_SECONDS,
-        MAX_TIMEOUT_SECONDS, MIN_DURATION_SECONDS, UNBAN_SWEEP_INTERVAL_SECONDS,
+        MemberModerationService, MemberModerationStore as _, MemberOutcome, MemberResult,
+        MAX_TEMPBAN_SECONDS, MAX_TIMEOUT_SECONDS, MIN_DURATION_SECONDS,
+        UNBAN_SWEEP_INTERVAL_SECONDS,
     },
     member_moderation_store::PgMemberModerationStore,
     moderation::{
@@ -70,12 +71,19 @@ const SWEEP_TIMEOUT: Duration = Duration::from_secs(180);
 /// Safe reply when facts, store or reconciliation reads fail — never leak
 /// REST/SQL internals to Discord.
 const FAILURE_REPLY: &str = "Moderation command failed; try again.";
+/// Reply when the store failed after the action may already be saved or applied.
+/// A retry is a new request, so it could add a second warning.
+const UNRECORDED_REPLY: &str = "The bot could not confirm that this action was saved. It may already have been applied. Check /moderation-recent before you try again.";
 /// Reply when kick/timeout/warn names a user with no guild membership. Bans
 /// tolerate absent members (Discord bans by id); the other verbs need one.
 const NO_MEMBER_REPLY: &str = "That member is not in this server.";
 /// Reply when Discord left the outcome unknowable: the claim stays fenced,
 /// so a blind retry could double-moderate. Reconciliation owns the next step.
 const UNCERTAIN_REPLY: &str = "Discord did not confirm the action. It may still land; ask an operator to reconcile before retrying.";
+/// Reply when an earlier ban or unban of the member is still in flight or
+/// unconfirmed. The store refuses every new ban until it settles or an operator
+/// resolves it.
+const UNRESOLVED_REPLY: &str = "An earlier ban or unban of this member is still unconfirmed or in progress, so this ban was not sent. They may still be in the server. Wait a few seconds and try again; if it keeps happening, ask an operator to check the earlier one.";
 /// Fixed reply when Discord refuses the request: identical for every detail,
 /// naming Discord with a next action. The full detail goes to the server log
 /// with the interaction/request ids, never to the reply.
@@ -260,6 +268,33 @@ impl MemberRuntime {
     /// Clone the shared guild store (commands and sweep share one consumer).
     pub(crate) fn store(&self) -> PgMemberModerationStore {
         self.store.clone()
+    }
+
+    /// A ban was lifted in Discord, so nobody needs its saved unban any more. This does
+    /// not wait for a deletion of the member's data: one that comes later would keep the
+    /// unban, and no second event comes. The event can be old, and the member can be
+    /// banned again since. So only Discord's answer counts, and no ban of this bot runs
+    /// until it is used. Without an answer the unban stays until the ban was to end.
+    pub(crate) async fn ban_removed(&self, executor: &ActionExecutor, user_id: &str) {
+        self.store
+            .serialize_member(&self.guild_id, user_id, || async {
+                match self.store.has_open_unban(user_id).await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        return tracing::warn!(error = %error.message, "saved unban not read");
+                    }
+                }
+                match executor.is_banned(&self.guild_id, user_id).await {
+                    Ok(false) => {}
+                    Ok(true) => return,
+                    Err(error) => return tracing::warn!(%error, "saved unban not checked"),
+                }
+                if let Err(error) = self.store.cancel_open_unban(user_id).await {
+                    tracing::warn!(error = %error.message, "saved unban not cancelled");
+                }
+            })
+            .await;
     }
 
     /// Private saved-state read. Unlike an effect it needs no target hierarchy,
@@ -461,7 +496,10 @@ pub(crate) async fn guild_facts(
     guild_id: &str,
 ) -> Result<GuildFacts, AuthorityCause> {
     let guild = executor
-        .get_json_strict(&format!("/guilds/{guild_id}"))
+        .get_json_strict(
+            &format!("/guilds/{guild_id}"),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .map_err(|error| AuthorityCause::from_read(&error))?
         .ok_or(AuthorityCause::MalformedRoles)?;
@@ -793,7 +831,10 @@ pub(crate) async fn fetched_member(
     target: &str,
 ) -> Result<Option<(Vec<String>, bool)>, AuthorityCause> {
     let member = match executor
-        .get_json_strict(&format!("/guilds/{guild_id}/members/{target}"))
+        .get_json_strict(
+            &format!("/guilds/{guild_id}/members/{target}"),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .map_err(|error| AuthorityCause::from_read(&error))?
     {
@@ -851,7 +892,12 @@ pub(crate) async fn handle_command(
         Err(reply) => reply,
     };
     if let Err(err) = executor
-        .edit_interaction_response(interaction.application_id.get(), &interaction.token, &reply)
+        .edit_interaction_response(
+            interaction.application_id.get(),
+            &interaction.token,
+            &reply,
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
     {
         tracing::warn!(interaction_id = %interaction.id.get(), error = %err, "member command reply edit failed");
@@ -918,6 +964,8 @@ fn error_text(err: MemberError) -> String {
         }
         MemberError::Discord(_) => UNCERTAIN_REPLY.to_owned(),
         MemberError::TargetNotMember => NO_MEMBER_REPLY.to_owned(),
+        MemberError::Store(err) if err.is_unresolved_effect() => UNRESOLVED_REPLY.to_owned(),
+        MemberError::Store(err) if err.is_possibly_applied() => UNRECORDED_REPLY.to_owned(),
         MemberError::Store(_)
         | MemberError::BotIdentityUnknown
         | MemberError::AuthorityUnavailable => FAILURE_REPLY.to_owned(),

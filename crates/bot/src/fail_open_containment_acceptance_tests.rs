@@ -20,8 +20,8 @@
 //! test's own disposable schema: `claim_event` and `begin_incident` only
 //! `INSERT` into that table (the event flip `UPDATE`s `containment_events`),
 //! so the trigger breaks exactly the completion write, deterministically,
-//! with no timing race. Ignored by default like the other worker-path tests:
-//! the disposable database is the hard-coded
+//! with no timing race. As in the other worker-path tests, the disposable
+//! database is the hard-coded
 //! `postgres://agent_test@agent-testdb:5432/postgres` in a fresh per-test
 //! schema. `DATABASE_URL` is never read.
 

@@ -268,6 +268,11 @@ pub struct StoreError {
     /// attempt. Ambiguous commits, post-dispatch failures and conflicting
     /// durable rows stay fenced (`false`).
     rolled_back: bool,
+    /// The store failed during or after the action, so it may already count.
+    possibly_applied: bool,
+    /// The store refused because an earlier ban or unban of the member has no
+    /// confirmed outcome. Only an operator can clear that.
+    unresolved_effect: bool,
 }
 
 impl StoreError {
@@ -276,6 +281,8 @@ impl StoreError {
         Self {
             message: message.into(),
             rolled_back: false,
+            possibly_applied: false,
+            unresolved_effect: false,
         }
     }
 
@@ -288,6 +295,18 @@ impl StoreError {
         Self {
             message: message.into(),
             rolled_back: true,
+            possibly_applied: false,
+            unresolved_effect: false,
+        }
+    }
+
+    /// The refusal of a new ban while an earlier ban or unban of the same
+    /// member is unconfirmed. This request wrote nothing.
+    #[must_use]
+    pub fn unresolved_effect() -> Self {
+        Self {
+            unresolved_effect: true,
+            ..Self::rolled_back("member has an uncertain ban or unban; resolve it before banning")
         }
     }
 
@@ -297,6 +316,25 @@ impl StoreError {
     #[must_use]
     pub fn is_safe_pre_mutation(&self) -> bool {
         self.rolled_back
+    }
+
+    /// True when the action may already be saved or applied. A new request
+    /// could then repeat it, so nobody should be told to just try again.
+    #[must_use]
+    pub fn is_possibly_applied(&self) -> bool {
+        self.possibly_applied
+    }
+
+    /// True when an earlier ban or unban of the member must be checked first,
+    /// so a retry is refused again until an operator has done that.
+    #[must_use]
+    pub fn is_unresolved_effect(&self) -> bool {
+        self.unresolved_effect
+    }
+
+    fn after_claim(mut self) -> Self {
+        self.possibly_applied = !self.rolled_back;
+        self
     }
 }
 
@@ -332,6 +370,11 @@ pub struct AuditRow {
     /// Pre-rendered JSON object string (legacy `metadata_json`).
     pub metadata_json: String,
 }
+
+/// The reason of a saved unban that outlived the deletion of its member's data. No
+/// version of the bot ever saved these words for another reason, so they also mark
+/// what a deletion kept.
+pub const ERASED_UNBAN_REASON: &str = "The temporary ban has ended";
 
 /// One claimed-due unban job (legacy `claimDueUnbans` rows).
 #[derive(Clone, PartialEq, Eq)]
@@ -920,13 +963,6 @@ pub fn request_hash(
     hex::encode(hasher.finalize())
 }
 
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
-}
-
 /// Member moderation service (legacy `ModerationService`, member verbs).
 /// `D` carries Discord mutations, `S` the durable rows, `F` the clock
 /// (injectable for tests). Warnings never touch Discord; everything else
@@ -1309,7 +1345,10 @@ where
                     "store"
                 };
                 self.audit_failed(exec, audit_outcome, stage).await;
-                return Err(err);
+                return Err(match err {
+                    MemberError::Store(store) => store.after_claim().into(),
+                    other => other,
+                });
             }
         };
 
@@ -1331,7 +1370,7 @@ where
             .await
         {
             self.audit_failed(exec, "in_progress", "store").await;
-            return Err(err.into());
+            return Err(err.after_claim().into());
         }
         Ok(MemberResult {
             outcome,
@@ -1616,17 +1655,6 @@ where
     }
 }
 
-impl<D, S> MemberModerationService<D, S, fn() -> i64>
-where
-    D: MemberDiscord,
-    S: MemberModerationStore,
-{
-    /// Build with the wall clock (production constructor).
-    pub fn with_system_clock(discord: D, store: S, policy: ModerationPolicy) -> Self {
-        Self::new(discord, store, policy, now_millis as fn() -> i64)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IdempotencyRow {
     action: String,
@@ -1713,9 +1741,7 @@ impl MemInner {
         }) || self.bans.values().any(|row| {
             row.guild_id == guild && row.user_id == user && row.state == BanState::Prepared
         }) {
-            return Err(StoreError::rolled_back(
-                "member has an uncertain ban or unban; resolve it before banning",
-            ));
+            return Err(StoreError::unresolved_effect());
         }
         Ok(())
     }
@@ -1799,6 +1825,10 @@ impl MemberQueues {
         Fut: Future<Output = T> + Send,
     {
         let lock = {
+            #[expect(
+                clippy::expect_used,
+                reason = "member queue map critical sections only prune weak refs and insert entries"
+            )]
             let mut locks = self.locks.lock().expect("member queues lock");
             locks.retain(|_, lock| lock.strong_count() > 0);
             let entry = locks
@@ -1832,6 +1862,10 @@ impl MemMemberStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, MemInner> {
+        #[expect(
+            clippy::expect_used,
+            reason = "in-memory moderation store critical sections perform only infallible map updates"
+        )]
         self.inner.lock().expect("mem moderation store lock")
     }
 
@@ -2047,7 +2081,11 @@ impl MemberModerationStore for MemMemberStore {
                 }
             }
         }
-        inner.bans.get_mut(request_id).expect("checked ban").state = BanState::Accepted;
+        let ban = inner
+            .bans
+            .get_mut(request_id)
+            .ok_or_else(|| StoreError::new("ban record missing after validation"))?;
+        ban.state = BanState::Accepted;
         Ok(())
     }
 
@@ -2092,8 +2130,12 @@ impl MemberModerationStore for MemMemberStore {
                 "historical reconciliation audit already exists",
             ));
         }
+        let ban = inner
+            .bans
+            .get_mut(request_id)
+            .ok_or_else(|| StoreError::new("ban record missing after validation"))?;
+        ban.state = BanState::Accepted;
         inner.audits.push(audit);
-        inner.bans.get_mut(request_id).expect("checked ban").state = BanState::Accepted;
         if let Some(job) = inner.unbans.get_mut(request_id) {
             if job.guild_id == guild_id
                 && job.user_id == user_id
@@ -2282,7 +2324,7 @@ impl MemberModerationStore for MemMemberStore {
                     }
                     inner.claim_sequence += 1;
                     let token = format!("mem-{}", inner.claim_sequence);
-                    let stored = inner.unbans.get_mut(&id).expect("checked schedule");
+                    let stored = inner.unbans.get_mut(&id)?;
                     stored.state = UnbanState::Running;
                     stored.claim_token = Some(token.clone());
                     Some(UnbanJob {
@@ -2374,10 +2416,11 @@ impl MemberModerationStore for MemMemberStore {
                 .checked_add(1)
                 .ok_or_else(|| StoreError::new("unban retry generation exhausted"))?;
             inner.ban_sequence = generation;
-            let row = inner.unbans.get_mut(request_id).expect("checked claim");
-            row.state = UnbanState::Pending;
-            row.claim_token = None;
-            row.retry_generation = Some(generation);
+            if let Some(row) = inner.unbans.get_mut(request_id) {
+                row.state = UnbanState::Pending;
+                row.claim_token = None;
+                row.retry_generation = Some(generation);
+            }
         }
         Ok(())
     }
@@ -2437,36 +2480,34 @@ impl MockMemberDiscord {
         Self::default()
     }
 
+    fn lock(&self) -> MutexGuard<'_, MockInner> {
+        #[expect(
+            clippy::expect_used,
+            reason = "mock Discord double critical sections only record calls and scripted errors"
+        )]
+        self.inner.lock().expect("mock discord lock")
+    }
+
     /// Fail every call to `method` (`"ban"`, `"unban"`, `"kick"`,
     /// `"timeout"`) with `err` until [`MockMemberDiscord::clear_failure`]
     /// removes the entry.
     pub fn fail_with(&self, method: &'static str, err: DiscordError) {
-        self.inner
-            .lock()
-            .expect("mock discord lock")
-            .fail
-            .insert(method, err);
+        self.lock().fail.insert(method, err);
     }
 
     /// Remove a scripted failure.
     pub fn clear_failure(&self, method: &'static str) {
-        self.inner
-            .lock()
-            .expect("mock discord lock")
-            .fail
-            .remove(method);
+        self.lock().fail.remove(method);
     }
 
     /// Every Discord call attempted, in order.
     pub fn calls(&self) -> Vec<DiscordCall> {
-        self.inner.lock().expect("mock discord lock").calls.clone()
+        self.lock().calls.clone()
     }
 
     /// How many times `method` was attempted.
     pub fn call_count(&self, method: &'static str) -> usize {
-        self.inner
-            .lock()
-            .expect("mock discord lock")
+        self.lock()
             .calls
             .iter()
             .filter(|c| match c {
@@ -2479,7 +2520,7 @@ impl MockMemberDiscord {
     }
 
     fn attempt(&self, method: &'static str, call: DiscordCall) -> Result<(), DiscordError> {
-        let mut inner = self.inner.lock().expect("mock discord lock");
+        let mut inner = self.lock();
         inner.calls.push(call);
         inner.fail.get(method).cloned().map_or(Ok(()), Err)
     }

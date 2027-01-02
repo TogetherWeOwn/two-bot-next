@@ -2,15 +2,15 @@
 //! restorable point queryable. Only agent-testdb or a CI service container is
 //! admitted, with the agent_test identity. DATABASE_URL is never consulted.
 //!
-//! Run: `cargo test -p two-bot-store --locked --test journal -- --ignored`
+//! Run: `cargo test -p two-bot-store --locked --test journal`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres};
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_store::journal::{
-    advance_watermark, entries_since, identity, record, restorable_point, watermark_for,
+    advance_watermark, entries_since, identity, record, record_in, restorable_point, watermark_for,
     JournalEntry, JournalOp,
 };
 use two_bot_store::{migrate, DB_POOL_MAX};
@@ -26,7 +26,8 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL for DB tests");
-        let options = PgConnectOptions::from_str(&url).expect("invalid TEST_DATABASE_URL");
+        let options =
+            connect_options(&url, TlsPolicy::LocalOnly).expect("invalid TEST_DATABASE_URL");
         let ci_container = std::env::var("CI").as_deref() == Ok("true")
             && matches!(options.get_host(), "localhost" | "127.0.0.1" | "postgres");
         assert!(
@@ -113,7 +114,6 @@ fn delete(table: &str, row: &str) -> JournalEntry {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn journal_captures_insert_update_delete_and_returns_a_restorable_point() {
     let f = Fixture::new().await;
     assert_eq!(watermark_for(&f.pool, "members").await.unwrap(), None);
@@ -149,7 +149,6 @@ async fn journal_captures_insert_update_delete_and_returns_a_restorable_point() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn watermark_stays_monotonic_under_concurrent_stale_advances() {
     let f = Fixture::new().await;
     let row = identity(&["42", "999"]);
@@ -197,7 +196,6 @@ async fn watermark_stays_monotonic_under_concurrent_stale_advances() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn validation_refuses_uncovered_and_imageless_writes_before_any_sql() {
     let f = Fixture::new().await;
     let bad_table = JournalEntry {
@@ -215,5 +213,69 @@ async fn validation_refuses_uncovered_and_imageless_writes_before_any_sql() {
     assert!(record(&f.pool, &no_image).await.is_err());
     assert_eq!(f.journal_count().await, 0);
     assert_eq!(watermark_for(&f.pool, "members").await.unwrap(), None);
+    f.finish().await;
+}
+
+/// A milestone move is stored with its event or not at all, and is read back as
+/// what it was. The same stored shape anywhere else is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_milestone_move_round_trips_with_its_event() {
+    let f = Fixture::new().await;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, idempotency_key)
+         VALUES ('third_message', '123', '42', '2026-01-02T00:00:00Z', 'test', 'third') RETURNING id",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let moved = JournalEntry::milestone_move(id);
+    assert!(record(&f.pool, &moved).await.is_err(), "not on its own");
+    for keep in [false, true] {
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query("UPDATE events SET occurred_at = '2026-01-01T00:00:00Z' WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let journal_id = record_in(&mut tx, &moved).await.unwrap();
+        if keep {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        let is_moved: bool =
+            sqlx::query_scalar("SELECT occurred_at = '2026-01-01T00:00:00Z' FROM events")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        let read = entries_since(&f.pool, "events", 0).await.unwrap();
+        let watermark = watermark_for(&f.pool, "events").await.unwrap();
+        assert_eq!((is_moved, read.len()), (keep, usize::from(keep)));
+        assert_eq!(watermark, keep.then_some(journal_id));
+    }
+    let read = entries_since(&f.pool, "events", 0).await.unwrap().remove(0);
+    assert_eq!(read.op, JournalOp::MilestoneMove);
+    let again = JournalEntry {
+        table_name: read.table_name,
+        row_identity: read.row_identity,
+        op: read.op,
+        pre_image: read.pre_image,
+    };
+    assert_eq!(again, moved);
+
+    for (table, op) in [("members", "update"), ("events", "delete")] {
+        sqlx::query(
+            "INSERT INTO rollback_journal (table_name, row_identity, op) VALUES ($1, '7', $2)",
+        )
+        .bind(table)
+        .bind(op)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        assert!(
+            entries_since(&f.pool, table, 0).await.is_err(),
+            "{table} {op}"
+        );
+    }
     f.finish().await;
 }

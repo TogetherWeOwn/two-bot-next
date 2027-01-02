@@ -7,7 +7,6 @@ use two_bot_core::backup::dump;
 use two_bot_testsupport::TestDatabase;
 
 #[tokio::test]
-#[ignore = "requires explicitly authorized agent-testdb or ephemeral CI service"]
 async fn restore_preserves_destination_channel_fence_and_parent() {
     let source_url =
         std::env::var("TWO_TEST_DATABASE_URL").expect("explicit approved source bootstrap");

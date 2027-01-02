@@ -21,6 +21,7 @@
 //! (webhook receiver, secret handling, announcements-channel posting) is a
 //! separate reviewed slice with its own CISO/Operator gates.
 
+use crate::temporal::Moment;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -28,10 +29,6 @@ use thiserror::Error;
 pub const STREAM_ONLINE_TYPE: &str = "stream.online";
 /// EventSub subscription version accepted here.
 pub const STREAM_ONLINE_VERSION: &str = "1";
-/// YouTube `videos.insert` default daily call limit. The method has its own
-/// quota bucket (default 100 calls/day, cost 1 per call), separate from the
-/// general 10,000 units/day project quota.
-pub const YOUTUBE_INSERT_DAILY_CALL_LIMIT: u32 = 100;
 /// Discord message content ceiling in UTF-16 units.
 const MESSAGE_LIMIT_UNITS: usize = 2000;
 
@@ -61,7 +58,7 @@ pub struct StreamOnline {
     /// Twitch broadcaster login (lowercase, URL-safe).
     pub broadcaster_login: String,
     /// Go-live instant from the event payload.
-    pub started_at: String,
+    pub started_at: Moment,
 }
 
 fn event_string(event: &serde_json::Value, field: &str) -> Result<String, StreamFunnelError> {
@@ -84,10 +81,6 @@ fn valid_broadcaster_login(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn valid_started_at(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 64 && crate::funnel::parse_iso_millis(value).is_some()
 }
 
 /// Validate a configured Discord invite URL with the exact rule the
@@ -237,7 +230,7 @@ pub fn parse_stream_online(
         return Err(StreamFunnelError::InvalidBroadcasterLogin);
     }
     let started_at = event_string(event, "started_at")?;
-    if !valid_started_at(&started_at) {
+    if started_at.len() > 64 {
         return Err(StreamFunnelError::InvalidStartedAt);
     }
     if let Some(condition_id) = subscription
@@ -252,7 +245,7 @@ pub fn parse_stream_online(
     Ok(StreamOnline {
         broadcaster_user_id,
         broadcaster_login,
-        started_at,
+        started_at: Moment::parse(&started_at).ok_or(StreamFunnelError::InvalidStartedAt)?,
     })
 }
 
@@ -263,7 +256,9 @@ pub fn live_dedup_key(stream: &StreamOnline) -> String {
     hex::encode(Sha256::digest(
         format!(
             "{}\0{}\0{}",
-            STREAM_ONLINE_TYPE, stream.broadcaster_user_id, stream.started_at
+            STREAM_ONLINE_TYPE,
+            stream.broadcaster_user_id,
+            stream.started_at.canonical_utc()
         )
         .as_bytes(),
     ))
@@ -378,7 +373,7 @@ mod tests {
         let stream = parse_stream_online(&notification()).expect("valid");
         assert_eq!(stream.broadcaster_user_id, "123456");
         assert_eq!(stream.broadcaster_login, "ourgamenight");
-        assert_eq!(stream.started_at, "2026-10-12T20:00:00Z");
+        assert_eq!(stream.started_at.canonical_utc(), "2026-10-12T20:00:00Z");
     }
 
     #[test]
@@ -438,7 +433,7 @@ mod tests {
         assert_eq!(same, live_dedup_key(&stream));
         assert_eq!(same.len(), 64);
         let mut later = stream.clone();
-        later.started_at = "2026-10-19T20:00:00Z".to_owned();
+        later.started_at = Moment::parse("2026-10-19T20:00:00Z").unwrap();
         assert_ne!(same, live_dedup_key(&later));
     }
 

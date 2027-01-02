@@ -26,7 +26,6 @@ async fn snapshot(pool: &PgPool) -> TestResult<Vec<(String, String, i32, String)
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn counter_checkpoint_is_atomic() -> TestResult {
     let options = PgConnectOptions::new()
         .host("agent-testdb")
@@ -122,7 +121,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn counter_checkpoint_blanks_suppressed_inviters() -> TestResult {
     let options = PgConnectOptions::new()
         .host("agent-testdb")

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 use two_bot_core::voice_access::{validate_access_controls, AccessControls};
 use two_bot_core::voice_create_admission::{
-    decide_admission_counts, AcceptedReservation, AdmissionDecision, AdmissionRequest,
-    CreateAdmissionConfig, RefusalReason, CREATE_BURST_WINDOW_SECS,
+    decide_admission_counts, AdmissionDecision, AdmissionRequest, CreateAdmissionConfig,
+    RefusalReason, CREATE_BURST_WINDOW_SECS,
 };
 use two_bot_core::voice_logging::{parse_detail_level, LoggingSettings};
 use two_bot_core::voice_private::PrivacyRecord;
@@ -24,15 +24,6 @@ use two_bot_core::voice_vote_kick_audit::KickAuditRow;
 use two_bot_core::{format_iso_millis, parse_iso_millis, Snowflake};
 
 use super::voice_config_store::PgVoiceConfigStore;
-
-/// Newest-first TOP-25 burst history; `truncated` is the fixed-vocabulary
-/// receipt for additional rows. Admission uses exact SQL counts, not this
-/// diagnostic prefix, so truncation cannot change its refusal reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BurstHistoryPage {
-    pub reservations: Vec<AcceptedReservation>,
-    pub truncated: bool,
-}
 
 /// The verdict of [`PgRoomStore::claim_create`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -773,41 +764,6 @@ impl PgRoomStore {
             .as_ref()
             .map(decode_room)
             .transpose()
-    }
-
-    /// TOP-25 history plus one lookahead, never an unbounded history Vec.
-    /// The window uses integer seconds just like the core admission function.
-    pub async fn burst_history_page(
-        &self,
-        guild_id: Snowflake,
-        now_secs: i64,
-    ) -> Result<BurstHistoryPage, sqlx::Error> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT user_id, floor(extract(epoch FROM created_at))::bigint
-             FROM voice_create_reservations
-             WHERE guild_id = $1
-               AND created_at >= to_timestamp($2::double precision) + interval '1 second'
-             ORDER BY created_at DESC, id DESC LIMIT 26",
-        )
-        .bind(guild_id.to_string())
-        .bind(now_secs.saturating_sub(CREATE_BURST_WINDOW_SECS))
-        .fetch_all(&self.pool)
-        .await?;
-        let truncated = rows.len() > 25;
-        let reservations = rows
-            .into_iter()
-            .take(25)
-            .map(|(user_id, created_at_secs)| {
-                Ok(AcceptedReservation {
-                    user_id: user_id.parse().map_err(invalid_argument)?,
-                    created_at_secs,
-                })
-            })
-            .collect::<Result<_, sqlx::Error>>()?;
-        Ok(BurstHistoryPage {
-            reservations,
-            truncated,
-        })
     }
 
     /// Claim one room create: serialize per guild, count the persisted history,

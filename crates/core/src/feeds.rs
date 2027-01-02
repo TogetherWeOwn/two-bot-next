@@ -1,5 +1,6 @@
 //! Framework-free feed commands, parsing and polling decisions.
 //! Side effects belong to the shared router/REST executor, not this module.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use crate::feeds_http::{validate_source, FetchError, MAX_FEED_BYTES, MAX_FEED_SOURCE_BYTES};
 use crate::help::inert;
@@ -410,9 +411,12 @@ fn strip_embedded_links(segment: &str) -> (String, bool) {
     while index < bytes.len() {
         let rest = &segment[index..];
         let lower = rest.as_bytes();
-        let is_embedded = lower.len() >= 7
-            && (lower[..7].eq_ignore_ascii_case(b"http://")
-                || (lower.len() >= 8 && lower[..8].eq_ignore_ascii_case(b"https://")));
+        let is_embedded = lower
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+            || lower
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"));
         if !is_embedded {
             let ch = rest.chars().next().unwrap_or_default();
             out.push(ch);
@@ -663,28 +667,7 @@ pub fn feed_list_text(feeds: &[FeedRelay]) -> String {
 }
 
 impl FeedRelay {
-    /// Pack whole relay rows into bounded page bodies in input order.
-    ///
-    /// Each body holds as many whole rows as fit in `content_budget` UTF-16
-    /// units, joined with `\n`; rows are never split and ids never dropped,
-    /// so paging — not per-row shrinking — absorbs capacity. The caller
-    /// reserves its own footer/navigation overhead before choosing the
-    /// budget. An empty guild yields the useful first page
-    /// (`No feed relays configured.`). Bodies carry no footer; see
-    /// [`feed_list_page`] for the composed reply.
-    pub fn list_pages(rows: &[FeedRelay], content_budget: usize) -> Vec<String> {
-        if rows.is_empty() {
-            return vec![feed_list_text(rows)];
-        }
-        let rendered: Vec<String> = rows
-            .iter()
-            .map(|feed| feed_list_page_row(feed, content_budget))
-            .collect();
-        pack_page_bodies(&rendered, content_budget)
-    }
-
-    /// Pack whole relay rows like [`FeedRelay::list_pages`], with each row
-    /// carrying the shared last-attempt phrase. The attempt suffix reserves
+    /// Pack whole relay rows into pages, with each row carrying the shared last-attempt phrase. The attempt suffix reserves
     /// its own units before the row renders, so rows (and their exact ids)
     /// still fit the budget; when the suffix alone would eat the budget, the
     /// legacy row wins and the id stays reachable without the attempt.
@@ -810,14 +793,16 @@ pub fn feed_list_page(feeds: &[FeedRelay], page: i64) -> String {
             if page > total {
                 return feed_list_page_out_of_range_text(page, total);
             }
-            if bodies.len() == 1 {
-                return format!("{}\n{FEED_LIST_INSPECT_HINT}", bodies[0]);
+            if let [single] = bodies.as_slice() {
+                return format!("{single}\n{FEED_LIST_INSPECT_HINT}");
             }
-            return format!(
-                "{}\n{}",
-                bodies[(page - 1) as usize],
-                feed_list_page_footer(page, total)
-            );
+            let Some(body) = usize::try_from(page - 1)
+                .ok()
+                .and_then(|idx| bodies.get(idx))
+            else {
+                return feed_list_page_out_of_range_text(page, total);
+            };
+            return format!("{body}\n{}", feed_list_page_footer(page, total));
         }
         total_guess = bodies.len();
     }
@@ -861,26 +846,6 @@ pub fn feed_removed_text(removed: bool) -> &'static str {
         "No feed relay with that id."
     }
 }
-
-/// Fixed reply when removal is refused: the relay exists but carries
-/// unresolved pending delivery evidence, so relay and ledger are retained
-/// for nonce reconciliation. The member waits for recovery; no repost.
-///
-/// Legacy fixed text. New pause/removal refusals render through
-/// [`feed_pending_evidence_refusal_text`], which carries the fenced
-/// pending-evidence count; this constant stays for backward compatibility.
-pub const FEED_REMOVAL_RECOVERY_REQUIRED_TEXT: &str =
-    "Feed relay kept: unresolved deliveries are still pending recovery.";
-
-/// Fixed reply when pause is refused: the relay stays enabled so its pending
-/// delivery recovery remains discoverable. Already-admitted work is not
-/// cancelled; the member retries after recovery settles.
-///
-/// Legacy fixed text. New pause/removal refusals render through
-/// [`feed_pending_evidence_refusal_text`]; this constant stays for backward
-/// compatibility.
-pub const FEED_PAUSE_RECOVERY_REQUIRED_TEXT: &str =
-    "Feed relay kept enabled: deliveries are still pending recovery. Retry after recovery settles.";
 
 /// Lifecycle operation refused for pending delivery evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1209,11 +1174,8 @@ fn inner_source<'a>(xml: &'a str, node: Node<'_, '_>) -> &'a str {
 /// Index just past the open tag's `>`, honouring quoted attribute values
 /// so a `>` inside `href="a>b"` does not end the tag early.
 fn open_tag_end(tag_and_rest: &str) -> usize {
-    let bytes = tag_and_rest.as_bytes();
-    let mut i = 0;
     let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
+    for (i, &b) in tag_and_rest.as_bytes().iter().enumerate() {
         if let Some(q) = quote {
             if b == q {
                 quote = None;
@@ -1223,9 +1185,8 @@ fn open_tag_end(tag_and_rest: &str) -> usize {
         } else if b == b'>' {
             return i + 1;
         }
-        i += 1;
     }
-    bytes.len()
+    tag_and_rest.len()
 }
 
 /// Scalar field the way the legacy record shape resolves it: an
@@ -1291,7 +1252,7 @@ fn raw_own_text_inner(source: &str) -> String {
             i = end;
         } else if source[i..].starts_with("</") {
             i = tag_end(source, i);
-        } else if bytes[i] == b'<' {
+        } else if bytes.get(i) == Some(&b'<') {
             flush_segment(&mut segment, &mut out);
             i = skip_element(source, i);
         } else {
@@ -1369,7 +1330,7 @@ fn skip_element(source: &str, start: usize) -> usize {
         } else if source[i..].starts_with("</") {
             depth -= 1;
             i = tag_end(source, i);
-        } else if source.as_bytes()[i] == b'<' {
+        } else if source.as_bytes().get(i) == Some(&b'<') {
             let end = tag_end(source, i);
             if !source[i..end].trim_end().ends_with("/>") {
                 depth += 1;
@@ -1490,11 +1451,11 @@ fn link_href_raw(xml: &str, node: Node<'_, '_>) -> String {
         .children()
         .filter(|child| named(xml, *child, "href"))
         .collect();
+    if let [only] = href_children.as_slice() {
+        return raw_own_text(xml, *only);
+    }
     if !href_children.is_empty() {
-        if href_children.len() > 1 {
-            return String::new();
-        }
-        return raw_own_text(xml, href_children[0]);
+        return String::new();
     }
     if node
         .children()
@@ -1576,15 +1537,16 @@ fn scan_attributes(tag: &str, visit: &mut dyn FnMut(&str, Option<&str>) -> bool)
     let bytes = tag.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/')
+        {
             i += 1;
         }
         let start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-            && bytes[i] != b'>'
+        while bytes
+            .get(i)
+            .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'=' && *b != b'/' && *b != b'>')
         {
             i += 1;
         }
@@ -1592,19 +1554,18 @@ fn scan_attributes(tag: &str, visit: &mut dyn FnMut(&str, Option<&str>) -> bool)
         if attr_name.is_empty() {
             break;
         }
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
-        if i < bytes.len() && bytes[i] == b'=' {
+        if bytes.get(i) == Some(&b'=') {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
                 i += 1;
             }
-            let value = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
+            let value = if let Some(&quote) = bytes.get(i).filter(|b| **b == b'"' || **b == b'\'') {
                 i += 1;
                 let start = i;
-                while i < bytes.len() && bytes[i] != quote {
+                while bytes.get(i).is_some_and(|b| *b != quote) {
                     i += 1;
                 }
                 let value = &tag[start..i];
@@ -1612,7 +1573,7 @@ fn scan_attributes(tag: &str, visit: &mut dyn FnMut(&str, Option<&str>) -> bool)
                 value
             } else {
                 let start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                while bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace()) {
                     i += 1;
                 }
                 &tag[start..i]

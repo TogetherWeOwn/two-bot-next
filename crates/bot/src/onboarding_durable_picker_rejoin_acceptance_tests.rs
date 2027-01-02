@@ -195,7 +195,6 @@ fn role_id_for(key: &str) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_game_commit_failure_yields_failure_reply_with_no_saved_claim() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -252,7 +251,6 @@ async fn onboarding_game_commit_failure_yields_failure_reply_with_no_saved_claim
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_game_partial_role_failure_names_applied_vs_pending_and_retry_converges() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -335,7 +333,6 @@ async fn onboarding_game_partial_role_failure_names_applied_vs_pending_and_retry
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_rejoin_after_goodbye_rewelcomes() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -366,7 +363,6 @@ async fn onboarding_rejoin_after_goodbye_rewelcomes() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_suppressed_member_stays_silent_across_goodbye_and_rejoin_control() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

@@ -539,13 +539,11 @@ mod routed {
     }
 
     #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
     async fn router_retains_noncanonical_identity_on_first_short_page() {
         assert_noncanonical_identity_retention(false).await;
     }
 
     #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
     async fn router_retains_malformed_bot_nonce_on_first_short_page() {
         assert_malformed_bot_nonce_retention(false).await;
     }

@@ -85,13 +85,6 @@ impl ActionOutcome {
             Self::Unlocked { .. } => ModerationAction::Unlock,
         }
     }
-
-    /// Whether this outcome needs no Discord call at all (legacy: warn is
-    /// store-only; everything else is a REST verb).
-    #[must_use]
-    pub fn is_store_only(&self) -> bool {
-        matches!(self, Self::Warned { .. })
-    }
 }
 
 /// One adjudicated moderation execution: the policy-checked request plus the
@@ -185,16 +178,14 @@ fn retry_after_ms_inner(
     body_retry_after_secs: Option<f64>,
     clamp: bool,
 ) -> u64 {
-    let mut seconds = header_secs.unwrap_or(1.0);
-    if let Some(body) = body_retry_after_secs {
-        if body.is_finite() {
-            seconds = body;
-        }
-    }
-    if !seconds.is_finite() || seconds < 0.0 {
-        seconds = 1.0;
-    }
-    let waited = ((seconds * 1000.0).ceil() as u64).saturating_add(RETRY_AFTER_PADDING_MS);
+    let seconds = body_retry_after_secs
+        .filter(|s| s.is_finite())
+        .or(header_secs);
+    let waited = seconds
+        .and_then(crate::temporal::Span::ceil_from_seconds)
+        .unwrap_or_else(|| crate::temporal::Span::from_millis(1000))
+        .ceil_millis()
+        .saturating_add(RETRY_AFTER_PADDING_MS);
     if clamp {
         waited.min(MAX_RETRY_AFTER_MS)
     } else {

@@ -1,5 +1,5 @@
 //! Explicit Postgres acceptance; never uses DATABASE_URL or operational secrets.
-//! cargo test -p two-bot-core --features db --test audit_store --locked -- --ignored
+//! cargo test -p two-bot-core --features db --test audit_store --locked
 #![cfg(feature = "db")]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -130,7 +130,6 @@ fn event(entry: &str) -> AuditEvent {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn replay_keeps_first_facts_and_destination_atomically() -> TestResult {
     let db = TestDb::new(true).await?;
     let store = AuditStore::new(&db.pool);
@@ -157,7 +156,6 @@ async fn replay_keeps_first_facts_and_destination_atomically() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn concurrent_first_insert_and_two_workers_have_one_winner() -> TestResult {
     let db = TestDb::new(true).await?;
     let peer_pool = db.peer().await?;
@@ -187,7 +185,6 @@ async fn concurrent_first_insert_and_two_workers_have_one_winner() -> TestResult
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn stale_owner_cannot_ack_release_renew_or_change_a_newer_claim() -> TestResult {
     let db = TestDb::new(true).await?;
     let store = AuditStore::new(&db.pool);
@@ -235,7 +232,6 @@ async fn stale_owner_cannot_ack_release_renew_or_change_a_newer_claim() -> TestR
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn crash_after_prepare_is_reconciliation_only_and_can_quarantine() -> TestResult {
     let db = TestDb::new(true).await?;
     let store = AuditStore::new(&db.pool);
@@ -289,7 +285,6 @@ async fn crash_after_prepare_is_reconciliation_only_and_can_quarantine() -> Test
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn accepted_evidence_survives_connection_restart_and_halt() -> TestResult {
     let mut db = TestDb::new(true).await?;
     let store = AuditStore::new(&db.pool);
@@ -332,7 +327,6 @@ async fn accepted_evidence_survives_connection_restart_and_halt() -> TestResult 
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn halt_is_persistent_idempotent_and_checked_per_claim_and_prepare() -> TestResult {
     let db = TestDb::new(true).await?;
     let peer_pool = db.peer().await?;
@@ -373,7 +367,6 @@ async fn halt_is_persistent_idempotent_and_checked_per_claim_and_prepare() -> Te
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn queue_is_bounded_and_excludes_rota_and_terminal_rows() -> TestResult {
     let db = TestDb::new(true).await?;
     let store = AuditStore::new(&db.pool);
@@ -401,7 +394,6 @@ async fn queue_is_bounded_and_excludes_rota_and_terminal_rows() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn failed_record_never_produces_a_send_or_a_partial_pending_row() -> TestResult {
     let db = TestDb::new(true).await?;
     let store = AuditStore::new(&db.pool);
@@ -431,7 +423,6 @@ async fn failed_record_never_produces_a_send_or_a_partial_pending_row() -> TestR
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn switch_read_and_ack_write_errors_never_authorize_a_post() -> TestResult {
     use two_bot_core::audit::{KillSwitchLog, KillSwitchSnapshot};
 
@@ -487,7 +478,6 @@ async fn switch_read_and_ack_write_errors_never_authorize_a_post() -> TestResult
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn populated_legacy_upgrade_preserves_inflight_recovery_and_halt() -> TestResult {
     let db = TestDb::new(false).await?;
     sqlx::raw_sql(

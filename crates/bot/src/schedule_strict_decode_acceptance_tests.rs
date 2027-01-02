@@ -42,16 +42,12 @@
 //! Runnable recipe (disposable test DB only, never staging/production):
 //! ```sh
 //! cargo fmt --all -- --check
-//! python3 scripts/cargo_cache.py run -- test -p two-bot --bin two-bot \
-//!   --features two-bot-core/db schedule_strict_decode -- --nocapture
 //! TWO_GATEWAY_TEST_DATABASE_URL='postgres://agent_test:@agent-testdb:5432/agent_test' \
 //!   python3 scripts/cargo_cache.py run -- test -p two-bot --bin two-bot \
-//!   --features two-bot-core/db schedule_strict_decode -- --ignored \
-//!   --test-threads=1 --nocapture
+//!   --features two-bot-core/db schedule_strict_decode -- --nocapture
 //! ```
-//! The first `test` run executes the always-run lazy-pool cases (refusal
-//! before any store read); the `--ignored` run executes the agent-testdb
-//! cases (byte-identical persistent state). Both runs must be fully GREEN
+//! The lazy-pool cases pin refusal before any store read; the agent-testdb
+//! cases pin byte-identical persistent state. The run must be fully GREEN
 //! after the Builder lands; on this RED head the `decode_failures` tests
 //! fail and every other test in this file passes.
 //!
@@ -204,7 +200,6 @@ fn valid_in_minutes() -> CommandDataOption {
 /// private response. A valid one-shot control then proves the fixture was
 /// live and the valid path is unchanged.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_create_decode_failures_leave_store_untouched() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "keep111").await;
@@ -345,7 +340,6 @@ async fn schedule_create_decode_failures_leave_store_untouched() {
 /// private response. Missing/empty ids keep today's guard text (GREEN), and
 /// a valid prefix control then deletes exactly one row.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_decode_failures_leave_store_untouched() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "keep111").await;

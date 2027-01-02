@@ -65,7 +65,6 @@ async fn reaches(db: &TestDb, runner: &mut JoinHandle<Result<(), sqlx::Error>>, 
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
     let db = TestDb::new().await;
     let guild = json!({"guild_id": GUILD});
@@ -79,17 +78,16 @@ async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
         false,
         vec![
             dispatch(3, "VOICE_CHANNEL_EFFECT_SEND", json!({})),
-            dispatch(4, "AUTO_MODERATION_ACTION_EXECUTION", guild.clone()),
+            dispatch(4, "AUTO_MODERATION_ACTION_EXECUTION", guild),
             dispatch(5, "CHANNEL_PINS_UPDATE", json!({"channel_id":"4"})),
-            dispatch(6, "TYPING_START", guild),
-            dispatch(7, "MESSAGE_POLL_VOTE_ADD", json!({})),
-            status_update(8),
+            dispatch(6, "MESSAGE_POLL_VOTE_ADD", json!({})),
+            status_update(7),
         ],
     )
     .await;
     let mut runner = spawn_capturing(&db, &mock.url).await;
     assert_eq!(mock.authentication().await["op"], 2);
-    reaches(&db, &mut runner, 8).await;
+    reaches(&db, &mut runner, 7).await;
     assert!(
         !runner.is_finished(),
         "a dropped frame never stops the runner"
@@ -102,7 +100,6 @@ async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
     let db = TestDb::new().await;
     // Twilight types WEBHOOKS_UPDATE and refuses this payload, so the frame
@@ -138,4 +135,57 @@ async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
     assert_eq!(stored(&db).await, ["VOICE_CHANNEL_STATUS_UPDATE"]);
     mock.task.abort();
     db.close().await;
+}
+
+const EXPECT_POLLS: &str = "POLL_CAPTURE_TEST_EXPECT_INTENT";
+
+#[test]
+fn isolated_poll_intents() {
+    let Ok(polls) = std::env::var(EXPECT_POLLS) else {
+        return;
+    };
+    let config = two_bot_core::Config::from_env().expect("synthetic config parses");
+    let intents = match crate::gateway_prerequisites(&config) {
+        Ok((_, _, guild)) => {
+            ShardState::for_deployment(Arc::new(RwLock::new(GatewayState::Armed)), guild)
+                .intents(Intents::empty())
+        }
+        Err(_) => Intents::empty(),
+    };
+    assert_eq!(
+        intents.contains(Intents::GUILD_MESSAGE_POLLS),
+        polls.parse::<bool>().unwrap()
+    );
+}
+
+#[test]
+fn poll_capture_gate_follows_the_deployment_config() {
+    const NAME: &str = "gateway_tests::guild_dispatch_capture::isolated_poll_intents";
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../wrangler/test/fixtures/event-store-polls.json"
+    ))
+    .expect("poll config fixture");
+    for on in [false, true] {
+        assert!(cases.iter().any(|case| case["polls"] == on), "polls {on}");
+    }
+    for case in &cases {
+        let env = case["env"].as_object().expect("case env");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env_clear()
+            .env(EXPECT_POLLS, case["polls"].to_string())
+            .envs(
+                env.iter()
+                    .map(|(name, value)| (name, value.as_str().unwrap())),
+            )
+            .output()
+            .expect("run the isolated config probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{}: {stdout}{stderr}",
+            case["name"]
+        );
+    }
 }

@@ -1,0 +1,15 @@
+crate	surviving lines that ran before	lost	gained	deleted
+crates/bot	122182	0	13	0
+crates/core	67001	0	19	1295
+crates/cutover	20933	0	0	0
+crates/discord	21816	0	0	0
+crates/music-audio	291	0	0	0
+crates/music-core	856	0	0	0
+crates/music-nntune	352	0	9	0
+crates/music-worker	3972	0	1	0
+crates/music-worker-dave	187	0	0	0
+crates/store	657	3	0	710
+crates/testsupport	494	0	0	0
+crates/voice-probe	48	0	0	0
+all	238789	3	42	2005
+238789 surviving lines ran before, 3 lost, 42 gained

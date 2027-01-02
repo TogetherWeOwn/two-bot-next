@@ -65,9 +65,6 @@ use super::{private_runtime::can_edit_overwrites, *};
 /// command gate are still checked on every click.
 pub(super) type WorkerEpoch = [u8; 16];
 
-const PAUSED: &str = "Voice rooms are paused: Discord refused the bot credential. \
-                      Fix the token, then restart the bot.";
-const WARMING: &str = "The voice worker isn't warmed up yet — try again in a moment.";
 const ROOM_GONE: &str = "That room no longer exists.";
 const NOT_OWNER: &str = "Only the room's current owner can answer join requests.";
 const NOT_PENDING: &str = "This join request is no longer pending.";
@@ -79,7 +76,6 @@ const REJOIN_COPY: &str =
 /// `/public`): no leave happened and no rejoin recovery applies, so the copy
 /// stays neutral on both sides.
 const WITHDRAWN_COPY: &str = "That join request is no longer pending \u{2014} it was withdrawn.";
-const CORRUPT: &str = "This room's privacy settings look corrupt. Ask an admin to check /setup.";
 const NEEDS_MANAGE_ROLES: &str = "I can't let anyone in: I need the Manage Roles permission on \
                                   this room. Ask an admin to check my permissions.";
 
@@ -337,7 +333,7 @@ where
         .await
     {
         None if runtime.has_actor(guild_id) => ephemeral_response(WORKER_LOST_REPLY),
-        None => ephemeral_response(WARMING),
+        None => ephemeral_response(NOT_WARM_REPLY),
         Some(JoinReply::Refused(text)) => ephemeral_response(&text),
         Some(JoinReply::Decided(text)) => decided_response(&text),
     };
@@ -512,12 +508,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     pub(super) fn apply_join_decision(&mut self, command: JoinDecisionCommand) -> JoinReply {
         let JoinDecisionCommand { actor_id, click } = command;
         if self.halted {
-            return JoinReply::Refused(PAUSED.to_owned());
+            return JoinReply::Refused(PAUSED_REPLY.to_owned());
         }
         let bot_permissions = {
             let live = self.live.read_state();
             if !live.ready {
-                return JoinReply::Refused(WARMING.to_owned());
+                return JoinReply::Refused(NOT_WARM_REPLY.to_owned());
             }
             live.permissions(self.live.guild_id, click.room_id)
         };
@@ -597,7 +593,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             Err(PrivacyError::NotPrivate | PrivacyError::RequestNotPending) => {
                 return JoinReply::Refused(NOT_PENDING.to_owned());
             }
-            Err(_) => return JoinReply::Refused(CORRUPT.to_owned()),
+            Err(_) => return JoinReply::Refused(PRIVACY_CORRUPT_REPLY.to_owned()),
         };
         if click.decision == JoinDecision::Approve {
             if !can_edit_overwrites(bot_permissions) {

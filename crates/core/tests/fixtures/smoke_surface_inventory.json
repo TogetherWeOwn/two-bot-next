@@ -105,7 +105,7 @@
       "options": [
         {
           "name": "opt-out",
-          "description": "Delete your stored activity for this server and stop future analytics persistence.",
+          "description": "Ask for a review of a legal right to stop counting your activity in this server.",
           "type": "subcommand",
           "required": false,
           "min_value": null,

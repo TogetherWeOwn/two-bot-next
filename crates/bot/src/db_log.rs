@@ -44,10 +44,9 @@ pub(crate) fn db_class(error: &sqlx::Error) -> &'static str {
 
 /// Reason text for the gateway failure log line (TOG-25067): the
 /// `InvalidArgument` message verbatim, the [`db_class`] token for every
-/// other variant. Every `InvalidArgument` payload constructed on the gateway
-/// path is a string literal naming the failed inner step (never a URL,
-/// token or remote value); keep it that way — any other variant's `Display`
-/// can carry a connection URL or statement detail and must stay unlogged.
+/// other variant. `InvalidArgument` text must never carry a URL or token.
+/// Any other variant's `Display` can carry a connection URL or statement
+/// detail and must stay unlogged.
 #[must_use]
 pub(crate) fn failure_reason(error: &sqlx::Error) -> std::borrow::Cow<'_, str> {
     match error {
@@ -100,6 +99,7 @@ pub(crate) fn leveling_class(error: &LevelingRuntimeError) -> &'static str {
         LevelingRuntimeError::Store(LevelingStoreError::Db(inner)) => db_class(inner),
         LevelingRuntimeError::Store(LevelingStoreError::InvalidTimestamp(_)) => "invalid_timestamp",
         LevelingRuntimeError::Store(LevelingStoreError::InvalidRewards(_)) => "invalid_rewards",
+        LevelingRuntimeError::Store(LevelingStoreError::VisibilityUnknown) => "visibility_unknown",
         LevelingRuntimeError::Discord(discord) => discord_class(discord),
         LevelingRuntimeError::InvalidInteraction => "invalid_interaction",
         LevelingRuntimeError::LevelingPoisoned => "deferred_leveling_poisoned",
@@ -110,6 +110,9 @@ pub(crate) fn leveling_class(error: &LevelingRuntimeError) -> &'static str {
                 "invalid_timestamp"
             }
             RoleApplicationError::Store(LevelingStoreError::InvalidRewards(_)) => "invalid_rewards",
+            RoleApplicationError::Store(LevelingStoreError::VisibilityUnknown) => {
+                "visibility_unknown"
+            }
             RoleApplicationError::Discord(discord) => discord_class(discord),
             RoleApplicationError::Plan(_) => "role_cap_exceeded",
             RoleApplicationError::Refused { .. } => "role_write_refused",

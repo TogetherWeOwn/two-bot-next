@@ -129,10 +129,13 @@ impl TestDb {
             .connect_with(options.options([("search_path", schema.clone())]))
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../cutover/migrations/0210_tickets.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(concat!(
+            include_str!("../../cutover/migrations/0210_tickets.sql"),
+            include_str!("../../cutover/migrations/0514_ticket_transcript_notice.sql")
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         Self {
             pool,
             admin,
@@ -261,7 +264,6 @@ async fn check_uncertain(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn moved_live_destinations_keep_in_flight_tickets_uncertain() {
     let mut failures = Vec::new();
     for (id, channel, category, staff, setup) in [

@@ -135,8 +135,26 @@ impl VoiceOccupancyClock {
         rooms.insert(key, OccupiedRoom { members, since_ms });
     }
 
-    fn stamp_rooms(&self, guild_id: Snowflake, drafts: &mut [RoomDraft]) {
-        let rooms = self.rooms.lock().expect("voice occupancy clock");
+    fn lock_rooms(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(Snowflake, Snowflake), OccupiedRoom>> {
+        #[expect(
+            clippy::expect_used,
+            reason = "voice occupancy map critical sections perform only infallible collection updates"
+        )]
+        self.rooms.lock().expect("voice occupancy clock")
+    }
+
+    fn lock_move_holds(&self) -> std::sync::MutexGuard<'_, VoiceMoveHolds> {
+        #[expect(
+            clippy::expect_used,
+            reason = "voice move-hold critical sections perform only infallible state updates"
+        )]
+        self.move_holds.lock().expect("voice move holds")
+    }
+
+    pub(crate) fn stamp_rooms(&self, guild_id: Snowflake, drafts: &mut [RoomDraft]) {
+        let rooms = self.lock_rooms();
         // Drafts may predate a gateway mutation. Reads must not delete newer
         // evidence; witnessed leaves and lifecycle resets own all pruning.
         for draft in drafts {
@@ -152,15 +170,12 @@ impl VoiceOccupancyClock {
 
 impl two_bot_discord::VoiceTransitionObserver for VoiceOccupancyClock {
     fn begin_voice_transition(&self) -> u64 {
-        self.move_holds
-            .lock()
-            .expect("voice move holds")
-            .begin_transition()
+        self.lock_move_holds().begin_transition()
     }
 
     fn observe_voice_transition(&self, transition: two_bot_discord::VoiceTransitionObservation) {
         {
-            let mut holds = self.move_holds.lock().expect("voice move holds");
+            let mut holds = self.lock_move_holds();
             holds.observe(
                 transition.member_id,
                 transition.current_channel_id,
@@ -177,7 +192,7 @@ impl two_bot_discord::VoiceTransitionObserver for VoiceOccupancyClock {
         if transition.is_bot {
             return;
         }
-        let mut rooms = self.rooms.lock().expect("voice occupancy clock");
+        let mut rooms = self.lock_rooms();
         if let Some(channel) = transition.previous_channel_id {
             Self::update_room(
                 &mut rooms,
@@ -203,7 +218,7 @@ impl two_bot_discord::VoiceTransitionObserver for VoiceOccupancyClock {
     }
 
     fn reset_voice_occupancy(&self, guild_id: Option<u64>, channel_id: Option<u64>) {
-        let mut rooms = self.rooms.lock().expect("voice occupancy clock");
+        let mut rooms = self.lock_rooms();
         rooms.retain(|(guild, channel), _| {
             guild_id.is_some_and(|reset_guild| *guild != reset_guild)
                 || (guild_id.is_some()
@@ -327,7 +342,7 @@ pub(crate) mod heat {
 }
 
 /// Whole-second Zulu timestamp (`YYYY-MM-DDTHH:MM:SSZ`) for `observed_at`.
-fn observed_at_now() -> String {
+pub(crate) fn observed_at_now() -> String {
     let now = time::OffsetDateTime::now_utc();
     format_whole_second_zulu_parts(
         now.year(),
@@ -386,7 +401,10 @@ pub(crate) fn new_shared_cache() -> Arc<two_bot_discord::SharedCache> {
 ///   missing set means "nobody in voice", not "not loaded yet";
 /// - any listed occupant's voice state failing lookup → `None` (an
 ///   incomplete roster; retryable, never a half-moved member).
-fn collect_rooms(cache: &DefaultInMemoryCache, guild_id: Snowflake) -> Option<Vec<RoomDraft>> {
+pub(crate) fn collect_rooms(
+    cache: &DefaultInMemoryCache,
+    guild_id: Snowflake,
+) -> Option<Vec<RoomDraft>> {
     let guild_key: Id<GuildMarker> = Id::new(guild_id);
     let guild = cache.guild(guild_key)?;
     if guild.unavailable() == Some(true) {

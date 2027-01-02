@@ -157,7 +157,6 @@ impl TestDb {
 }
 
 #[test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 fn fixture_schema_collision_preserves_existing_companion() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -213,7 +212,6 @@ fn fixture_schema_collision_preserves_existing_companion() {
 }
 
 #[test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 fn fixture_lost_commit_ack_retains_both_schemas() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

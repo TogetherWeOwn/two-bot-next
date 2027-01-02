@@ -213,7 +213,7 @@ pub fn expected_registry() -> Value {
         CommandDefinition::new("privacy", PRIVACY_DESCRIPTION).options(vec![
             CommandOption::new(
                 "opt-out",
-                "Delete your stored activity for this server and stop future analytics persistence.",
+                "Ask for a review of a legal right to stop counting your activity in this server.",
                 CommandOptionType::SubCommand,
             ),
             CommandOption::new(

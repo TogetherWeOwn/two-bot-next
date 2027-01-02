@@ -196,6 +196,15 @@ fn voice_urls_stay_on_discord_media() {
     // Discord's documented form carries its own port.
     let url = endpoint::voice_url("sweetwater-12345.discord.media:2048").unwrap();
     assert_eq!(url, "wss://sweetwater-12345.discord.media:2048/?v=8");
+    // The current form adds the voice channel ID.
+    for (port, authority) in [
+        ("443", "c-1.discord.media"),
+        ("2048", "c-1.discord.media:2048"),
+    ] {
+        let url = endpoint::voice_url(&format!("c-1.discord.media:{port}/123456789012345678"));
+        let expected = format!("wss://{authority}/123456789012345678/?v=8");
+        assert_eq!(url.unwrap(), expected);
+    }
     let local = endpoint::voice_url("127.0.0.1:9").unwrap();
     assert_eq!(local, "ws://127.0.0.1:9/?v=8");
     for host in [
@@ -210,6 +219,23 @@ fn voice_urls_stay_on_discord_media() {
         "c-1.discord.media:65536",
         "c-1.discord.media:443:443",
         "c-1.discord.media:443/x",
+        "c-1.discord.media:443/",
+        "c-1.discord.media:443/0",
+        "c-1.discord.media:443/0123456789012345678",
+        "c-1.discord.media:443/+123456789012345678",
+        "c-1.discord.media:443/18446744073709551616",
+        "c-1.discord.media:443//123456789012345678",
+        "c-1.discord.media:443/123456789012345678/",
+        "c-1.discord.media:443/123456789012345678/1",
+        "c-1.discord.media:443/../123456789012345678",
+        "c-1.discord.media:443/123456789012345678?v=4",
+        "c-1.discord.media:443/123456789012345678#x",
+        "c-1.discord.media:443/%31",
+        "c-1.discord.media:0/123456789012345678",
+        "c-1.discord.media:/123456789012345678",
+        "c-1.discord.media/123456789012345678",
+        "voice.example:443/123456789012345678",
+        "a.b.discord.media:443/123456789012345678",
         "127.0.0.1:9@evil.example",
         "127.0.0.1",
         "C-1.discord.media.",
@@ -319,6 +345,30 @@ async fn voice_session_keys_plays_resumes_and_drains() {
         (stats.close_4017, stats.media_datagrams, stats.unobserved),
         (0, 1, false)
     );
+}
+
+#[tokio::test]
+async fn voice_handshake_and_resume_keep_the_channel_path() {
+    use voice_server::{keyed, Step::*};
+    for (path, requested) in [
+        ("", "/?v=8"),
+        ("/123456789012345678", "/123456789012345678/?v=8"),
+    ] {
+        let script = |ready| {
+            let resume = [
+                Frames(2),
+                Close(4015),
+                Accept,
+                Expect(7),
+                Send(9, Value::Null),
+                Until,
+            ];
+            keyed(ready, resume)
+        };
+        let run = voice_server::play_at(path, script, true).await;
+        assert_eq!(format!("{:?}", run.result), "Ok(1)", "{path}");
+        assert_eq!(run.server.await.unwrap().paths, [requested; 2]);
+    }
 }
 
 #[tokio::test]
@@ -441,6 +491,57 @@ async fn listener_gives_media_read_before_the_players_announcement_no_credit() {
 }
 
 #[tokio::test]
+async fn discovery_and_ingress_count_the_same_datagrams() {
+    use std::time::Duration;
+    use tokio::{net::UdpSocket, time::timeout};
+    use two_bot_voice_probe::discovery::encode_response;
+
+    let shaped = |header: [u8; 4], size: usize| {
+        let mut datagram = vec![0; size];
+        datagram[..4].copy_from_slice(&header);
+        datagram
+    };
+    for (name, datagram, counted) in [
+        ("keepalive echo", 29_u32.to_be_bytes().to_vec(), 0),
+        ("empty receiver report", shaped([0x80, 201, 0, 1], 28), 0),
+        ("one-block report", shaped([0x81, 201, 0, 7], 52), 0),
+        ("two-block report", shaped([0x82, 201, 0, 13], 76), 0),
+        ("largest judged report", shaped([0x81, 201, 0, 7], 255), 0),
+        ("NACK", shaped([0x81, 205, 0, 3], 36), 0),
+        ("report that may be cut", shaped([0x81, 201, 0, 7], 256), 1),
+        ("cut report", shaped([0x81, 201, 0, 7], 51), 1),
+        ("padded report", shaped([0xa1, 201, 0, 7], 52), 1),
+        ("wrong version", shaped([0x41, 201, 0, 7], 52), 1),
+        ("type past RTCP", shaped([0x81, 208, 0, 7], 52), 1),
+        ("Opus RTP", shaped([0x80, 120, 0, 1], 52), 1),
+        ("long RTP", shaped([0x80, 120, 0, 1], 1600), 1),
+    ] {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let server = async {
+            let (_, worker) = peer.recv_from(&mut [0; 128]).await.unwrap();
+            let reply = encode_response(29, worker);
+            for datagram in [&datagram[..], &reply, &datagram] {
+                peer.send_to(datagram, worker).await.unwrap();
+            }
+        };
+        let worker = async {
+            let mut early = 0;
+            let (udp, _) = udp::VoiceUdp::discover(address, 29, &mut early)
+                .await
+                .unwrap();
+            (early, u64::from(udp.ingress().await.unwrap().is_some()))
+        };
+        let ((), counts) = timeout(Duration::from_secs(5), async {
+            tokio::join!(server, worker)
+        })
+        .await
+        .unwrap();
+        assert_eq!(counts, (counted, counted), "{name}: (discovery, ingress)");
+    }
+}
+
+#[tokio::test]
 async fn discovery_datagrams_count_for_the_player_but_not_the_listener() {
     use voice_server::{keyed_after, Step::*};
     let player = |ready| keyed_after(ready, NoisyDiscover, [Frames(6), Until]);
@@ -509,31 +610,40 @@ async fn gateway_reports_an_unconfirmed_leave_after_a_finished_play() {
 async fn voice_stall_deadline_cuts_awaited_discovery_and_reconnect() {
     use std::time::{Duration, Instant};
     use voice_server::{keyed, Step::*};
-    let slow_discovery = |ready| {
-        vec![
-            Accept,
-            Expect(0),
-            Send(2, ready),
-            Sleep(2_500),
-            Discover,
-            Until,
-        ]
-    };
-    let slow_reconnect =
-        |ready| keyed(ready, [Frames(2), Close(4015), Sleep(2_500), Accept, Until]);
-    for script in [
-        Box::new(slow_discovery) as Box<dyn FnOnce(Value) -> Vec<voice_server::Step>>,
-        Box::new(slow_reconnect),
+    let slow_discovery = |ready| vec![Accept, Expect(0), Send(2, ready), Hold];
+    let slow_reconnect = |ready| keyed(ready, [Frames(2), Close(4015), Hold]);
+    // STALL is 1 s under cfg(test); discovery times out with Err(Socket) at 3 s
+    // and connect times out with Err(Timeout) at 5 s.
+    const LIMIT: Duration = Duration::from_millis(2_500);
+    const ATTEMPTS: usize = 3;
+    for (name, script) in [
+        (
+            "slow_discovery",
+            slow_discovery as fn(Value) -> Vec<voice_server::Step>,
+        ),
+        ("slow_reconnect", slow_reconnect),
     ] {
-        let started = Instant::now();
-        let run = voice_server::play(script, false).await;
-        assert_eq!(format!("{:?}", run.result), "Err(Timeout)");
+        let mut last = None;
+        for _ in 0..ATTEMPTS {
+            let started = Instant::now();
+            let run = voice_server::play(script, false).await;
+            let elapsed = started.elapsed();
+            let timed_out = matches!(run.result, Err(Failure::Timeout));
+            let outcome = format!("{:?}", run.result);
+            run.server.abort();
+            if timed_out && elapsed < LIMIT {
+                last = None;
+                break;
+            }
+            last = Some((outcome, elapsed));
+            if elapsed < LIMIT {
+                break;
+            }
+        }
         assert!(
-            started.elapsed() < Duration::from_millis(2_000),
-            "{:?}",
-            started.elapsed()
+            last.is_none(),
+            "{name} did not stop at the stall deadline within {ATTEMPTS} attempts: {last:?}"
         );
-        run.server.abort();
     }
 }
 

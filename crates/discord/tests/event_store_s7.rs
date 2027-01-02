@@ -28,11 +28,7 @@
 //!   location and username free text persist their ids, code hash, timestamps
 //!   and enums only; the sentinels appear in no stored row.
 //!
-//! Pending-test routing (established pattern): every test is ignored and
-//! skipped in the nightly broad sweep, so this card's CI stays green while
-//! the S7 build is outstanding; run with `-- --ignored` to see the gap. The
-//! S7 build card un-ignores these tests once the migration lands. DB tests
-//! run only against the disposable test database (`TestDatabase` refuses
+//! DB tests run only against the disposable test database (`TestDatabase` refuses
 //! anything but agent-testdb), never staging or production.
 #![cfg(feature = "db")]
 
@@ -418,9 +414,6 @@ async fn stored_row(pool: &PgPool, key: &str) -> Vec<String> {
 
 /// S7 AC 1a: an INVITE_CREATE fixture persists the code hash plus inviter,
 /// channel and guild ids and timestamps only — the raw code never persists.
-///
-/// Pending: no invite columns exist until the S7 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s7_invite_create_persists_code_hash_and_ids_only() {
     let db = TestDb::new().await;
@@ -474,9 +467,6 @@ async fn event_store_s7_invite_create_persists_code_hash_and_ids_only() {
 /// S7 AC 1b: an INVITE_DELETE fixture persists the code hash plus channel and
 /// guild ids and timestamps only — the delete dispatch names the code and ids,
 /// so the capture holds no inviter or free text by construction.
-///
-/// Pending: no invite columns exist until the S7 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s7_invite_delete_persists_code_hash_and_ids_only() {
     let db = TestDb::new().await;
@@ -523,10 +513,6 @@ async fn event_store_s7_invite_delete_persists_code_hash_and_ids_only() {
 /// guild and channel ids plus timestamps and the status / entity-type enums
 /// only — with NO description and NO free-text location. The store is
 /// append-only, so lifecycle transitions land as separate rows.
-///
-/// Pending: no scheduled-event columns exist until the S7 migration lands, so
-/// run with `-- --ignored` against the disposable test database to see the
-/// gap.
 #[tokio::test]
 async fn event_store_s7_scheduled_event_lifecycle_persists_ids_and_status_enums_only() {
     let db = TestDb::new().await;
@@ -639,10 +625,6 @@ async fn event_store_s7_scheduled_event_lifecycle_persists_ids_and_status_enums_
 
 /// S7 AC 1d: GUILD_SCHEDULED_EVENT_USER_ADD / REMOVE fixtures persist the
 /// scheduled-event id plus the user-id delta only.
-///
-/// Pending: no scheduled-event columns exist until the S7 migration lands, so
-/// run with `-- --ignored` against the disposable test database to see the
-/// gap.
 #[tokio::test]
 async fn event_store_s7_scheduled_event_user_add_remove_persist_user_id_deltas_only() {
     let db = TestDb::new().await;
@@ -723,9 +705,6 @@ async fn event_store_s7_scheduled_event_user_add_remove_persist_user_id_deltas_o
 
 /// S7 AC 2: duplicate delivery with the same `dedup_key` inserts once
 /// (resume-safe, `ON CONFLICT DO NOTHING`).
-///
-/// Pending: no invite columns exist until the S7 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s7_duplicate_delivery_inserts_once() {
     let db = TestDb::new().await;
@@ -777,9 +756,6 @@ async fn event_store_s7_duplicate_delivery_inserts_once() {
 
 /// S7 AC 3 (privacy tripwire): fixtures carrying invite-code, description,
 /// name, location and username free text are rejected or never persisted.
-///
-/// Pending: no invite columns exist until the S7 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s7_privacy_tripwire_rejects_descriptions_and_locations() {
     let db = TestDb::new().await;

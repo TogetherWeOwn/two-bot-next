@@ -308,7 +308,10 @@ impl SettingsSource for StoreSettings {
 fn processing_now_ms(fallback_ms: i64) -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|age| age.as_millis().min(i64::MAX as u128) as i64)
+        .map(|age| {
+            i64::try_from(two_bot_core::temporal::Span::from(age).floor_millis())
+                .unwrap_or(i64::MAX)
+        })
         .unwrap_or(fallback_ms)
 }
 
@@ -368,21 +371,11 @@ impl<S: SettingsSource> JoinRiskWorker<S> {
                 return;
             }
         };
-        let policy = match JoinRiskPolicy::new(
+        let policy = JoinRiskPolicy::from_tuning(
             self.guild_id.to_string(),
-            settings.tuning.window_seconds(),
-            settings.tuning.threshold(),
+            settings.tuning,
             settings.bulk_join_window_until_ms,
-        ) {
-            Ok(policy) => policy,
-            Err(_) => {
-                error!(
-                    error_class = "join_risk_policy_rejected",
-                    "join_risk_policy_rejected: live tuning unusable"
-                );
-                return;
-            }
-        };
+        );
         let Some(created_at_ms) =
             snowflake_to_date_ms(&join.member_id.to_string()).map(|ms| ms as i64)
         else {
@@ -519,6 +512,11 @@ impl JoinObserver for Fanout {
     fn observe_join(&self, join: JoinObservation) {
         self.first.observe_join(join.clone());
         self.second.observe_join(join);
+    }
+
+    fn observe_unrecorded_join(&self, guild_id: u64, joined_at_ms: i64) {
+        self.first.observe_unrecorded_join(guild_id, joined_at_ms);
+        self.second.observe_unrecorded_join(guild_id, joined_at_ms);
     }
 }
 

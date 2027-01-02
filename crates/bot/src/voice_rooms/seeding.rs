@@ -1,8 +1,11 @@
 //! Gateway observations and ordered persistence for voice-seeding credits.
 
+use std::sync::OnceLock;
+
 use super::*;
 use tokio::sync::mpsc;
 use two_bot_core::{voice_seeding::ChannelState, voice_seeding_store::Credit};
+use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_discord::pipeline::changes_voice_room_evidence;
 
 pub(super) struct Seeding {
@@ -10,6 +13,7 @@ pub(super) struct Seeding {
     origin: (tokio::time::Instant, u64),
     observer: Mutex<Observer>,
     credits: mpsc::Sender<Vec<Credit>>,
+    gateway: Arc<OnceLock<GatewaySessionStore>>,
 }
 
 #[derive(Default)]
@@ -21,19 +25,38 @@ struct Observer {
 impl Seeding {
     pub(super) fn start(guild: u64, pool: sqlx::PgPool) -> Self {
         let (credits, claims) = mpsc::channel(16);
-        tokio::spawn(Self::persist(guild, pool, claims));
+        let gateway = Arc::new(OnceLock::new());
+        tokio::spawn(Self::persist(guild, pool, Arc::clone(&gateway), claims));
         Self {
             guild,
             origin: (tokio::time::Instant::now(), wall_ms()),
             observer: Mutex::default(),
             credits,
+            gateway,
         }
     }
 
-    async fn persist(guild: u64, pool: sqlx::PgPool, mut claims: mpsc::Receiver<Vec<Credit>>) {
+    /// From now on, credits are written only while the record is as `store` left it (#3880).
+    pub(super) fn follow(&self, store: GatewaySessionStore) {
+        let _ = self.gateway.set(store);
+    }
+
+    async fn persist(
+        guild: u64,
+        pool: sqlx::PgPool,
+        gateway: Arc<OnceLock<GatewaySessionStore>>,
+        mut claims: mpsc::Receiver<Vec<Credit>>,
+    ) {
         while let Some(batch) = claims.recv().await {
             for claim in batch {
-                let write = || claim.persist(&pool, guild);
+                let write = || async {
+                    if let Some(store) = gateway.get() {
+                        let tx = store.hold_record().await?;
+                        claim.persist_in(tx, guild).await
+                    } else {
+                        claim.persist(&pool, guild).await
+                    }
+                };
                 let deadline = Duration::from_secs(5);
                 if !matches!(tokio::time::timeout(deadline, write()).await, Ok(Ok(())))
                     && !matches!(tokio::time::timeout(deadline, write()).await, Ok(Ok(())))
@@ -59,7 +82,10 @@ impl Seeding {
             .origin
             .1
             .saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX));
-        let mut observer = self.observer.lock().expect("voice seeding lock");
+        let mut observer = self
+            .observer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let claims = observer.observe(self.guild, event, cache, live, now);
         if !claims.is_empty() && self.credits.try_send(claims).is_err() {
             observer.clear();
@@ -172,6 +198,7 @@ mod tests {
             origin: (origin, 0),
             observer: Mutex::default(),
             credits,
+            gateway: Arc::new(OnceLock::new()),
         };
         let frame = |event: Option<Event>, seconds| {
             if let Some(event) = &event {

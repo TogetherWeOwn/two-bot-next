@@ -200,6 +200,10 @@ fn expected_signature(secret: &[u8], timestamp: &str, nonce: &str, raw: &[u8]) -
         "GET\n{BACKFILL_PATH}\n{timestamp}\n{nonce}\n{}",
         internal_actions::body_hash(raw)
     );
+    #[expect(
+        clippy::expect_used,
+        reason = "HMAC-SHA256 accepts keys of any length; InvalidLength is unreachable"
+    )]
     let mut mac =
         Hmac::<sha2::Sha256>::new_from_slice(secret).expect("HMAC accepts keys of any length");
     mac.update(canonical.as_bytes());
@@ -623,7 +627,6 @@ mod tests {
     /// back verbatim while untouched families stay null. Every other test
     /// runs database-None and only exercises the empty baseline.
     #[tokio::test]
-    #[ignore = "requires guarded agent-testdb; CI runs explicitly"]
     async fn configured_database_reports_seeded_family_frontier() {
         let url =
             std::env::var("TWO_TEST_DATABASE_URL").expect("explicit guarded test URL required");

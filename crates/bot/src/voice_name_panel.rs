@@ -249,14 +249,12 @@ pub(super) enum NameReply {
     Applied(String),
 }
 
-const PAUSED: &str = "Voice rooms are paused: Discord refused the bot credential. \
-                      Fix the token, then restart the bot.";
-const NOT_WARM: &str = "The voice worker isn't warmed up yet — try again in a moment.";
 const NOT_IN_ROOM: &str = "You need to be in a temporary voice room to use /name.";
 const NOT_A_ROOM: &str = "That voice channel isn't a temporary room I manage.";
 const ROOM_GONE: &str = "That room no longer exists. Run /name again in a current room.";
 const NOT_OWNER: &str = "Only the room's owner (or a server admin) can rename it.";
-const CHANNEL_UNSEEN: &str = "I can't see that channel right now. Try again in a moment.";
+pub(super) const CHANNEL_UNSEEN: &str =
+    "I can't see that channel right now. Try again in a moment.";
 const RENAME_NOTE: &str =
     "Discord limits renames to about two every ten minutes, so it may take a moment to show.";
 
@@ -361,12 +359,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     /// only the room id, so a stale click from a previous owner is refused.
     pub(super) fn apply_name(&mut self, command: NameCommand, now_ms: u64) -> NameReply {
         if self.halted {
-            return NameReply::Refused(PAUSED.to_owned());
+            return NameReply::Refused(PAUSED_REPLY.to_owned());
         }
         let room_id = {
             let live = self.live.read_state();
             if !live.ready {
-                return NameReply::Refused(NOT_WARM.to_owned());
+                return NameReply::Refused(NOT_WARM_REPLY.to_owned());
             }
             match &command.request {
                 NameInteraction::Panel => {
@@ -1417,6 +1415,7 @@ where
         match store.config_snapshot(guild_id).await {
             Ok(config) => NameSettings::from_config(&config),
             Err(_) => {
+                record_failure("voice_store");
                 reply(ephemeral_response(
                     "Voice settings are unavailable right now. Nothing was changed; try again.",
                 ))
@@ -1443,7 +1442,7 @@ where
     };
     let response = match runtime.run_name(guild_id, command).await {
         None if runtime.has_actor(guild_id) => ephemeral_response(WORKER_LOST_REPLY),
-        None => ephemeral_response(NOT_WARM),
+        None => ephemeral_response(NOT_WARM_REPLY),
         Some(NameReply::Refused(text) | NameReply::Applied(text)) => ephemeral_response(&text),
         Some(NameReply::Panel { room_id, text }) => panel_response(room_id, &text),
         Some(NameReply::Modal { room_id, prefill }) => modal_response(room_id, prefill.as_deref()),

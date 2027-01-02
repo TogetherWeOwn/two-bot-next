@@ -3,7 +3,6 @@
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires a disposable test database"]
 async fn production_responder_attaches_beacons_only_with_activation_and_schema() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
     let db =
@@ -63,6 +62,8 @@ mod actor_inbox_backpressure_acceptance;
 mod admission_config_acceptance;
 #[path = "voice_boot_settings_acceptance_tests.rs"]
 mod boot_settings_acceptance;
+#[path = "voice_busy_reply_tests.rs"]
+mod busy_reply;
 #[path = "voice_cold_authority_tests.rs"]
 mod cold_authority;
 #[path = "voice_control_plane_overflow_acceptance_tests.rs"]
@@ -83,6 +84,8 @@ mod event_voice_category_acceptance;
 mod event_voice_channels_acceptance;
 #[path = "event_voice_channels_regression_tests.rs"]
 mod event_voice_channels_regression;
+#[path = "voice_failure_reference_tests.rs"]
+pub(super) mod failure_reference;
 #[path = "voice_actor_fair_scheduling_acceptance_tests.rs"]
 mod fair_scheduling_acceptance;
 #[path = "voice_config_full_diff_acceptance_tests.rs"]
@@ -132,7 +135,7 @@ mod snapshot_fence_acceptance;
 #[path = "voice_textchannels_reset_acceptance_tests.rs"]
 mod textchannels_reset_acceptance;
 #[path = "../../core/tests/support/tracing_capture.rs"]
-mod tracing_capture;
+pub(super) mod tracing_capture;
 #[path = "voice_votekick_ballot_truth_acceptance_tests.rs"]
 mod votekick_ballot_truth_acceptance;
 #[path = "voice_worker_reply_acceptance_tests.rs"]
@@ -308,6 +311,7 @@ struct Store {
     /// that pin ordering against the Discord and persist calls.
     trace_claims: bool,
     creators_error: Option<StoreError>,
+    creators_delay: Arc<Mutex<Option<Duration>>>,
     /// Single-row creator reads: the join-path read-through must skip known
     /// creators, rooms, halted workers and already-missed channels.
     creator_for_reads: Arc<AtomicU64>,
@@ -326,6 +330,16 @@ struct Store {
     /// Scripted live event-voice bindings for the guild repair; empty by
     /// default, so the repair is a no-op unless the test seeds a binding.
     ev_bindings: Mutex<Vec<EventVoiceBinding>>,
+    attendance: Arc<Mutex<Attendance>>,
+}
+
+#[derive(Default)]
+struct Attendance {
+    /// Scripted join and leave failures. Repairs never fail.
+    write_errors: VecDeque<StoreError>,
+    write_delay: Option<Duration>,
+    open: HashSet<u64>,
+    repair_at: Vec<tokio::time::Instant>,
 }
 
 impl Store {
@@ -377,6 +391,7 @@ impl Store {
             bind_errors: Mutex::new(VecDeque::new()),
             trace_claims: false,
             creators_error: None,
+            creators_delay: Arc::new(Mutex::new(None)),
             creator_for_reads: Arc::new(AtomicU64::new(0)),
             creator_for_error: None,
             creator_for_delay: None,
@@ -385,12 +400,17 @@ impl Store {
             kick_audit: Mutex::new(Vec::new()),
             kick_audit_errors: Mutex::new(VecDeque::new()),
             ev_bindings: Mutex::new(Vec::new()),
+            attendance: Arc::default(),
         }
     }
 }
 
 impl RoomPersistence for Store {
     async fn creators(&self, _: u64) -> Result<Vec<CreatorChannel>, StoreError> {
+        let delay = *self.creators_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         match self.creators_error {
             Some(error) => Err(error),
             None => Ok(self.creators.lock().unwrap().clone()),
@@ -615,17 +635,35 @@ impl RoomPersistence for Store {
         Ok(())
     }
     async fn record_event_voice_join(&self, channel: u64, member: u64) -> Result<(), StoreError> {
+        let delay = self.attendance.lock().unwrap().write_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.trace
             .lock()
             .unwrap()
             .push(format!("evjoin:{channel}:{member}"));
+        let mut attendance = self.attendance.lock().unwrap();
+        if let Some(error) = attendance.write_errors.pop_front() {
+            return Err(error);
+        }
+        attendance.open.insert(member);
         Ok(())
     }
     async fn record_event_voice_leave(&self, channel: u64, member: u64) -> Result<(), StoreError> {
+        let delay = self.attendance.lock().unwrap().write_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.trace
             .lock()
             .unwrap()
             .push(format!("evleave:{channel}:{member}"));
+        let mut attendance = self.attendance.lock().unwrap();
+        if let Some(error) = attendance.write_errors.pop_front() {
+            return Err(error);
+        }
+        attendance.open.remove(&member);
         Ok(())
     }
     async fn event_voice_guild_bindings(
@@ -644,6 +682,9 @@ impl RoomPersistence for Store {
             .lock()
             .unwrap()
             .push(format!("evrepair_flush:{event_id}:{}", occupants.len()));
+        let mut attendance = self.attendance.lock().unwrap();
+        attendance.open.extend(occupants);
+        attendance.repair_at.push(tokio::time::Instant::now());
         Ok(0)
     }
     async fn close_event_voice_spans_absent(
@@ -656,6 +697,8 @@ impl RoomPersistence for Store {
             .lock()
             .unwrap()
             .push(format!("evrepair_close:{event_id}:{}", present.len()));
+        let mut attendance = self.attendance.lock().unwrap();
+        attendance.open.retain(|member| present.contains(member));
         Ok(0)
     }
     async fn claim_create(
@@ -947,6 +990,7 @@ struct SentPrompt {
 }
 
 struct Http {
+    join_delay: Option<Duration>,
     trace: Trace,
     next_id: Mutex<u64>,
     create_errors: Mutex<VecDeque<RoomHttpError>>,
@@ -1020,6 +1064,7 @@ impl Http {
         Self {
             trace,
             next_id: Mutex::new(500),
+            join_delay: None,
             create_errors: Mutex::new(VecDeque::new()),
             move_errors: Mutex::new(VecDeque::new()),
             delete_errors: Mutex::new(VecDeque::new()),
@@ -1085,6 +1130,9 @@ impl RoomWrites for Http {
         attributes: &RoomChannelAttributes,
         guard: WriteGuard,
     ) -> Result<Channel, RoomHttpError> {
+        if let Some(delay) = self.join_delay {
+            tokio::time::sleep(delay).await;
+        }
         if let Some(hook) = &self.before_create {
             hook();
         }
@@ -1125,6 +1173,9 @@ impl RoomWrites for Http {
         channel: u64,
         guard: WriteGuard,
     ) -> Result<(), RoomHttpError> {
+        if let Some(delay) = self.join_delay {
+            tokio::time::sleep(delay).await;
+        }
         if let Some(hook) = &self.before_move {
             hook();
         }
@@ -3674,6 +3725,23 @@ fn fixture_policy(words: &[&str]) -> AutomodPolicy {
         bad_words: words.iter().map(ToString::to_string).collect(),
         ..AutomodPolicy::default()
     }
+}
+
+/// A responder with lobby controls on, whose voice replies go to `port`.
+pub(super) fn responder_with_lobby(
+    port: u16,
+    lobby: Arc<lobby_beacon::LobbyBeacons>,
+) -> VoiceResponder<impl RoomPersistence, impl RoomWrites, RoomHttp> {
+    let runtime = Arc::new(test_runtime(Trace::default()));
+    let mut guild = command_snapshot();
+    for channel in &mut guild.channels {
+        channel.guild_id = Some(Id::new(lobby.guild()));
+    }
+    assert!(runtime.publish_snapshot(lobby.guild(), guild));
+    let http = RoomHttp::for_loopback_test(port).expect("loopback transport");
+    let mut responder = VoiceResponder::new(runtime, Arc::new(http));
+    responder.lobby_beacon = Some(lobby);
+    responder
 }
 
 fn test_runtime(trace: Trace) -> VoiceRuntime<Store, Http> {
@@ -8844,7 +8912,7 @@ async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
     opt_out(ERASED_GUEST + 1).await;
 
     let (close, drained) = tokio::sync::watch::channel(false);
-    let (capture, writer) = Capture::start(GUILD, pool.clone(), drained);
+    let (capture, writer) = Capture::start(GUILD, pool.clone(), drained, Default::default());
     let (live, store, http, _) = fixture_for_guild(GUILD);
     store.creators.lock().unwrap()[0].guild_id = GUILD;
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
@@ -9164,10 +9232,9 @@ async fn rename_without_access_logs_permission_denied() {
             name: "B".to_owned(),
         },
     );
-    let global = tracing_capture::global();
-    let before = global.text().len();
+    let mark = tracing_capture::global().mark();
     dispatch(&mut worker, 0).await;
-    let decision_log = global.text()[before..].to_owned();
+    let decision_log = mark.text();
     assert!(
         decision_log.contains("decision=\"permission_denied\""),
         "{decision_log}"
@@ -9202,6 +9269,38 @@ async fn finish_detached_after(delay: Duration) {
     tokio::time::advance(delay).await;
     for _ in 0..4 {
         tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rename_that_timed_out_retries_within_seconds_not_minutes() {
+    const FIRST_RETRY_MS: u64 = 15_000;
+    // `Some` is a detached request that takes that long, as in production; `None` is awaited inline.
+    for request_ms in [None, Some(10_000)] {
+        let (live, store, http, trace) = fixture();
+        slow_rename_room(&live, &store);
+        *http.slow_renames.lock().unwrap() = request_ms;
+        http.rename_errors
+            .lock()
+            .unwrap()
+            .push_back(RoomHttpError::RenameDeferred);
+        let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+        worker.propose_name(700, "templated", 0);
+        dispatch(&mut worker, 0).await;
+
+        let timed_out_at = request_ms.unwrap_or(0);
+        let request = Duration::from_millis(timed_out_at);
+        finish_detached_after(request).await;
+        assert!(!worker.dispatch_one(timed_out_at).await);
+        assert!(!worker.dispatch_one(timed_out_at + FIRST_RETRY_MS - 1).await);
+        assert_eq!(renames_sent(&trace), ["rename:700:templated"]);
+
+        dispatch(&mut worker, timed_out_at + FIRST_RETRY_MS).await;
+        finish_detached_after(request).await;
+        assert_eq!(
+            renames_sent(&trace),
+            ["rename:700:templated", "rename:700:templated"]
+        );
     }
 }
 
@@ -9602,6 +9701,185 @@ async fn reload_creators_converges_after_a_gateway_reconnect() {
     );
 }
 
+const EVENT_ROOM: u64 = 700;
+
+struct RestedActor {
+    live: LiveGuild,
+    http: Arc<Http>,
+    creators_delay: Arc<Mutex<Option<Duration>>>,
+    attendance: Arc<Mutex<Attendance>>,
+    inbox: mpsc::UnboundedSender<ActorCommand>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RestedActor {
+    async fn start(http: Http) -> Self {
+        let (live, store, _, _) = fixture();
+        let creators_delay = Arc::clone(&store.creators_delay);
+        let attendance = Arc::clone(&store.attendance);
+        store.ev_bindings.lock().unwrap().push(EventVoiceBinding {
+            channel: EVENT_ROOM,
+            event_id: "event".to_owned(),
+            instance: OffsetDateTime::UNIX_EPOCH,
+        });
+        let mut worker = GuildRoomWorker::load(live.clone(), store, http)
+            .await
+            .unwrap();
+        let http = Arc::clone(&worker.http);
+        let (inbox, commands) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            run_actor(&mut worker, commands, Duration::from_millis(250)).await;
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Self {
+            live,
+            http,
+            creators_delay,
+            attendance,
+            inbox,
+            task,
+        }
+    }
+
+    fn join_creator(&self) {
+        let ticket = self
+            .live
+            .voice_update(MEMBER, Some(CREATOR), Some(false))
+            .expect("ticket for a joined channel");
+        self.inbox
+            .send(ActorCommand::Join {
+                ticket,
+                display: "new room".to_owned(),
+                seed: 7,
+                created_at: NOW.to_owned(),
+                received: tokio::time::Instant::now(),
+            })
+            .unwrap();
+    }
+
+    async fn gauge_refreshes_in(&self, window: Duration) -> usize {
+        let before = self.http.republish_calls.load(Ordering::Relaxed);
+        tokio::time::sleep(window).await;
+        self.http.republish_calls.load(Ordering::Relaxed) - before
+    }
+
+    async fn stop(self) {
+        drop(self.inbox);
+        self.task.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_voice_actor_rests_and_a_join_behind_a_burst_still_gets_a_room_at_once() {
+    let trace = Trace::default();
+    let actor = RestedActor::start(Http::new(trace.clone())).await;
+
+    let refreshes = actor.gauge_refreshes_in(Duration::from_secs(607)).await;
+    assert!(
+        (20..=90).contains(&refreshes),
+        "{refreshes} gauge refreshes in ten idle minutes"
+    );
+
+    for member_id in 0..u64::from(VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS) {
+        let display = "just talking".to_owned();
+        actor
+            .inbox
+            .send(ActorCommand::Display { member_id, display })
+            .unwrap();
+    }
+    let joined = tokio::time::Instant::now();
+    actor.join_creator();
+    while !trace.lock().unwrap().contains(&"move:300:500".to_owned()) {
+        assert!(joined.elapsed() < Duration::from_millis(250), "join waited");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    actor.live.voice_update(MEMBER, Some(500), Some(false));
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    actor.live.voice_update(MEMBER, None, Some(false));
+    actor.inbox.send(ActorCommand::Reconcile).unwrap();
+    let deleted = || trace.lock().unwrap().contains(&"delete:500".to_owned());
+    tokio::time::sleep(EMPTY_ROOM_GRACE - Duration::from_secs(1)).await;
+    assert!(!deleted(), "the room went before its grace ended");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(deleted(), "the empty room outlived its grace");
+    actor.stop().await;
+}
+
+/// Each write fails just after a repair, the longest wait for the next one.
+/// Someone else is active 14 seconds later, then the server goes idle.
+#[tokio::test(start_paused = true)]
+async fn a_failed_attendance_write_is_repaired_within_a_minute_as_the_server_goes_idle() {
+    let actor = RestedActor::start(Http::new(Trace::default())).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    for (previous, current) in [(None, Some(EVENT_ROOM)), (Some(EVENT_ROOM), None)] {
+        let error = StoreError::Unavailable;
+        actor
+            .attendance
+            .lock()
+            .unwrap()
+            .write_errors
+            .push_back(error);
+        actor.live.voice_update(MEMBER, current, Some(false));
+        let failed = tokio::time::Instant::now();
+        actor
+            .inbox
+            .send(ActorCommand::EventVoicePresence {
+                member_id: MEMBER,
+                previous,
+                current,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        let present = || actor.attendance.lock().unwrap().open.contains(&MEMBER);
+        assert_eq!(present(), previous.is_some(), "the write did not fail");
+        actor.inbox.send(ActorCommand::Reconcile).unwrap();
+        while present() != current.is_some() {
+            assert!(
+                failed.elapsed() <= Duration::from_secs(60),
+                "{previous:?} to {current:?} is still wrong after a minute"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    actor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_voice_write_stuck_after_a_rest_still_trips_the_watchdog() {
+    let http = Http::new(Trace::default());
+    http.move_errors
+        .lock()
+        .unwrap()
+        .push_back(RoomHttpError::RateLimited {
+            retry_after_ms: 600_000,
+            global: true,
+        });
+    let actor = RestedActor::start(http).await;
+    let stuck_before = global_series("two_bot_voice_watchdog_stucks_total");
+    actor.join_creator();
+    let refreshes = actor.gauge_refreshes_in(Duration::from_secs(121)).await;
+    assert!(
+        refreshes >= 2 * 4 * 120,
+        "actor and watchdog both refresh four times a second, saw {refreshes}"
+    );
+    assert!(global_series("two_bot_voice_watchdog_stucks_total") > stuck_before);
+    actor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_read_that_hangs_during_a_rest_wakes_the_watchdog() {
+    let actor = RestedActor::start(Http::new(Trace::default())).await;
+    *actor.creators_delay.lock().unwrap() = Some(Duration::from_secs(3_600));
+    tokio::time::sleep(Duration::from_millis(CREATORS_REFRESH_INTERVAL_MS + 30_000)).await;
+    let refreshes = actor.gauge_refreshes_in(Duration::from_secs(60)).await;
+    assert!(
+        refreshes >= 4 * 59,
+        "the watchdog refreshes four times a second while a read hangs, saw {refreshes}"
+    );
+    actor.task.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn halt_reprobe_clears_the_credential_latch_without_a_restart() {
     let (live, store, http, _) = fixture();
@@ -9844,4 +10122,123 @@ fn voice_claims_custom_id_matches_sink_shapes() {
     ] {
         assert!(!voice_claims_custom_id(unowned), "unowned: {unowned}");
     }
+}
+
+#[path = "gateway_tests/schedule.rs"]
+mod voice_schedule;
+
+#[tokio::test(start_paused = true)]
+async fn interruption_voice_access_while_five_rooms_open() {
+    use voice_schedule::Schedule;
+    let (live, store, mut http, trace) = fixture();
+    let create_time = Duration::from_millis(300);
+    http.join_delay = Some(create_time);
+    let mut worker = GuildRoomWorker::load(live.clone(), store, http)
+        .await
+        .unwrap();
+    let runtime = test_runtime(trace.clone());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let backpressure = ActorInboxBackpressure::default();
+    runtime.actors.lock().unwrap().insert(
+        GUILD,
+        GuildActor {
+            live,
+            tx,
+            backpressure: backpressure.clone(),
+        },
+    );
+    let mut joins = Schedule::new(MEMBER..MEMBER + 6);
+    joins.swap(1, 4);
+    joins.repeat(5);
+    let (burst, later) = joins.stop_after(5);
+    for &member in burst {
+        assert!(runtime.voice_frame(GUILD, member, Some(CREATOR), Some(false), "room".into()));
+    }
+    let handle = tokio::spawn(async move {
+        run_actor_with_limits(
+            &mut worker,
+            rx,
+            Duration::from_millis(250),
+            ActorLimits::default(),
+            &backpressure,
+        )
+        .await;
+        worker
+    });
+    // Before the first yield, the access request queues behind the joins but ahead of dispatch.
+    let expected_reply = "That voice channel isn't a temporary room I manage.";
+    let started = tokio::time::Instant::now();
+    let reply = runtime
+        .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
+        .await;
+    assert_eq!(
+        reply.as_deref(),
+        Some(expected_reply),
+        "unexpected room access reply before creation"
+    );
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // Once a create is in flight, only its remaining time may delay the reply.
+    let offset = Duration::from_millis(50);
+    tokio::time::sleep(offset).await;
+    let started = tokio::time::Instant::now();
+    let reply = runtime
+        .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
+        .await;
+    assert_eq!(
+        reply.as_deref(),
+        Some(expected_reply),
+        "unexpected room access reply during creation"
+    );
+    assert!(started.elapsed() <= create_time - offset);
+    for &member in later {
+        assert!(runtime.voice_frame(GUILD, member, Some(CREATOR), Some(false), "room".into()));
+    }
+    // Let all queued creates and moves finish while staying well below EMPTY_ROOM_GRACE.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    drop(runtime);
+    let worker = handle.await.unwrap();
+
+    let mut expected_members: Vec<u64> = burst.iter().chain(later).copied().collect();
+    expected_members.sort_unstable();
+    expected_members.dedup();
+    let mut rooms_by_member: Vec<(u64, u64)> = worker
+        .tracked()
+        .iter()
+        .map(|(&channel_id, room)| (room.owner_id, channel_id))
+        .collect();
+    rooms_by_member.sort_unstable();
+    let room_owners: Vec<u64> = rooms_by_member.iter().map(|&(owner, _)| owner).collect();
+    assert_eq!(
+        room_owners, expected_members,
+        "each joined member must get exactly one room, with no extra room for the repeated join"
+    );
+
+    let entries = trace.lock().unwrap();
+    let creates = entries.iter().filter(|entry| *entry == "create").count();
+    assert_eq!(
+        creates,
+        expected_members.len(),
+        "expected one create per joined member, trace: {entries:?}"
+    );
+    let mut moves: Vec<(u64, u64)> = entries
+        .iter()
+        .filter_map(|entry| {
+            let (member, channel) = entry.strip_prefix("move:")?.split_once(':')?;
+            Some((member.parse().ok()?, channel.parse().ok()?))
+        })
+        .collect();
+    moves.sort_unstable();
+    assert_eq!(
+        moves, rooms_by_member,
+        "each joined member must be moved once into their own room, trace: {entries:?}"
+    );
+    for &(_, channel_id) in &rooms_by_member {
+        let persist = format!("persist:{channel_id}");
+        assert!(
+            entries.contains(&persist),
+            "created room {channel_id} was not persisted, trace: {entries:?}"
+        );
+    }
+    assert_eq!(worker.queue.pending_counts(GUILD), (0, 0));
 }

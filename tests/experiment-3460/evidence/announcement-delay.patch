@@ -1,0 +1,12 @@
+diff --git a/tests/experiment-3460/fake_discord.py b/tests/experiment-3460/fake_discord.py
+index 4f62855..30c14e4 100644
+--- a/tests/experiment-3460/fake_discord.py
++++ b/tests/experiment-3460/fake_discord.py
+@@ -350,6 +350,7 @@ async def voice(reader, writer):
+             elif op == 5:
+                 for other, member in MEMBERS.items():
+                     if other != user:
++                        await asyncio.sleep(0.1)
+                         await member["link"].op(5, data | {"user_id": str(user)})
+         elif raw[0] == 26:
+             MEMBERS[user]["package"] = raw[1:]

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use tokio::time::Instant;
 
 use crate::ActionExecutor;
 
@@ -30,7 +31,14 @@ pub struct MemberAccess {
     owner: bool,
     permissions: u64,
     voice_eligible: bool,
+    guild_roles: HashSet<u64>,
     pub role_ids: Vec<String>,
+}
+
+/// The end of one group of reads: `secs` after now, plus any time spent
+/// waiting on the send lane from its first refusal.
+fn read_limit(lane_wait: Option<Duration>, secs: u64) -> Instant {
+    Instant::now() + lane_wait.unwrap_or_default() + Duration::from_secs(secs)
 }
 
 impl MemberAccess {
@@ -39,6 +47,14 @@ impl MemberAccess {
     #[must_use]
     pub fn permissions(&self) -> u64 {
         self.permissions
+    }
+
+    /// Whether the server still has this role.
+    #[must_use]
+    pub fn guild_has_role(&self, role_id: &str) -> bool {
+        role_id
+            .parse()
+            .is_ok_and(|role| self.guild_roles.contains(&role))
     }
 
     fn from_json(
@@ -79,6 +95,7 @@ impl MemberAccess {
                         .is_ok_and(|until| until <= OffsetDateTime::now_utc()),
                     _ => false,
                 },
+            guild_roles: role_permissions.into_keys().collect(),
             role_ids,
         })
     }
@@ -90,7 +107,18 @@ impl MemberAccess {
         guild_id: u64,
         user_id: u64,
     ) -> Result<Option<Self>, AccessUnavailable> {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        Self::load_by(executor, guild_id, user_id, None).await
+    }
+
+    /// [`Self::load`] that waits up to `lane_wait` for a busy send lane from
+    /// each read's first refusal.
+    pub async fn load_by(
+        executor: &ActionExecutor,
+        guild_id: u64,
+        user_id: u64,
+        lane_wait: Option<Duration>,
+    ) -> Result<Option<Self>, AccessUnavailable> {
+        tokio::time::timeout_at(read_limit(lane_wait, 10), async {
             let mut evidence = Vec::new();
             for path in [
                 format!("/guilds/{guild_id}"),
@@ -98,7 +126,7 @@ impl MemberAccess {
                 format!("/guilds/{guild_id}/members/{user_id}"),
             ] {
                 let Some(value) = executor
-                    .get_json_checked(&path)
+                    .get_json_checked_by(&path, lane_wait)
                     .await
                     .map_err(|_| AccessUnavailable)?
                 else {
@@ -176,10 +204,22 @@ impl MemberAccess {
         channel_id: &str,
         post: bool,
     ) -> Result<bool, AccessUnavailable> {
+        self.permits_by(executor, channel_id, post, None).await
+    }
+
+    /// [`Self::permits`] that waits up to `lane_wait` for a busy send lane
+    /// from the read's first refusal.
+    pub async fn permits_by(
+        &self,
+        executor: &ActionExecutor,
+        channel_id: &str,
+        post: bool,
+        lane_wait: Option<Duration>,
+    ) -> Result<bool, AccessUnavailable> {
         let Some(expected) = channel_id.parse::<u64>().ok().filter(|id| *id != 0) else {
             return Ok(false);
         };
-        let Some(channel) = Self::fetch_channel(executor, expected).await? else {
+        let Some(channel) = Self::fetch_channel(executor, expected, lane_wait).await? else {
             return Ok(false);
         };
         self.permits_channel(&channel, expected, post)
@@ -188,10 +228,11 @@ impl MemberAccess {
     async fn fetch_channel(
         executor: &ActionExecutor,
         expected: u64,
+        lane_wait: Option<Duration>,
     ) -> Result<Option<Value>, AccessUnavailable> {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            executor.get_json_checked(&format!("/channels/{expected}")),
+        tokio::time::timeout_at(
+            read_limit(lane_wait, 5),
+            executor.get_json_checked_by(&format!("/channels/{expected}"), lane_wait),
         )
         .await
         .map_err(|_| AccessUnavailable)?
@@ -208,7 +249,7 @@ impl MemberAccess {
         if !self.voice_eligible || !matches!(kind, 2 | 13) {
             return Ok(false);
         }
-        let Some(channel) = Self::fetch_channel(executor, channel_id).await? else {
+        let Some(channel) = Self::fetch_channel(executor, channel_id, None).await? else {
             return Ok(false);
         };
         Ok(channel["type"].as_u64() == Some(kind)

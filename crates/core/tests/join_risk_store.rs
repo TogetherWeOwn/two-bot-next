@@ -1,5 +1,5 @@
 //! Explicit Postgres acceptance; never uses DATABASE_URL or operational secrets.
-//! cargo test -p two-bot-core --features db --test join_risk_store --locked -- --ignored
+//! cargo test -p two-bot-core --features db --test join_risk_store --locked
 #![cfg(feature = "db")]
 
 use std::collections::BTreeSet;
@@ -184,7 +184,6 @@ async fn row(pool: &PgPool, id: &str) -> Result<StoredRow, sqlx::Error> {
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn event_id_is_claimed_exactly_once_under_concurrency() -> TestResult {
     let db = TestDb::new(&[MIGRATION]).await?;
     let guild = db.guild("once");
@@ -216,7 +215,6 @@ async fn event_id_is_claimed_exactly_once_under_concurrency() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn guild_join_counts_are_serialized_with_burst_scoring() -> TestResult {
     let db = TestDb::new(&[MIGRATION]).await?;
     let guild = db.guild("burst");
@@ -282,7 +280,6 @@ async fn guild_join_counts_are_serialized_with_burst_scoring() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn stale_window_rows_and_bulk_suppression_behave() -> TestResult {
     let db = TestDb::new(&[MIGRATION]).await?;
     let guild = db.guild("window");
@@ -374,7 +371,6 @@ async fn shape(pool: &PgPool, schema: &str) -> Result<Vec<String>, sqlx::Error> 
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn upgrading_from_legacy_0015_loses_nothing() -> TestResult {
     let legacy = TestDb::new(&[LEGACY_0015]).await?;
     sqlx::query(
@@ -439,4 +435,19 @@ async fn upgrading_from_legacy_0015_loses_nothing() -> TestResult {
         "legacy event IDs stay claimed"
     );
     legacy.finish().await
+}
+
+#[tokio::test]
+async fn the_first_representable_join_counts_until_the_strict_cutoff() -> TestResult {
+    let db = TestDb::new(&[MIGRATION]).await?;
+    let guild = db.guild("earliest");
+    let tuning = policy(&guild, None);
+    let earliest = -62_167_219_200_000_i64; // 0000-01-01T00:00:00.000Z
+    for (member, age, expected) in [("first", 0, 1), ("second", 1, 2), ("third", WINDOW_MS, 2)] {
+        let now = earliest + age;
+        let join = observation(&tuning, &guild, member, now, 0);
+        let (count, _) = persisted(&db.store(), join, now).await?;
+        assert_eq!(count, expected);
+    }
+    db.finish().await
 }

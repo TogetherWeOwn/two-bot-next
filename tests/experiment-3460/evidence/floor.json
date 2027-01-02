@@ -1,0 +1,18 @@
+{
+  "target": {
+    "compressed": 803360,
+    "unpacked": 1941350
+  },
+  "stripped_program": {
+    "bytes": 21767368,
+    "gzip -9": 9661377,
+    "zstd -19": 7757317,
+    "xz -9e": 7146204
+  },
+  "own_functions": {
+    "count": 11165,
+    "bytes": 7625179,
+    "text_section_bytes": 15447064,
+    "xz -9e": 2784928
+  }
+}

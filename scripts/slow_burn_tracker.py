@@ -41,6 +41,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from script_intake import (
+    METRICS_BODY_BYTES,
     decode_legacy_json,
     no_redirect_opener,
     read_with_overflow,
@@ -70,7 +71,6 @@ MARKER_RE = re.compile(r"<!-- slow-burn-tracker:last-update=([0-9]{1,19}) -->")
 # 401, never a 403).
 USER_AGENT = "two-bot-next-slow-burn-tracker/1.0"
 TIMEOUT_SECONDS = 6
-MAX_BODY_BYTES = 128 * 1024
 MAX_JSON_BYTES = 1024 * 1024
 
 
@@ -131,7 +131,7 @@ def scrape_metrics(origin, token):
         with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
             if response.status != 200:
                 raise TrackError(f"metrics scrape refused with status {response.status}")
-            body = read_with_overflow(response, MAX_BODY_BYTES)
+            body = read_with_overflow(response, METRICS_BODY_BYTES)
     except urllib.error.HTTPError as error:
         if error.code in (301, 302, 303, 307, 308):
             raise TrackError(
@@ -142,7 +142,7 @@ def scrape_metrics(origin, token):
         raise TrackError("metrics scrape failed: unreachable")
     except (TimeoutError, ConnectionError, OSError):
         raise TrackError("metrics scrape failed: unreachable")
-    if len(body) > MAX_BODY_BYTES:
+    if len(body) > METRICS_BODY_BYTES:
         raise TrackError("metrics scrape failed: body over cap")
     try:
         return body.decode("utf-8")

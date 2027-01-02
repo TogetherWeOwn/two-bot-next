@@ -5,26 +5,32 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use sqlx::PgPool;
+use tokio::time::Instant;
 use twilight_model::application::interaction::application_command::CommandOptionValue;
 use twilight_model::application::interaction::{Interaction, InteractionData};
 use twilight_model::channel::message::{component::ComponentType, MessageFlags};
 use twilight_model::gateway::event::Event;
+use twilight_model::util::Timestamp;
 use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
 use two_bot_core::onboarding::*;
 use two_bot_core::onboarding_store::*;
+use two_bot_core::router::replies::InteractionReply;
 use two_bot_core::settings::SettingsCache;
 use two_bot_core::{
     ComponentHandler, ComponentOutcome, HandlerId, InteractionRouter, RouterGates, SlashOutcome,
 };
+use two_bot_cutover::gateway_session::{queued_member, ClaimedGatewayJob, QueuedMember};
 use two_bot_cutover::settings::SettingsStore;
+use two_bot_discord::interactions::text_response;
 use two_bot_discord::onboarding_config::OnboardingConfig;
 use two_bot_discord::onboarding_messages::{
     defer_ephemeral, picker_components, picker_components_with_apply_id,
 };
 use two_bot_discord::onboarding_permissions::MemberAccess;
-use two_bot_discord::{route_interaction, ActionExecutor, RoutedInteraction};
+use two_bot_discord::repost::{self, FailedPost, OnboardingSendClaim};
+use two_bot_discord::{route_interaction, ActionExecutor, DiscordError, RoutedInteraction};
 
-use crate::gateway::GatewayPipeline;
+use crate::gateway::{DrainBegan, GatewayPipeline, DRAIN_SEND_MAX};
 
 #[path = "welcome_preview.rs"]
 mod welcome_preview;
@@ -43,6 +49,10 @@ pub(crate) fn is_start_control(interaction: &Interaction) -> bool {
         Some(START_BUTTON_ID | START_GAME_SELECT_ID | START_SESSION_SELECT_ID)
     )
 }
+
+/// The bot stops itself if it cannot tell who it is by then. A lookup about its servers can
+/// have the send lane first for six seconds, and this read takes up to five more.
+const IDENTITY: Duration = Duration::from_secs(15);
 
 const CONFIG_KEYS: &[&str] = &[
     "DISCORD_GUILD_ID",
@@ -66,6 +76,64 @@ const PREVIEW_UNAVAILABLE_REPLY: &str = "Preview — roles not changed. I couldn
 const PREVIEW_CATALOG_CHANGED_REPLY: &str = "Preview — roles not changed. One of those game roles is no longer available (the catalog changed). Nothing was changed. Please open /reopen games again and choose from the current menu.";
 const PREVIEW_DISALLOWED_REPLY: &str = "Preview — roles not changed. I can't apply one of those roles (missing Manage Roles permission or hierarchy). Nothing was changed. Please ask a server admin, then open /reopen games again.";
 
+/// How long one delivery, or the answer to a confirmed choice, waits for the token-wide
+/// send lane. A request without a clear outcome, such as an acknowledgement that timed
+/// out, holds it until its lease ends.
+const LANE_WAIT_MAX: Duration = Duration::from_secs(62);
+const _: () = assert!(
+    LANE_WAIT_MAX.as_millis()
+        > two_bot_core::send_admission::IN_FLIGHT_LEASE_MS.unsigned_abs() as u128
+);
+const LANE_RETRY: Duration = Duration::from_millis(50);
+
+/// How long one read or role change of a choice waits for the send lane from its first
+/// refusal. Outlasts an unanswered callback's 5 s wire timeout plus the 2.5 s unconfirmed
+/// reply wait while still giving up before a 60 s lease expires.
+const CHOICE_LANE_WAIT: Duration = Duration::from_secs(10);
+
+/// Picker funnel rows that may have committed before the reply reached Discord.
+#[derive(Debug)]
+pub(crate) struct CommittedPickerRows {
+    guild_id: String,
+    member_id: String,
+    occurred_at: String,
+}
+
+enum SendPermit {
+    /// Queued job was marked in `gateway_onboarding_jobs`; releasing it requires `NotPosted`.
+    Marked(OnboardingSendClaim),
+    /// Direct unqueued dispatch with no durable mark to release.
+    Unmarked,
+}
+
+/// Starts the wait clock on the first send-lane refusal instead of before reads.
+struct LaneWait {
+    budget: Duration,
+    deadline: Option<Instant>,
+}
+
+impl LaneWait {
+    fn up_to(budget: Duration) -> Self {
+        Self {
+            budget,
+            deadline: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.deadline = None;
+    }
+
+    fn may_retry(&mut self) -> bool {
+        if self.budget.is_zero() {
+            return false;
+        }
+        let now = Instant::now();
+        let deadline = *self.deadline.get_or_insert_with(|| now + self.budget);
+        now < deadline
+    }
+}
+
 /// Values own pre-pipeline state: cache updates/removals cannot erase the
 /// pending transition or joined-at used by the asynchronous feature worker.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -86,7 +154,8 @@ pub enum OnboardingJob {
         /// Who left, so the completed goodbye can release their prompt guard
         /// and a rejoin is welcomed again. `None` for payloads captured
         /// before the clearing path existed (serde leaves a missing `Option`
-        /// as `None`): the goodbye still posts, only the clearing is skipped.
+        /// as `None`): a queued one is not posted, because nobody can tell
+        /// whether that member was deleted since.
         member_id: Option<u64>,
     },
     #[serde(skip)]
@@ -125,11 +194,91 @@ pub enum RuntimeError {
     Role,
     Discord,
     Store,
+    /// The send lane refused the answer to a choice for as long as it may wait. Nothing
+    /// was sent, and a new start would meet the same lane.
+    LaneHeld,
+    /// The runner is ending, with too little time left to send a message.
+    DrainOver,
 }
 
 enum FreshRecipient {
-    Eligible { roles: Vec<String> },
+    Eligible {
+        roles: Vec<String>,
+        joined_at_ms: Option<i64>,
+    },
     Ineligible,
+}
+
+/// The queue row a job came from.
+struct QueueRow {
+    id: i64,
+    /// Start of the stay the message is for, if that stay was proven when the job
+    /// was queued: Discord gave the time, and the bot missed no member event since.
+    /// Earlier versions left it out of a welcome.
+    proven_join_ms: Option<i64>,
+    /// When the bot got the leave that a goodbye is for.
+    left_at_ms: Option<i64>,
+    drain_began: DrainBegan,
+}
+
+impl QueueRow {
+    fn new(job: &ClaimedGatewayJob, drain_began: DrainBegan) -> Self {
+        let payload: serde_json::Value = serde_json::from_str(&job.payload).unwrap_or_default();
+        let proven = |message| payload[message]["proven_join_ms"].as_i64();
+        Self {
+            id: job.id,
+            proven_join_ms: proven("Welcome").or_else(|| proven("Goodbye")),
+            left_at_ms: payload["Goodbye"]["left_at_ms"].as_i64(),
+            drain_began,
+        }
+    }
+
+    fn drain_over(&self) -> bool {
+        self.drain_began
+            .get()
+            .is_some_and(|began| began.elapsed() >= DRAIN_SEND_MAX)
+    }
+
+    /// The proven join, while it is on record and no deletion came after it. An
+    /// erasure and an opt-out remove the record, and a later stay replaces it. A
+    /// restore can bring it back, and then it takes the proof out of the job.
+    fn join_on_record(&self, member: &QueuedMember) -> Option<i64> {
+        self.proven_join_ms
+            .filter(|joined| member.stay_record().matches_proven(*joined))
+    }
+
+    /// A welcome needs a proven stay, and Discord has to say that the member is in
+    /// that stay now, with exactly the same join time (`live`). The bot may have yet
+    /// to hear of a leave and a rejoin, so a time close to it or none does not count.
+    fn is_for_the_current_stay(&self, live: Option<i64>, member: &QueuedMember) -> bool {
+        self.join_on_record(member)
+            .is_some_and(|joined| live == Some(joined))
+            && member.left_at_ms.is_none()
+            && !member.leaves_later
+    }
+
+    fn withheld(&self, reason: &str) {
+        tracing::warn!(
+            job_id = self.id,
+            reason,
+            "queued onboarding message not sent"
+        );
+    }
+}
+
+/// A goodbye names the member only if their stay was proven when they left, and
+/// that join and that leave are still on record. An erasure and an opt-out remove
+/// both, and a later stay replaces them. A member list proves nothing, because it
+/// does not say what happened to an earlier record.
+fn goodbye_stands(row: &QueueRow, member: &QueuedMember) -> bool {
+    row.join_on_record(member).is_some() && member.left_at_ms == row.left_at_ms
+}
+
+/// Whether the member may be in another stay than the one that began at `ended`.
+/// `live` is their member document, if Discord still finds them. It can lag behind
+/// the leave.
+fn may_be_back(ended: Option<i64>, live: Option<&serde_json::Value>) -> bool {
+    live.is_some_and(|body| joined_at(body).is_none_or(|began| Some(began) != ended))
 }
 
 /// Parse one strict member document. Missing `bot` or `pending` means false
@@ -177,10 +326,17 @@ fn fresh_recipient(
         current.push(id.to_owned());
     }
     if bot || pending {
-        Ok(FreshRecipient::Ineligible)
-    } else {
-        Ok(FreshRecipient::Eligible { roles: current })
+        return Ok(FreshRecipient::Ineligible);
     }
+    Ok(FreshRecipient::Eligible {
+        roles: current,
+        joined_at_ms: joined_at(body),
+    })
+}
+
+fn joined_at(member: &serde_json::Value) -> Option<i64> {
+    let at = Timestamp::parse(member.get("joined_at")?.as_str()?).ok()?;
+    Some(at.as_micros() / 1000)
 }
 
 pub struct OnboardingRuntime {
@@ -256,12 +412,11 @@ impl OnboardingRuntime {
                     .map(|value| ((*key).to_owned(), value))
             })
             .collect();
-        let identity =
-            tokio::time::timeout(Duration::from_secs(5), executor.get_json("/users/@me"))
-                .await
-                .map_err(|_| RuntimeError::Identity)?
-                .map_err(|_| RuntimeError::Identity)?
-                .ok_or(RuntimeError::Identity)?;
+        let identity = tokio::time::timeout(IDENTITY, executor.get_json("/users/@me"))
+            .await
+            .map_err(|_| RuntimeError::Identity)?
+            .map_err(|_| RuntimeError::Identity)?
+            .ok_or(RuntimeError::Identity)?;
         let bot_id = identity["id"]
             .as_str()
             .and_then(|id| id.parse().ok())
@@ -489,31 +644,73 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         received: tokio::time::Instant,
     ) -> bool {
-        // Include executor scheduling/HTTP in one receive-relative deadline,
-        // leaving margin below Discord's three-second limit. Never retry defer.
-        matches!(
-            tokio::time::timeout_at(
-                received + Duration::from_millis(2500),
-                self.executor.answer_interaction(
-                    interaction.id.get(),
-                    &interaction.token,
-                    &defer_ephemeral(),
-                ),
+        // Start an attempt only before the 2.5 s receipt cutoff, retrying only
+        // pre-wire lane refusals. Once sent, let the executor's moderation
+        // timeout finish it instead of cutting it off on the wire with the lane
+        // still held; never retry an attempt that may have reached Discord.
+        self.executor
+            .answer_interaction(
+                interaction.id.get(),
+                &interaction.token,
+                &defer_ephemeral(),
+                two_bot_discord::LanePolicy::InteractionCallbackSince(received),
             )
-            .await,
-            Ok(Ok(()))
-        )
+            .await
+            .is_ok()
+    }
+
+    /// For a choice that had to wait: the callback may start until `start_by`, and wait
+    /// for the send lane until then. Cutting it off after that would lose a choice that
+    /// Discord accepted, and close the lane until its lease ends.
+    pub async fn acknowledge_late(
+        &self,
+        interaction: &Interaction,
+        start_by: tokio::time::Instant,
+    ) -> bool {
+        self.executor
+            .answer_interaction(
+                interaction.id.get(),
+                &interaction.token,
+                &defer_ephemeral(),
+                two_bot_discord::LanePolicy::ReceiptUntil(start_by),
+            )
+            .await
+            .is_ok()
+    }
+
+    /// Tell a member that the bot did not use this choice.
+    pub async fn refuse(&self, interaction: &Interaction, received: tokio::time::Instant) {
+        let reply = text_response(InteractionReply {
+            content: "Too many choices at once, so I skipped this one. Wait a few seconds, then try again.".into(),
+            ephemeral: true,
+        });
+        let told = self
+            .executor
+            .answer_interaction(
+                interaction.id.get(),
+                &interaction.token,
+                &reply,
+                two_bot_discord::LanePolicy::InteractionCallbackSince(received),
+            )
+            .await
+            .is_ok();
+        tracing::warn!(
+            told,
+            "onboarding intake full; choice refused (one line a rush; see two_bot_gateway_choices_refused_total)"
+        );
     }
 
     pub async fn unconfirmed_interaction(
         &self,
         interaction: &Interaction,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         if owns_welcome_preview(interaction) {
+            let banner = self.preview_banner();
             return self
-                .preview_guidance(
+                .reply_unconfirmed(
                     interaction,
-                    "I couldn't confirm this preview. Please try again. No delivery was attempted.",
+                    &format!("{banner}\nI couldn't confirm this preview. Please try again. No delivery was attempted."),
+                    None,
                 )
                 .await;
         }
@@ -523,17 +720,64 @@ impl OnboardingRuntime {
                 if data.custom_id == GAME_PREVIEW_SELECT_ID
         ) {
             return self
-                .reply(
+                .reply_unconfirmed(
                     interaction,
                     "Preview — roles not changed. I couldn't confirm this preview. No roles were changed. Please open the menu and try again.",
+                    None,
                 )
                 .await;
         }
-        self.reply(
+        self.reply_unconfirmed(
             interaction,
             "I couldn't confirm this interaction. Your selection may already have been processed, so I won't apply it again. Please open the menu and try again.",
+            None,
         )
         .await
+    }
+
+    /// Tell a member whose choice was cut off by a lost connection that it was
+    /// not saved and they can choose again. Uses the unconfirmed edit path with
+    /// [`two_bot_discord::LanePolicy::Receipt`] so a callback that never landed
+    /// returns `Ok(false)` without retrying it, and a held send lane stops
+    /// waiting after the receipt budget. `dispatched` is marked once an
+    /// admitted attempt is about to leave on the wire so callers never drop an
+    /// in-flight request mid-wire.
+    pub async fn cut_off_interaction(
+        &self,
+        interaction: &Interaction,
+        may_have_changed: bool,
+        dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<bool, RuntimeError> {
+        if owns_welcome_preview(interaction) {
+            let banner = self.preview_banner();
+            return self
+                .reply_unconfirmed(
+                    interaction,
+                    &format!("{banner}\nI couldn't finish this preview because the connection changed. Please try again. No delivery was attempted."),
+                    Some(dispatched),
+                )
+                .await;
+        }
+        if matches!(
+            interaction.data.as_ref(),
+            Some(InteractionData::MessageComponent(data))
+                if data.custom_id == GAME_PREVIEW_SELECT_ID
+        ) {
+            return self
+                .reply_unconfirmed(
+                    interaction,
+                    "Preview — roles not changed. I couldn't finish this preview because the connection changed. No roles were changed. Please open the menu and try again.",
+                    Some(dispatched),
+                )
+                .await;
+        }
+        let content = if may_have_changed {
+            "I couldn't finish saving your choice because the connection changed. Some roles may already have changed, so please check them and choose again."
+        } else {
+            "I couldn't save your choice because the connection changed. Please choose again."
+        };
+        self.reply_unconfirmed(interaction, content, Some(dispatched))
+            .await
     }
 
     pub async fn handle_acknowledged(
@@ -541,15 +785,42 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         now_ms: i64,
     ) -> Result<(), RuntimeError> {
+        let mut committed = None;
+        self.handle_acknowledged_tracked(
+            interaction,
+            now_ms,
+            &mut committed,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+    }
+
+    pub(crate) async fn handle_acknowledged_tracked(
+        &self,
+        interaction: &Interaction,
+        now_ms: i64,
+        committed: &mut Option<CommittedPickerRows>,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        roles_touched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), RuntimeError> {
         let Some(interaction) = self.resolve_interaction(interaction) else {
             return Ok(());
         };
         let interaction = interaction.as_ref();
         if owns_welcome_preview(interaction) {
-            return self.welcome_preview(interaction, now_ms).await;
+            return self
+                .welcome_preview(interaction, now_ms, reply_dispatched)
+                .await;
         }
         if welcome_preview::is_preview_control(interaction) {
-            return self.reply(interaction, "This menu is a preview, not a delivery. No selection was applied. Use the newcomer menu for real selections.").await;
+            return self
+                .reply_recording(
+                    interaction,
+                    "This menu is a preview, not a delivery. No selection was applied. Use the newcomer menu for real selections.",
+                    reply_dispatched,
+                )
+                .await;
         }
         let occurred_at = two_bot_core::funnel::format_iso_millis(now_ms);
         let config = match self.config().await {
@@ -560,14 +831,64 @@ impl OnboardingRuntime {
                     "onboarding picker configuration unavailable after defer"
                 );
                 return self
-                    .reply(interaction, "I couldn't load the menu configuration. No selection was applied. Please open the menu and try again later.")
+                    .reply_recording(
+                        interaction,
+                        "I couldn't load the menu configuration. No selection was applied. Please open the menu and try again later.",
+                        reply_dispatched,
+                    )
                     .await;
             }
         };
-        self.interaction(&config, interaction, &occurred_at).await
+        self.interaction(
+            &config,
+            interaction,
+            &occurred_at,
+            committed,
+            reply_dispatched,
+            roles_touched,
+        )
+        .await
     }
 
+    pub(crate) async fn retract_committed_picker(&self, rows: CommittedPickerRows) {
+        if let Err(retract) = retract_picker_rows(
+            &self.pool,
+            &rows.guild_id,
+            &rows.member_id,
+            &rows.occurred_at,
+        )
+        .await
+        {
+            tracing::warn!(
+                ?retract,
+                "could not retract picker rows after an interrupted reply"
+            );
+        }
+    }
+
+    #[cfg(test)]
     pub async fn handle(&self, job: OnboardingJob, now_ms: i64) -> Result<(), RuntimeError> {
+        self.run(job, now_ms, None).await
+    }
+
+    /// Run one claimed queue job. Its row outlives an interruption, so it also
+    /// remembers whether a message may already be out.
+    pub async fn deliver(
+        &self,
+        job: OnboardingJob,
+        claimed: &ClaimedGatewayJob,
+        drain_began: DrainBegan,
+    ) -> Result<(), RuntimeError> {
+        let row = QueueRow::new(claimed, drain_began);
+        self.run(job, claimed.occurred_at_ms, Some(row)).await
+    }
+
+    async fn run(
+        &self,
+        job: OnboardingJob,
+        now_ms: i64,
+        row: Option<QueueRow>,
+    ) -> Result<(), RuntimeError> {
         if let OnboardingJob::Interaction(interaction) = job {
             let Some(interaction) = self.resolve_interaction(&interaction) else {
                 return Ok(());
@@ -578,7 +899,7 @@ impl OnboardingRuntime {
             {
                 self.handle_acknowledged(&interaction, now_ms).await
             } else {
-                self.unconfirmed_interaction(&interaction).await
+                self.unconfirmed_interaction(&interaction).await.map(|_| ())
             };
         }
         let config = self.config().await?;
@@ -598,8 +919,14 @@ impl OnboardingRuntime {
                 {
                     return Ok(());
                 }
-                self.welcome(&config, member_id, now_ms / 1000, &occurred_at)
-                    .await
+                self.welcome(
+                    &config,
+                    member_id,
+                    now_ms / 1000,
+                    &occurred_at,
+                    row.as_ref(),
+                )
+                .await
             }
             OnboardingJob::Goodbye {
                 guild_id,
@@ -624,7 +951,7 @@ impl OnboardingRuntime {
                     return Ok(());
                 }
                 let channel = self
-                    .first_postable(&config, &config.goodbye_channel_ids)
+                    .first_postable(&config, &config.goodbye_channel_ids, Some(LANE_WAIT_MAX))
                     .await?;
                 if let Some(GoodbyeEffect::Post {
                     channel_id,
@@ -637,15 +964,49 @@ impl OnboardingRuntime {
                     channel.as_deref(),
                     config.gates.dry_run,
                 ) {
-                    self.executor
-                        .post_channel_message(&channel_id, &content, &[], mentions)
-                        .await
-                        .map_err(|_| RuntimeError::Discord)?;
+                    let mut lane_wait = LaneWait::up_to(LANE_WAIT_MAX);
+                    loop {
+                        let live = match member_id {
+                            Some(id) => {
+                                self.member_document(guild_id, id, row.as_ref(), &mut lane_wait)
+                                    .await?
+                            }
+                            None => None,
+                        };
+                        let hold = hold_off_deletions(&self.pool)
+                            .await
+                            .map_err(|_| RuntimeError::Store)?;
+                        if !self
+                            .may_say_goodbye(row.as_ref(), member_id, live.as_ref())
+                            .await?
+                        {
+                            break;
+                        }
+                        let Some(permit) = self.may_send(row.as_ref()).await? else {
+                            break;
+                        };
+                        let sent = self
+                            .post_with_permit(&channel_id, &content, &[], mentions, permit)
+                            .await;
+                        drop(hold);
+                        let Err(failed) = sent else { break };
+                        self.after_failed_send(row.as_ref(), failed, &mut lane_wait)
+                            .await?;
+                    }
                 }
                 Ok(())
             }
             OnboardingJob::Interaction(interaction) => {
-                self.interaction(&config, &interaction, &occurred_at).await
+                let mut committed = None;
+                self.interaction(
+                    &config,
+                    &interaction,
+                    &occurred_at,
+                    &mut committed,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
+                .await
             }
         }
     }
@@ -654,20 +1015,22 @@ impl OnboardingRuntime {
         &self,
         config: &OnboardingConfig,
         channels: &[u64],
+        lane_wait: Option<Duration>,
     ) -> Result<Option<String>, RuntimeError> {
         if channels.is_empty() {
             return Ok(None);
         }
-        let Some(access) = MemberAccess::load(&self.executor, config.guild_id, self.bot_id)
-            .await
-            .map_err(|_| RuntimeError::Discord)?
+        let Some(access) =
+            MemberAccess::load_by(&self.executor, config.guild_id, self.bot_id, lane_wait)
+                .await
+                .map_err(|_| RuntimeError::Discord)?
         else {
             return Ok(None);
         };
         for channel in channels {
             let channel = channel.to_string();
             if access
-                .permits(&self.executor, &channel, true)
+                .permits_by(&self.executor, &channel, true, lane_wait)
                 .await
                 .map_err(|_| RuntimeError::Discord)?
             {
@@ -684,13 +1047,151 @@ impl OnboardingRuntime {
         &self,
         guild_id: u64,
         member_id: u64,
+        row: Option<&QueueRow>,
+        lane_wait: &mut LaneWait,
     ) -> Result<FreshRecipient, RuntimeError> {
+        self.member_document(guild_id, member_id, row, lane_wait)
+            .await?
+            .map_or(Ok(FreshRecipient::Ineligible), |body| {
+                fresh_recipient(member_id, &body)
+            })
+    }
+
+    /// What Discord says about a member now. `None` when they are not in the
+    /// server.
+    async fn member_document(
+        &self,
+        guild_id: u64,
+        member_id: u64,
+        row: Option<&QueueRow>,
+        lane_wait: &mut LaneWait,
+    ) -> Result<Option<serde_json::Value>, RuntimeError> {
         let path = format!("/guilds/{guild_id}/members/{member_id}");
-        match self.executor.get_json_strict(&path).await {
-            Ok(Some(body)) => fresh_recipient(member_id, &body),
-            Ok(None) => Ok(FreshRecipient::Ineligible),
-            Err(_) => Err(RuntimeError::Member),
+        loop {
+            match self
+                .executor
+                .get_json_strict(&path, two_bot_discord::LanePolicy::FailFast)
+                .await
+            {
+                Ok(body) => {
+                    lane_wait.reset();
+                    return Ok(body);
+                }
+                Err(error) if error.is_admission_blocked() && lane_wait.may_retry() => {
+                    if row.is_some_and(QueueRow::drain_over) {
+                        return Err(RuntimeError::DrainOver);
+                    }
+                    tokio::time::sleep(LANE_RETRY).await;
+                }
+                Err(_) => return Err(RuntimeError::Member),
+            }
         }
+    }
+
+    async fn may_say_goodbye(
+        &self,
+        row: Option<&QueueRow>,
+        member_id: Option<u64>,
+        live: Option<&serde_json::Value>,
+    ) -> Result<bool, RuntimeError> {
+        let Some(row) = row else { return Ok(true) };
+        let Some(member_id) = member_id else {
+            row.withheld("it does not say who left");
+            return Ok(false);
+        };
+        let member = self.queued_member(row, member_id).await?;
+        let reason = if !goodbye_stands(row, &member) {
+            "no proof of the stay that ended"
+        } else if may_be_back(row.proven_join_ms, live) {
+            "the member may be back"
+        } else {
+            return Ok(true);
+        };
+        row.withheld(reason);
+        Ok(false)
+    }
+
+    async fn queued_member(
+        &self,
+        row: &QueueRow,
+        member_id: u64,
+    ) -> Result<QueuedMember, RuntimeError> {
+        let (guild, member) = (self.guild_id.to_string(), member_id.to_string());
+        queued_member(&self.pool, row.id, &guild, &member)
+            .await
+            .map_err(|_| RuntimeError::Store)
+    }
+
+    /// Mark the queue row before its message leaves. `None` when the row was
+    /// deleted with its member. The caller holds off deletions, so the row
+    /// cannot go between this and the message.
+    async fn may_send(&self, row: Option<&QueueRow>) -> Result<Option<SendPermit>, RuntimeError> {
+        let Some(row) = row else {
+            return Ok(Some(SendPermit::Unmarked));
+        };
+        let Some(claim) = repost::mark_onboarding_send(&self.pool, row.id)
+            .await
+            .map_err(|_| RuntimeError::Store)?
+        else {
+            return Ok(None);
+        };
+        // Last, because the mark may have waited for the database.
+        if row.drain_over() {
+            repost::unmark_onboarding_send(&self.pool, row.id, claim.never_sent())
+                .await
+                .map_err(|_| RuntimeError::Store)?;
+            return Err(RuntimeError::DrainOver);
+        }
+        Ok(Some(SendPermit::Marked(claim)))
+    }
+
+    async fn post_with_permit(
+        &self,
+        channel_id: &str,
+        content: &str,
+        components: &[twilight_model::channel::message::Component],
+        policy: MentionPolicy,
+        permit: SendPermit,
+    ) -> Result<String, FailedPost> {
+        match permit {
+            SendPermit::Marked(claim) => {
+                self.executor
+                    .post_onboarding_message(channel_id, content, components, policy, claim)
+                    .await
+            }
+            SendPermit::Unmarked => self
+                .executor
+                .post_channel_message(channel_id, content, components, policy)
+                .await
+                .map_err(|error| FailedPost {
+                    error,
+                    not_posted: None,
+                }),
+        }
+    }
+
+    /// `Ok` once a busy lane may be tried again. The mark of [`Self::may_send`]
+    /// stays unless `repost` proved that Discord did not act on the message.
+    async fn after_failed_send(
+        &self,
+        row: Option<&QueueRow>,
+        failed: FailedPost,
+        lane_wait: &mut LaneWait,
+    ) -> Result<(), RuntimeError> {
+        let busy = failed.error.is_admission_blocked();
+        if let (Some(row), Some(not_posted)) = (row, failed.not_posted) {
+            repost::unmark_onboarding_send(&self.pool, row.id, not_posted)
+                .await
+                .map_err(|_| RuntimeError::Store)?;
+        }
+        if !busy || !lane_wait.may_retry() {
+            return Err(RuntimeError::Discord);
+        }
+        if row.is_some_and(QueueRow::drain_over) {
+            return Err(RuntimeError::DrainOver);
+        }
+        tokio::time::sleep(LANE_RETRY).await;
+        Ok(())
     }
 
     async fn welcome(
@@ -699,73 +1200,102 @@ impl OnboardingRuntime {
         member_id: u64,
         now_secs: i64,
         at: &str,
+        row: Option<&QueueRow>,
     ) -> Result<(), RuntimeError> {
         if welcome_delivery_disabled(config) {
             return Ok(());
         }
         let guild = config.guild_id.to_string();
         let member = member_id.to_string();
-        if has_onboarding_prompt(&self.pool, &guild, &member)
+        let joined_ms = row.and_then(|row| row.proven_join_ms);
+        // Discord's clock may be ahead of ours. The receipt belongs to this stay.
+        let joined_at = joined_ms.map(two_bot_core::funnel::format_iso_millis);
+        let at = joined_at.as_deref().map_or(at, |joined| joined.max(at));
+        if has_prompt_for_stay(&self.pool, &guild, &member, joined_ms)
             .await
             .map_err(|_| RuntimeError::Store)?
         {
             return Ok(());
         }
         let Some(channel) = self
-            .first_postable(config, welcome_channels(config))
+            .first_postable(config, welcome_channels(config), Some(LANE_WAIT_MAX))
             .await?
         else {
             return Ok(());
         };
-        let FreshRecipient::Eligible { roles } =
-            self.current_recipient(config.guild_id, member_id).await?
-        else {
-            return Ok(());
-        };
-        let WelcomeEffect::Post {
-            channel_id,
-            mut content,
-            mention_user_id,
-            picker,
-        } = adjudicate_welcome(
-            config.gates.mode,
-            member_id,
-            Some(&channel),
-            &channel,
-            now_secs,
-            SUNDAY_SQUAD,
-            config.gates.dry_run,
-        )
-        else {
-            return Ok(());
-        };
-        if config.gates.mode == OnboardingMode::Anchor {
-            content = replace_anchor_channel(&content, &channel);
-        }
-        let Some(guard) = begin_prompt(&self.pool, &guild, &member)
-            .await
-            .map_err(|_| RuntimeError::Store)?
-        else {
-            return Ok(());
-        };
-        let role_refs: Vec<_> = roles.iter().map(String::as_str).collect();
-        let components = picker_components(picker, &role_refs, &config.session_picks);
-        self.executor
-            .post_channel_message(
-                &channel_id,
-                &content,
-                &components,
-                MentionPolicy::Member(mention_user_id),
+        let mut lane_wait = LaneWait::up_to(LANE_WAIT_MAX);
+        loop {
+            let FreshRecipient::Eligible {
+                roles,
+                joined_at_ms,
+            } = self
+                .current_recipient(config.guild_id, member_id, row, &mut lane_wait)
+                .await?
+            else {
+                return Ok(());
+            };
+            let WelcomeEffect::Post {
+                channel_id,
+                mut content,
+                mention_user_id,
+                picker,
+            } = adjudicate_welcome(
+                config.gates.mode,
+                member_id,
+                Some(&channel),
+                &channel,
+                now_secs,
+                SUNDAY_SQUAD,
+                config.gates.dry_run,
             )
-            .await
-            .map_err(|_| RuntimeError::Discord)?;
-        if config.gates.mode == OnboardingMode::Anchor {
-            guard.record_anchor_sent(&channel_id, at).await
-        } else {
-            guard.record_sent(&channel_id, at).await
+            else {
+                return Ok(());
+            };
+            if config.gates.mode == OnboardingMode::Anchor {
+                content = replace_anchor_channel(&content, &channel);
+            }
+            let Some(guard) = begin_prompt_for_stay(&self.pool, &guild, &member, joined_ms)
+                .await
+                .map_err(|_| RuntimeError::Store)?
+            else {
+                return Ok(());
+            };
+            // The guard also holds off deletions, so what follows stays true until
+            // the message has its answer.
+            if let Some(row) = row {
+                let stored = self.queued_member(row, member_id).await?;
+                if !row.is_for_the_current_stay(joined_at_ms, &stored) {
+                    row.withheld("no proof that it is for the current stay");
+                    return Ok(());
+                }
+            }
+            let Some(permit) = self.may_send(row).await? else {
+                return Ok(());
+            };
+            let role_refs: Vec<_> = roles.iter().map(String::as_str).collect();
+            let components = picker_components(picker, &role_refs, &config.session_picks);
+            let sent = self
+                .post_with_permit(
+                    &channel_id,
+                    &content,
+                    &components,
+                    MentionPolicy::Member(mention_user_id),
+                    permit,
+                )
+                .await;
+            if let Err(failed) = sent {
+                drop(guard);
+                self.after_failed_send(row, failed, &mut lane_wait).await?;
+                continue;
+            }
+            return if config.gates.mode == OnboardingMode::Anchor {
+                guard.record_anchor_sent(&channel_id, at).await
+            } else {
+                guard.record_sent(&channel_id, at).await
+            }
+            .map(|_| ())
+            .map_err(|_| RuntimeError::Store);
         }
-        .map_err(|_| RuntimeError::Store)?;
-        Ok(())
     }
 
     async fn interaction(
@@ -773,9 +1303,14 @@ impl OnboardingRuntime {
         config: &OnboardingConfig,
         interaction: &Interaction,
         at: &str,
+        committed: &mut Option<CommittedPickerRows>,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        roles_touched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         if component_id(interaction) == Some(START_BUTTON_ID) {
-            return self.reopen_menu(config, interaction).await;
+            return self
+                .reopen_menu(config, interaction, reply_dispatched)
+                .await;
         }
         let router = InteractionRouter::new(RouterGates {
             configured_guild: Some(config.guild_id),
@@ -800,7 +1335,9 @@ impl OnboardingRuntime {
                 ..
             }
         ) {
-            return self.reopen_menu(config, interaction).await;
+            return self
+                .reopen_menu(config, interaction, reply_dispatched)
+                .await;
         }
         let RoutedInteraction::Component {
             custom_id,
@@ -810,7 +1347,11 @@ impl OnboardingRuntime {
         } = routed
         else {
             return self
-                .reply(interaction, "This menu is no longer enabled. No selection was applied. Please open the current menu and try again.")
+                .reply_recording(
+                    interaction,
+                    "This menu is no longer enabled. No selection was applied. Please open the current menu and try again.",
+                    reply_dispatched,
+                )
                 .await;
         };
         if !matches!(
@@ -832,16 +1373,45 @@ impl OnboardingRuntime {
         if custom_id == GAME_PREVIEW_SELECT_ID {
             let keys: Vec<_> = values.iter().map(String::as_str).collect();
             return self
-                .preview_game_selection(config, interaction, &keys, user.id.get())
+                .preview_game_selection(config, interaction, &keys, user.id.get(), reply_dispatched)
                 .await;
         }
         let keys: Vec<_> = values.iter().map(String::as_str).collect();
-        let result = tokio::time::timeout(
+        let processed = tokio::time::timeout(
             Duration::from_secs(20),
-            self.process_selection(config, interaction, handler, &keys, user.id.get(), at),
+            self.process_selection(
+                Selection {
+                    config,
+                    interaction,
+                    handler,
+                    keys: &keys,
+                    member_id: user.id.get(),
+                    at,
+                },
+                committed,
+                roles_touched,
+            ),
         )
         .await
         .unwrap_or(Err(RuntimeError::Discord));
+        // The answer may have to wait for the send lane, so it is not part of that limit.
+        let (result, answer_failed) = match processed {
+            Ok(selection) => match self
+                .reply_recording(
+                    interaction,
+                    &selection.reply,
+                    std::sync::Arc::clone(&reply_dispatched),
+                )
+                .await
+            {
+                Ok(()) => {
+                    *committed = None;
+                    (Ok(selection.finished), true)
+                }
+                Err(error) => (Err(error), true),
+            },
+            Err(error) => (Err(error), false),
+        };
         if let Err(error) = result {
             tracing::warn!(
                 ?error,
@@ -861,6 +1431,10 @@ impl OnboardingRuntime {
                     "could not retract picker rows after a failed reply"
                 );
             }
+            *committed = None;
+            if matches!(error, RuntimeError::LaneHeld) {
+                return Err(error);
+            }
             let content = if matches!(error, RuntimeError::Role) {
                 PICKER_ROLE_FAILURE_REPLY
             } else if handler == ComponentHandler::GamePicker {
@@ -868,7 +1442,24 @@ impl OnboardingRuntime {
             } else {
                 "I couldn't finish routing your session selection. Please open the menu and try again."
             };
-            return self.reply(interaction, content).await;
+            if answer_failed {
+                // The failed answer may hold the lane itself. It is a failure of its own,
+                // so do not wait for that.
+                return self
+                    .executor
+                    .recording_dispatch(reply_dispatched)
+                    .edit_interaction_response(
+                        interaction.application_id.get(),
+                        &interaction.token,
+                        content,
+                        two_bot_discord::LanePolicy::Receipt,
+                    )
+                    .await
+                    .map_err(|_| RuntimeError::Discord);
+            }
+            return self
+                .reply_recording(interaction, content, reply_dispatched)
+                .await;
         }
         if is_start_control(interaction) && matches!(result, Ok(true)) {
             two_bot_core::metrics::global().onboarding_start(true);
@@ -877,8 +1468,12 @@ impl OnboardingRuntime {
     }
 
     async fn start_member_roles(&self, member_id: u64) -> Result<Vec<String>, &'static str> {
-        match self.current_recipient(self.guild_id, member_id).await {
-            Ok(FreshRecipient::Eligible { roles }) => Ok(roles),
+        let mut lane_wait = LaneWait::up_to(CHOICE_LANE_WAIT);
+        match self
+            .current_recipient(self.guild_id, member_id, None, &mut lane_wait)
+            .await
+        {
+            Ok(FreshRecipient::Eligible { roles, .. }) => Ok(roles),
             Ok(FreshRecipient::Ineligible) => {
                 Err("Accept the server rules, then open onboarding again.")
             }
@@ -901,6 +1496,7 @@ impl OnboardingRuntime {
         &self,
         config: &OnboardingConfig,
         interaction: &Interaction,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         let Some(user) = interaction
             .member
@@ -924,9 +1520,10 @@ impl OnboardingRuntime {
         };
         let Some(kind) = kind else {
             return self
-                .reply(
+                .reply_recording(
                     interaction,
                     "I couldn't tell which picker to open. No selection was applied. Use /reopen again and choose `games` or `session`, then try again.",
+                    reply_dispatched,
                 )
                 .await;
         };
@@ -940,27 +1537,33 @@ impl OnboardingRuntime {
                 PickerKind::Session => "session",
             };
             return self
-                .reply(
+                .reply_recording(
                     interaction,
                     &format!(
                         "The {label} picker isn't enabled right now. No selection was applied. Please try again once it is enabled."
                     ),
+                    reply_dispatched,
                 )
                 .await;
         }
         let member_roles: Vec<String> = match (from_start, kind) {
             (true, _) => match self.start_member_roles(user.id.get()).await {
                 Ok(roles) => roles,
-                Err(content) => return self.reply(interaction, content).await,
+                Err(content) => {
+                    return self
+                        .reply_recording(interaction, content, reply_dispatched)
+                        .await;
+                }
             },
             (false, PickerKind::Games) => {
                 match MemberAccess::load(&self.executor, config.guild_id, user.id.get()).await {
                     Ok(Some(access)) => access.role_ids,
                     Ok(None) | Err(_) => {
                         return self
-                            .reply(
+                            .reply_recording(
                                 interaction,
                                 "I couldn't load your current roles. No selection was applied. Please open the menu and try again.",
+                                reply_dispatched,
                             )
                             .await;
                     }
@@ -987,7 +1590,7 @@ impl OnboardingRuntime {
                 "Here's your session picker — only you can see this menu. Choose what to do, then submit."
             }
         };
-        self.reply_with_menu(interaction, caption, &components)
+        self.reply_with_menu_recording(interaction, caption, &components, reply_dispatched)
             .await?;
         if from_start {
             two_bot_core::metrics::global().onboarding_start(false);
@@ -997,20 +1600,22 @@ impl OnboardingRuntime {
 
     async fn process_selection(
         &self,
-        config: &OnboardingConfig,
-        interaction: &Interaction,
-        handler: ComponentHandler,
-        keys: &[&str],
-        member_id: u64,
-        at: &str,
-    ) -> Result<bool, RuntimeError> {
+        selection: Selection<'_>,
+        committed: &mut Option<CommittedPickerRows>,
+        roles_touched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<ProcessedSelection, RuntimeError> {
+        let Selection {
+            config,
+            interaction,
+            handler,
+            keys,
+            member_id,
+            at,
+        } = selection;
         let guild = config.guild_id.to_string();
         let member = member_id.to_string();
         if handler == ComponentHandler::SessionPicker {
-            let access = MemberAccess::load(&self.executor, config.guild_id, member_id)
-                .await
-                .map_err(|_| RuntimeError::Member)?
-                .ok_or(RuntimeError::Member)?;
+            let access = self.choosing_member(member_id).await?;
             let channels: HashSet<_> = keys
                 .iter()
                 .filter_map(|key| session_pick_by_key(key, &config.session_picks))
@@ -1018,11 +1623,7 @@ impl OnboardingRuntime {
                 .collect();
             let mut visible = HashSet::new();
             for channel in channels {
-                if access
-                    .permits(&self.executor, channel, false)
-                    .await
-                    .map_err(|_| RuntimeError::Member)?
-                {
+                if self.choice_can_see(&access, channel).await? {
                     visible.insert(channel.to_owned());
                 }
             }
@@ -1033,7 +1634,7 @@ impl OnboardingRuntime {
             );
             if is_start_control(interaction) {
                 if let Err(content) = self.start_member_roles(member_id).await {
-                    return self.reply(interaction, content).await.map(|()| false);
+                    return Ok(ProcessedSelection::unfinished(content));
                 }
             }
             if outcome.record_routed {
@@ -1047,13 +1648,20 @@ impl OnboardingRuntime {
                 )
                 .await
                 .map_err(|_| RuntimeError::Store)?;
+                *committed = Some(CommittedPickerRows {
+                    guild_id: guild.clone(),
+                    member_id: member.clone(),
+                    occurred_at: at.to_owned(),
+                });
                 transaction
                     .commit()
                     .await
                     .map_err(|_| RuntimeError::Store)?;
             }
-            self.reply(interaction, &outcome.reply).await?;
-            return Ok(outcome.record_routed);
+            return Ok(ProcessedSelection {
+                reply: outcome.reply,
+                finished: outcome.record_routed,
+            });
         }
         let mut lock = self.pool.begin().await.map_err(|_| RuntimeError::Store)?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1061,24 +1669,40 @@ impl OnboardingRuntime {
             .execute(&mut *lock)
             .await
             .map_err(|_| RuntimeError::Store)?;
+        let mut gone: Vec<&GamePick> = Vec::new();
         let roles = if config.gates.dry_run {
             vec![]
         } else {
-            MemberAccess::load(&self.executor, config.guild_id, member_id)
-                .await
-                .map_err(|_| RuntimeError::Member)?
-                .ok_or(RuntimeError::Member)?
-                .role_ids
+            let access = self.choosing_member(member_id).await?;
+            gone.extend(keys.iter().filter_map(|key| pick_by_key(key)));
+            gone.retain(|pick| !access.guild_has_role(pick.role_id));
+            access.role_ids
         };
+        // A game whose role was deleted counts as unknown, like one that left the menu.
+        // Its role change can only fail, and that would end the whole choice.
+        let known = |key: &&str| !gone.iter().any(|pick| pick.key == *key);
+        let mut keys: Vec<&str> = keys
+            .iter()
+            .map(|key| Some(*key).filter(known).unwrap_or_default())
+            .collect();
+        let mut gone_note = String::new();
+        for pick in &gone {
+            tracing::warn!(
+                game = pick.key,
+                role = pick.role_id,
+                "the role of a game in the picker no longer exists"
+            );
+            gone_note += &format!("\n{} is no longer available.", pick.label);
+        }
         if is_start_control(interaction) {
             if let Err(content) = self.start_member_roles(member_id).await {
-                return self.reply(interaction, content).await.map(|()| false);
+                return Ok(ProcessedSelection::unfinished(content));
             }
         }
         let role_refs: Vec<_> = roles.iter().map(String::as_str).collect();
-        let Some(outcome) = adjudicate_game_select(
+        let Some(mut outcome) = adjudicate_game_select(
             config.gates.mode,
-            keys,
+            &keys,
             &role_refs,
             &|_| false,
             config.guild_id,
@@ -1086,6 +1710,7 @@ impl OnboardingRuntime {
         ) else {
             return Err(RuntimeError::Config);
         };
+        outcome.reply += &gone_note;
         let writes: Vec<(&str, bool)> = outcome
             .add_role_ids
             .iter()
@@ -1099,15 +1724,44 @@ impl OnboardingRuntime {
             .collect();
         let mut applied: Vec<(&str, bool)> = Vec::with_capacity(writes.len());
         for (index, (role, add)) in writes.iter().enumerate() {
-            if self
-                .executor
-                .set_member_role(&guild, &member, role, *add, "member selected games")
-                .await
-                .is_err()
-            {
+            roles_touched.store(true, std::sync::atomic::Ordering::Release);
+            if let Err(error) = self.set_chosen_role(&guild, &member, role, *add).await {
+                // Re-read membership and guild roles on 404 so a role deleted
+                // after the initial read is treated like one already gone, while
+                // Unknown Member, Unknown Guild, or a failed re-read stays fail-closed.
+                if is_not_found_role_error(&error)
+                    && self
+                        .choosing_member(member_id)
+                        .await
+                        .is_ok_and(|access| !access.guild_has_role(role))
+                {
+                    if let Some(pick) = pick_for_role(role) {
+                        if !gone.iter().any(|existing| existing.role_id == pick.role_id) {
+                            tracing::warn!(
+                                game = pick.key,
+                                role = pick.role_id,
+                                "the role of a game in the picker no longer exists"
+                            );
+                            let note = format!("\n{} is no longer available.", pick.label);
+                            gone_note += &note;
+                            outcome.reply += &note;
+                            gone.push(pick);
+                        }
+                        for key in &mut keys {
+                            if *key == pick.key {
+                                *key = "";
+                            }
+                        }
+                        if !keys.is_empty() && keys.iter().all(|key| pick_by_key(key).is_none()) {
+                            return Ok(ProcessedSelection::unfinished(format!(
+                                "{PICKER_STALE_REPLY}{gone_note}"
+                            )));
+                        }
+                        continue;
+                    }
+                }
                 return self
                     .game_partial_failure(
-                        interaction,
                         lock,
                         GameSelectionTarget {
                             guild: &guild,
@@ -1116,20 +1770,20 @@ impl OnboardingRuntime {
                         },
                         &applied,
                         &writes[index..],
+                        committed,
                     )
                     .await
-                    .map(|()| false);
+                    .map(|reply| ProcessedSelection::unfinished(reply + &gone_note));
             }
             applied.push((*role, *add));
         }
         if !outcome.record_selected {
-            self.reply(interaction, &outcome.reply).await?;
-            return Ok(keys.is_empty() && !config.gates.dry_run);
+            return Ok(ProcessedSelection {
+                reply: outcome.reply,
+                finished: keys.is_empty() && !config.gates.dry_run,
+            });
         }
-        let access = MemberAccess::load(&self.executor, config.guild_id, member_id)
-            .await
-            .map_err(|_| RuntimeError::Member)?
-            .ok_or(RuntimeError::Member)?;
+        let access = self.choosing_member(member_id).await?;
         let mut visible = HashSet::new();
         let channels: HashSet<_> = keys
             .iter()
@@ -1141,15 +1795,11 @@ impl OnboardingRuntime {
             })
             .collect();
         for channel in channels {
-            if access
-                .permits(&self.executor, channel, false)
-                .await
-                .map_err(|_| RuntimeError::Member)?
-            {
+            if self.choice_can_see(&access, channel).await? {
                 visible.insert(channel.to_owned());
             }
         }
-        let mut plan = plan_game_selection(keys, &|channel| visible.contains(channel));
+        let mut plan = plan_game_selection(&keys, &|channel| visible.contains(channel));
         let selected: Vec<_> = plan
             .destinations
             .iter()
@@ -1167,13 +1817,67 @@ impl OnboardingRuntime {
             .iter()
             .filter(|destination| destination.degraded)
             .count();
-        let reply = game_picker_reply(&plan, config.guild_id);
+        let reply = game_picker_reply(&plan, config.guild_id) + &gone_note;
         record_game_selection_in_transaction(&mut lock, &guild, &member, &selected, &plan, at)
             .await
             .map_err(|_| RuntimeError::Store)?;
+        *committed = Some(CommittedPickerRows {
+            guild_id: guild.clone(),
+            member_id: member.clone(),
+            occurred_at: at.to_owned(),
+        });
         lock.commit().await.map_err(|_| RuntimeError::Store)?;
-        self.reply(interaction, &reply).await?;
-        Ok(true)
+        Ok(ProcessedSelection {
+            reply,
+            finished: true,
+        })
+    }
+
+    async fn choosing_member(&self, member_id: u64) -> Result<MemberAccess, RuntimeError> {
+        MemberAccess::load_by(
+            &self.executor,
+            self.guild_id,
+            member_id,
+            Some(CHOICE_LANE_WAIT),
+        )
+        .await
+        .map_err(|_| RuntimeError::Member)?
+        .ok_or(RuntimeError::Member)
+    }
+
+    async fn choice_can_see(
+        &self,
+        access: &MemberAccess,
+        channel: &str,
+    ) -> Result<bool, RuntimeError> {
+        access
+            .permits_by(&self.executor, channel, false, Some(CHOICE_LANE_WAIT))
+            .await
+            .map_err(|_| RuntimeError::Member)
+    }
+
+    /// One role write. Only an attempt that the busy send lane refused is repeated: it
+    /// never reached Discord.
+    async fn set_chosen_role(
+        &self,
+        guild: &str,
+        member: &str,
+        role: &str,
+        add: bool,
+    ) -> Result<(), DiscordError> {
+        let mut lane_wait = LaneWait::up_to(CHOICE_LANE_WAIT);
+        loop {
+            match self
+                .executor
+                .set_member_role(guild, member, role, add, "member selected games")
+                .await
+            {
+                Err(error) if error.is_admission_blocked() && lane_wait.may_retry() => {
+                    tokio::time::sleep(LANE_RETRY).await;
+                }
+                written => return written,
+            }
+        }
     }
 
     /// Preview proposed game-role changes without applying them.
@@ -1192,9 +1896,12 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         keys: &[&str],
         member_id: u64,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         if keys.len() > GAME_PICKS.len() {
-            return self.reply(interaction, PREVIEW_TOO_MANY_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_TOO_MANY_REPLY, reply_dispatched)
+                .await;
         }
         let mut seen = HashSet::new();
         let mut proposed: Vec<&str> = Vec::with_capacity(keys.len());
@@ -1207,13 +1914,17 @@ impl OnboardingRuntime {
             .iter()
             .any(|key| !GAME_PICKS.iter().any(|pick| pick.key == *key))
         {
-            return self.reply(interaction, PREVIEW_UNKNOWN_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_UNKNOWN_REPLY, reply_dispatched)
+                .await;
         }
         let held: Vec<String> =
             match MemberAccess::load(&self.executor, config.guild_id, member_id).await {
                 Ok(Some(access)) => access.role_ids,
                 Ok(None) | Err(_) => {
-                    return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                    return self
+                        .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                        .await;
                 }
             };
         let held_refs: Vec<&str> = held.iter().map(String::as_str).collect();
@@ -1224,11 +1935,15 @@ impl OnboardingRuntime {
         {
             Ok(Some(value)) => value,
             Ok(None) | Err(_) => {
-                return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                return self
+                    .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                    .await;
             }
         };
         let Some(roles) = roles_value.as_array() else {
-            return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                .await;
         };
         let mut catalog: HashMap<&str, (bool, i64)> = HashMap::with_capacity(roles.len());
         for role in roles {
@@ -1237,7 +1952,9 @@ impl OnboardingRuntime {
                 role.get("managed").and_then(serde_json::Value::as_bool),
                 role.get("position").and_then(serde_json::Value::as_i64),
             ) else {
-                return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                return self
+                    .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                    .await;
             };
             catalog.insert(id, (managed, position));
         }
@@ -1254,7 +1971,9 @@ impl OnboardingRuntime {
             .iter()
             .any(|role| !catalog.contains_key(*role))
         {
-            return self.reply(interaction, PREVIEW_CATALOG_CHANGED_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_CATALOG_CHANGED_REPLY, reply_dispatched)
+                .await;
         }
         let Some(outcome) = adjudicate_game_select(
             config.gates.mode,
@@ -1265,9 +1984,10 @@ impl OnboardingRuntime {
             false,
         ) else {
             return self
-                .reply(
+                .reply_recording(
                     interaction,
                     "The games preview isn't enabled right now. No selection was applied. Please try again once it is enabled.",
+                    reply_dispatched,
                 )
                 .await;
         };
@@ -1300,11 +2020,15 @@ impl OnboardingRuntime {
         let bot = match MemberAccess::load(&self.executor, config.guild_id, self.bot_id).await {
             Ok(Some(access)) => access,
             Ok(None) | Err(_) => {
-                return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                return self
+                    .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                    .await;
             }
         };
         if bot.permissions() & (PREVIEW_MANAGE_ROLES | PREVIEW_ADMINISTRATOR) == 0 {
-            return self.reply(interaction, PREVIEW_DISALLOWED_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_DISALLOWED_REPLY, reply_dispatched)
+                .await;
         }
         let mut highest: Option<i64> = None;
         for role_id in &bot.role_ids {
@@ -1313,27 +2037,44 @@ impl OnboardingRuntime {
                     highest = Some(highest.map_or(*position, |high| high.max(*position)));
                 }
                 None => {
-                    return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+                    return self
+                        .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                        .await;
                 }
             }
         }
         let Some(highest) = highest else {
-            return self.reply(interaction, PREVIEW_UNAVAILABLE_REPLY).await;
+            return self
+                .reply_recording(interaction, PREVIEW_UNAVAILABLE_REPLY, reply_dispatched)
+                .await;
         };
         for role in additions.iter().chain(removals.iter()) {
             match catalog.get(*role) {
                 Some((managed, position)) => {
                     if *managed || *position >= highest {
-                        return self.reply(interaction, PREVIEW_DISALLOWED_REPLY).await;
+                        return self
+                            .reply_recording(
+                                interaction,
+                                PREVIEW_DISALLOWED_REPLY,
+                                reply_dispatched,
+                            )
+                            .await;
                     }
                 }
                 None => {
-                    return self.reply(interaction, PREVIEW_CATALOG_CHANGED_REPLY).await;
+                    return self
+                        .reply_recording(
+                            interaction,
+                            PREVIEW_CATALOG_CHANGED_REPLY,
+                            reply_dispatched,
+                        )
+                        .await;
                 }
             }
         }
         let output = render_game_preview(&additions, &removals, &unchanged);
-        self.reply(interaction, &output).await
+        self.reply_recording(interaction, &output, reply_dispatched)
+            .await
     }
 
     /// Finish a game-picker role loop that failed partway with some roles
@@ -1341,15 +2082,15 @@ impl OnboardingRuntime {
     /// (generic role reply, nothing recorded). Otherwise the applied grants
     /// are committed as the durable record of what flipped, and the failure
     /// reply names applied vs pending picks, so the member's retry — a fresh
-    /// whole-answer submission — converges to full success.
+    /// whole-answer submission — converges to full success. Returns that reply.
     async fn game_partial_failure(
         &self,
-        interaction: &Interaction,
         lock: sqlx::Transaction<'_, sqlx::Postgres>,
         target: GameSelectionTarget<'_>,
         applied: &[(&str, bool)],
         pending: &[(&str, bool)],
-    ) -> Result<(), RuntimeError> {
+        committed: &mut Option<CommittedPickerRows>,
+    ) -> Result<String, RuntimeError> {
         if applied.is_empty() {
             return Err(RuntimeError::Role);
         }
@@ -1369,6 +2110,13 @@ impl OnboardingRuntime {
         )
         .await
         .map_err(|_| RuntimeError::Store)?;
+        if !applied_keys.is_empty() {
+            *committed = Some(CommittedPickerRows {
+                guild_id: target.guild.to_owned(),
+                member_id: target.member.to_owned(),
+                occurred_at: target.at.to_owned(),
+            });
+        }
         lock.commit().await.map_err(|_| RuntimeError::Store)?;
         let labels = |writes: &[(&str, bool)]| {
             writes
@@ -1376,46 +2124,109 @@ impl OnboardingRuntime {
                 .map(|(role, add)| partial_failure_label(role, *add))
                 .collect::<Vec<_>>()
         };
-        self.reply(
-            interaction,
-            &game_partial_failure_reply(&labels(applied), &labels(pending)),
-        )
-        .await
+        Ok(game_partial_failure_reply(
+            &labels(applied),
+            &labels(pending),
+        ))
     }
 
-    async fn reply(&self, interaction: &Interaction, content: &str) -> Result<(), RuntimeError> {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            self.executor.edit_interaction_response_with_blocked_retry(
+    async fn reply_recording(
+        &self,
+        interaction: &Interaction,
+        content: &str,
+        dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), RuntimeError> {
+        self.executor
+            .recording_dispatch(dispatched)
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 content,
-            ),
-        )
-        .await
-        .map_err(|_| RuntimeError::Discord)?
-        .map_err(|_| RuntimeError::Discord)
+                two_bot_discord::LanePolicy::ReceiptUntil(Instant::now() + LANE_WAIT_MAX),
+            )
+            .await
+            .map_err(answer_error)
     }
 
-    async fn reply_with_menu(
+    /// Edit an interaction response without a confirmed acknowledgement. `false` if Discord
+    /// never took it, so that no reply can reach the member. It does not wait out a held
+    /// lane: most often the acknowledgement itself holds it.
+    async fn reply_unconfirmed(
+        &self,
+        interaction: &Interaction,
+        content: &str,
+        dispatched: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<bool, RuntimeError> {
+        let executor = match dispatched {
+            Some(flag) => self.executor.recording_dispatch(flag),
+            None => self.executor.clone(),
+        };
+        executor
+            .edit_unconfirmed_interaction_response(
+                interaction.application_id.get(),
+                &interaction.token,
+                content,
+                two_bot_discord::LanePolicy::Receipt,
+            )
+            .await
+            .map_err(answer_error)
+    }
+
+    async fn reply_with_menu_recording(
         &self,
         interaction: &Interaction,
         content: &str,
         components: &[twilight_model::channel::message::Component],
+        dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            self.executor
-                .edit_interaction_response_with_components_and_blocked_retry(
-                    interaction.application_id.get(),
-                    &interaction.token,
-                    content,
-                    components,
-                ),
-        )
-        .await
-        .map_err(|_| RuntimeError::Discord)?
-        .map_err(|_| RuntimeError::Discord)
+        self.executor
+            .recording_dispatch(dispatched)
+            .edit_interaction_response_with_components(
+                interaction.application_id.get(),
+                &interaction.token,
+                content,
+                components,
+                two_bot_discord::LanePolicy::ReceiptUntil(Instant::now() + LANE_WAIT_MAX),
+            )
+            .await
+            .map_err(answer_error)
+    }
+}
+
+fn is_not_found_role_error(error: &DiscordError) -> bool {
+    matches!(error, DiscordError::Rejected(detail) if detail == "Discord refused the request with 404")
+}
+
+fn answer_error(error: DiscordError) -> RuntimeError {
+    if error.is_admission_blocked() {
+        RuntimeError::LaneHeld
+    } else {
+        RuntimeError::Discord
+    }
+}
+
+struct Selection<'a> {
+    config: &'a OnboardingConfig,
+    interaction: &'a Interaction,
+    handler: ComponentHandler,
+    keys: &'a [&'a str],
+    member_id: u64,
+    at: &'a str,
+}
+
+/// A selection that is processed, but not answered yet.
+struct ProcessedSelection {
+    reply: String,
+    /// It did what the member asked for, so it counts as a completed start.
+    finished: bool,
+}
+
+impl ProcessedSelection {
+    fn unfinished(reply: impl Into<String>) -> Self {
+        Self {
+            reply: reply.into(),
+            finished: false,
+        }
     }
 }
 
@@ -1548,6 +2359,105 @@ mod tests {
             replace_anchor_channel(&content, SUNDAY_SQUAD.channel_id),
             content
         );
+    }
+
+    /// The proven stay began at 1000.
+    #[test]
+    fn welcome_needs_the_proven_stay_on_record_and_at_discord() {
+        let known = QueuedMember {
+            joined_at_ms: Some(1000),
+            ..Default::default()
+        };
+        let no_record = QueuedMember::default();
+        let left = QueuedMember {
+            left_at_ms: Some(5000),
+            ..known
+        };
+        let leaving = QueuedMember {
+            leaves_later: true,
+            ..known
+        };
+        let deleted_at = |at| QueuedMember {
+            deleted_at_ms: Some(at),
+            ..known
+        };
+        let seen = Some(1000);
+        for (case, proven, live, member, sends) in [
+            ("the same join", seen, seen, known, true),
+            ("not proven", None, seen, known, false),
+            ("a millisecond later", seen, Some(1001), known, false),
+            ("a millisecond earlier", seen, Some(999), known, false),
+            ("no time", seen, None, known, false),
+            ("no time and no record", None, None, no_record, false),
+            ("no record", seen, seen, no_record, false),
+            ("another stay", Some(9000), Some(9000), known, false),
+            ("left", seen, seen, left, false),
+            ("leaves later", seen, seen, leaving, false),
+            ("deleted before", seen, seen, deleted_at(999), true),
+            ("deleted as they join", seen, seen, deleted_at(1000), false),
+            ("deleted after", seen, seen, deleted_at(1001), false),
+        ] {
+            let row = QueueRow {
+                id: 1,
+                proven_join_ms: proven,
+                left_at_ms: None,
+                drain_began: DrainBegan::default(),
+            };
+            assert_eq!(row.is_for_the_current_stay(live, &member), sends, "{case}");
+        }
+    }
+
+    /// The proven stay began at 1000 and ended at 5000.
+    #[test]
+    fn goodbye_needs_the_proven_stay_on_record() {
+        let row = |proven_join_ms| QueueRow {
+            id: 1,
+            proven_join_ms,
+            left_at_ms: Some(5000),
+            drain_began: DrainBegan::default(),
+        };
+        let record = QueuedMember {
+            joined_at_ms: Some(1000),
+            left_at_ms: Some(5000),
+            ..Default::default()
+        };
+        let deleted_at = |at| QueuedMember {
+            deleted_at_ms: Some(at),
+            ..record
+        };
+        for (case, proven, member, stands) in [
+            ("proven", Some(1000), record, true),
+            ("not proven", None, record, false),
+            ("another join is proven", Some(1001), record, false),
+            ("no record", Some(1000), QueuedMember::default(), false),
+            ("deleted before", Some(1000), deleted_at(999), true),
+            ("deleted as they join", Some(1000), deleted_at(1000), false),
+            ("deleted after", Some(1000), deleted_at(1001), false),
+        ] {
+            assert_eq!(goodbye_stands(&row(proven), &member), stands, "{case}");
+        }
+        for left_at_ms in [None, Some(5001)] {
+            let member = QueuedMember {
+                left_at_ms,
+                ..record
+            };
+            assert!(!goodbye_stands(&row(Some(1000)), &member), "{left_at_ms:?}");
+        }
+    }
+
+    #[test]
+    fn member_whom_discord_still_finds_may_be_back() {
+        let since = |at| serde_json::json!({ "joined_at": at });
+        let ended = Some(1_790_780_400_000);
+        for (live, back) in [
+            (None, false),
+            (Some(since(Some("2026-09-30T15:00:00.000000+00:00"))), false),
+            (Some(since(Some("2026-09-30T15:00:00.400000+00:00"))), true),
+            (Some(since(Some("2026-09-30T16:00:00.000000+00:00"))), true),
+            (Some(since(None)), true),
+        ] {
+            assert_eq!(may_be_back(ended, live.as_ref()), back, "{live:?}");
+        }
     }
 
     /// Goodbye payloads captured before the clearing path existed carry no

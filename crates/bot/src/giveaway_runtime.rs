@@ -44,7 +44,7 @@ impl GiveawayRuntime {
     }
 
     /// One due-scan tick: claim every due giveaway and draw under the claim,
-    /// then re-announce every drawn-but-unannounced row from its stored draw.
+    /// then continue every announcement that is still owed from its stored draw.
     pub(crate) async fn tick_draw(&self, guild: &str) -> Result<(), ErrorClass> {
         self.inner.tick(guild).await.map(|_| ()).map_err(job_class)
     }
@@ -88,7 +88,7 @@ pub(crate) fn register(
 /// The due-scan draw job on the shared supervisor: 15 s cadence (missed ticks
 /// Skip, supervisor-wide), a 300 s timeout covering member re-validation, and
 /// the same automations gate as the countdown job. Draws commit under an
-/// expiring claim lease; announcements retry until marked.
+/// expiring claim lease; announcements retry until marked or held for staff.
 pub(crate) fn register_draw(
     context: std::sync::Arc<crate::website_jobs::Context>,
     activation: &crate::activation::BootActivation,

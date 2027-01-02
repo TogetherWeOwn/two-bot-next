@@ -28,6 +28,46 @@ async fn process_database_count(pool: &sqlx::PgPool, prefix: &str) -> i64 {
         .unwrap()
 }
 
+/// A copy has what was stored before it. What is stored later stays where it is.
+async fn a_copy_starts_equal_and_is_separate(mut db: TestDatabase) {
+    sqlx::query("INSERT INTO fixture_rows VALUES (1, 'both')")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let copy = db.copy().await.unwrap();
+    assert_ne!(copy.name(), db.name());
+    for (pool, row) in [(db.pool(), "only here"), (copy.pool(), "only there")] {
+        sqlx::query("INSERT INTO fixture_rows VALUES (2, $1)")
+            .bind(row)
+            .execute(pool)
+            .await
+            .unwrap();
+        let rows: Vec<String> = sqlx::query_scalar("SELECT value FROM fixture_rows ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, ["both", row]);
+        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(timeout, "5s");
+    }
+    let name = copy.name().to_owned();
+    copy.close().await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_database WHERE datname = $1")
+        .bind(name)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    // An independent pool would keep its connections to the database.
+    let peer = db.independent_pool().await.unwrap();
+    assert!(db.copy().await.is_err());
+    db.close().await.unwrap();
+    assert!(peer.is_closed());
+}
+
 async fn concurrently_allocated_schemas_are_isolated(db: &TestDatabase) {
     let mut connection = db.pool().acquire().await.unwrap();
     let (a, b) = tokio::join!(
@@ -75,6 +115,8 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
     let a = a.unwrap();
     let b = b.unwrap();
     assert_ne!(a.name(), b.name());
+    let db = TestDatabase::create(&url, &migrations).await.unwrap();
+    a_copy_starts_equal_and_is_separate(db).await;
     concurrently_allocated_schemas_are_isolated(&a).await;
     let (migration_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM _sqlx_migrations")
         .fetch_one(a.pool())
@@ -249,4 +291,27 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
         .close()
         .await
         .unwrap();
+}
+
+#[test]
+fn a_fixture_that_is_never_closed_still_removes_its_database() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        return;
+    };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let migrations = sqlx::migrate!("./tests/migrations");
+    let dropped = runtime().block_on(async {
+        let db = TestDatabase::create(&url, &migrations).await.unwrap();
+        db.name().to_owned()
+    });
+    runtime().block_on(async {
+        let witness = TestDatabase::create(&url, &migrations).await.unwrap();
+        assert_eq!(process_database_count(witness.pool(), &dropped).await, 0);
+        witness.close().await.unwrap();
+    });
 }

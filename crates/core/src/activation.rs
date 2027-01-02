@@ -20,13 +20,10 @@ pub enum LiveCapability {
     /// Added with the tickets lifecycle slice; live denial is the default
     /// until the cleared allowlist below is reviewed and widened.
     Tickets,
-    /// Added with the rank-ladder self-heal; live denial is the default
-    /// until the cleared allowlist below is reviewed and widened.
-    RankHeal,
 }
 
 impl LiveCapability {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::SelfRoles,
         Self::Announcements,
         Self::LfgPilot,
@@ -35,7 +32,6 @@ impl LiveCapability {
         Self::Moderation,
         Self::ModPreflight,
         Self::Tickets,
-        Self::RankHeal,
     ];
 
     #[must_use]
@@ -49,7 +45,6 @@ impl LiveCapability {
             Self::Moderation => "moderation",
             Self::ModPreflight => "mod_preflight",
             Self::Tickets => "tickets",
-            Self::RankHeal => "rank_heal",
         }
     }
 }

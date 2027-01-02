@@ -14,6 +14,9 @@
 -- with CREATE OR REPLACE by `two_bot_core::website_store::apply_web_contract`.
 -- Applying it twice is a no-op.
 --
+-- No deploy runs this file on an existing database. An edited view reaches
+-- production only through a migration that replaces it, as 0515 does.
+--
 -- That also gives us a free guard rail. CREATE OR REPLACE VIEW can append a
 -- column but cannot rename, reorder, remove or retype one. So a change that
 -- would silently break the website FAILS here, loudly, at deploy time - and a
@@ -127,7 +130,7 @@ LEFT JOIN LATERAL (
 ) c ON TRUE;
 
 -- ---------------------------------------------------------------------------
--- rank_counts - one row per rank, always all five, in ladder order
+-- rank_counts - always two rows, Prospect then Member
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE VIEW web_v1.rank_counts AS
 SELECT
@@ -146,6 +149,8 @@ LEFT JOIN LATERAL (
   ORDER BY r.snapshot_at DESC
   LIMIT 1
 ) s ON TRUE
+-- Rows of ranks that left the ladder stay in storage but are never published.
+WHERE l.rank_key IN ('prospect', 'member')
 ORDER BY l.rank_order;
 
 -- ---------------------------------------------------------------------------
@@ -157,7 +162,8 @@ ORDER BY l.rank_order;
 -- until the rank collector matches the rung to a guild role; a NULL is an
 -- unmatched rung, never a missing one.
 CREATE OR REPLACE VIEW web_v1.rank_ladder AS
-SELECT rank_key, role_id FROM rank_ladder;
+SELECT rank_key, role_id FROM rank_ladder
+WHERE rank_key IN ('prospect', 'member');
 
 -- ---------------------------------------------------------------------------
 -- members - one row per human member, for profile pages
@@ -182,7 +188,8 @@ SELECT
                 - (m.joined_at AT TIME ZONE 'UTC')::date
             )
        END AS tenure_days,
-  mr.rank_key,
+  CASE WHEN mr.rank_key IN ('prospect', 'member')
+       THEN mr.rank_key END AS rank_key,
   (m.left_at IS NULL) AS is_current_member
 FROM members m
 LEFT JOIN member_ranks mr
@@ -384,8 +391,20 @@ WHERE NOT m.is_bot
                   WHERE e.guild_id = m.guild_id AND e.member_id = m.member_id)
   AND NOT EXISTS (SELECT 1 FROM privacy_opt_outs p
                   WHERE p.guild_id = m.guild_id AND p.member_id = m.member_id)
-  AND NOT EXISTS (SELECT 1 FROM member_leaderboard_opt_outs p
-                  WHERE p.guild_id = m.guild_id AND p.member_id = m.member_id);
+  -- The website applies its own hides to live data and still shows members
+  -- their own progress. Read through JSON because the release replay installs
+  -- this view before migration 0511 adds the column.
+  AND NOT EXISTS (SELECT 1 FROM leaderboard_hides p
+                  WHERE p.guild_id = m.guild_id AND p.member_id = m.member_id
+                    AND to_jsonb(p) ->> 'source' IS DISTINCT FROM 'web')
+  -- As both boards, only once staff confirmed every hide for this guild and no
+  -- purge here deleted them (migration 0516). A purge before 0516 left no trace,
+  -- so nothing short of that confirmation can show this guild's hides are whole.
+  AND EXISTS (SELECT 1 FROM web_contract_meta known
+              WHERE known.singleton
+                AND to_jsonb(known) ->> 'support_hides_confirmed_at' IS NOT NULL
+                AND to_jsonb(known) ->> 'hides_guild_id' = m.guild_id
+                AND NOT ((to_jsonb(known) -> 'purged_guild_ids') ? m.guild_id));
 
 -- Visibility preferences are enforced by the profile projection before
 -- either seasonal or lifetime results can be assembled.
@@ -467,3 +486,51 @@ WHERE cm.singleton AND coalesce(settings.presence_enabled, true)
 
 UPDATE web_contract_meta SET contract_version = '1.3'
  WHERE singleton AND contract_version = '1.2';
+
+-- Leaderboard hides contract 1.4 (requires cutover migration 0511).
+-- Members the website must leave out of every board, count and lookup: saved
+-- Discord hides, hides set by staff, and analytics opt-outs.
+CREATE OR REPLACE VIEW web_v1.leaderboard_hidden_members
+WITH (security_barrier = true) AS
+SELECT h.member_id
+FROM web_v1.contract_meta cm
+JOIN leaderboard_hides h ON h.guild_id = cm.guild_id AND h.source <> 'web'
+UNION
+SELECT p.member_id
+FROM web_v1.contract_meta cm
+JOIN privacy_opt_outs p ON p.guild_id = cm.guild_id;
+
+-- Whether hides are known. The website withholds its boards until staff have
+-- confirmed that earlier support hides are recorded, for this guild, and for good
+-- once a guild purge deleted its hides (migration 0516). It compares the digest with
+-- its own saved choices and, on a match, vouches for that list to the bot.
+CREATE OR REPLACE VIEW web_v1.leaderboard_visibility
+WITH (security_barrier = true) AS
+SELECT cm.guild_id,
+       -- Read through JSON so this file still applies before migration 0516 adds
+       -- the columns. Until then nothing counts as confirmed.
+       COALESCE(meta.support_hides_confirmed_at IS NOT NULL
+                AND to_jsonb(meta) ->> 'hides_guild_id' = cm.guild_id
+                AND NOT ((to_jsonb(meta) -> 'purged_guild_ids') ? cm.guild_id), false)
+         AS support_hides_confirmed,
+       CASE WHEN to_jsonb(meta) ->> 'hides_guild_id' = cm.guild_id
+            THEN to_char(meta.web_hides_synced_at AT TIME ZONE 'UTC',
+                         'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS web_list,
+       (SELECT encode(sha256(convert_to(COALESCE(
+                   string_agg(h.member_id, ',' ORDER BY h.member_id COLLATE "C"), ''), 'UTF8')), 'hex')
+          FROM leaderboard_hides h
+         WHERE h.guild_id = cm.guild_id AND h.source = 'web') AS web_hides_digest
+FROM web_v1.contract_meta cm
+JOIN web_contract_meta meta ON meta.singleton;
+
+-- Monotonic hide revision fence (requires cutover migration 0521). Separate
+-- view so earlier migrations that replace leaderboard_visibility keep its
+-- four-column shape.
+CREATE OR REPLACE VIEW web_v1.leaderboard_hide_revision
+WITH (security_barrier = true) AS
+SELECT rev.revision AS hides_revision
+FROM leaderboard_hide_revision rev
+WHERE rev.singleton;
+
+UPDATE web_contract_meta SET contract_version = '1.4'
+ WHERE singleton AND contract_version = '1.3';

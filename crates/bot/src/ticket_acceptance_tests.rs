@@ -1,5 +1,5 @@
 //! Combined acceptance uses ONLY agent-testdb and the shared Discord double.
-//! Ignored locally without the test service; explicitly enabled in tickets CI.
+//! It needs the test service, which the CI `Test` job starts.
 use super::*;
 use crate::{
     command_runtime::CommandRuntime,
@@ -51,10 +51,13 @@ impl TestDb {
             .connect_with(options.options([("search_path", schema.clone())]))
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../cutover/migrations/0210_tickets.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(concat!(
+            include_str!("../../cutover/migrations/0210_tickets.sql"),
+            include_str!("../../cutover/migrations/0514_ticket_transcript_notice.sql")
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         Self {
             pool,
             admin,
@@ -256,7 +259,6 @@ async fn failed_shared_defer_never_mutates_or_creates_a_channel() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn partial_history_or_failed_insert_never_deletes_and_unsaved_close_recovers() {
     for failed_insert in [false, true] {
         let db = TestDb::new().await;
@@ -332,7 +334,6 @@ async fn partial_history_or_failed_insert_never_deletes_and_unsaved_close_recove
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn uncertain_create_survives_restart_and_uses_exact_topic_without_duplicate_create() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -395,7 +396,6 @@ async fn uncertain_create_survives_restart_and_uses_exact_topic_without_duplicat
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn safe_create_rejection_releases_reservation_but_failed_controls_cleanup_is_durable() {
     let db = TestDb::new().await;
     let mock = creation_receipt_mock(
@@ -431,7 +431,6 @@ async fn safe_create_rejection_releases_reservation_but_failed_controls_cleanup_
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn legacy_saved_close_and_member_erasure_preserve_guild_fences() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -474,7 +473,6 @@ async fn legacy_saved_close_and_member_erasure_preserve_guild_fences() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn missing_open_channel_requires_typed_absence_and_releases_the_reservation() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -523,7 +521,6 @@ async fn missing_open_channel_requires_typed_absence_and_releases_the_reservatio
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn missing_open_retirement_rechecks_guild_channel_state_and_saved_capture() {
     let db = TestDb::new().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;

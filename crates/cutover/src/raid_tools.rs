@@ -348,7 +348,7 @@ async fn target_state(
     protected: &HashSet<String>,
 ) -> Result<TargetState, String> {
     let get = |path: String| async move {
-        ex.get_json_strict(&path)
+        ex.get_json_strict(&path, two_bot_discord::LanePolicy::FailFast)
             .await
             .map_err(|_| "Discord safety read failed; stop and check authorized access".to_owned())
     };
@@ -473,7 +473,9 @@ pub async fn remove_accounts(
         let (outcome, status, attempts) = if run.mode == RemovalMode::DryRun {
             (RemovalOutcome::WouldKick, None, 0)
         } else {
-            let ex = executor.unwrap();
+            let Some(ex) = executor else {
+                return Err("execute requires an executor".into());
+            };
             let result = ex
                 .kick_paced_guarded(run.guild, id, run.reason, |attempt| async move {
                     match target_state(ex, run.guild, id, run.protected).await {

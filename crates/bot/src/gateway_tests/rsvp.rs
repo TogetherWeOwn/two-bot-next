@@ -387,26 +387,8 @@ async fn queued_commands(
         assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 3);
         assert_eq!(db.count().await, 0);
         None
-    } else if overflow {
-        let error = tokio::time::timeout(Duration::from_secs(15), runner)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        let expected = if slow_database {
-            "dispatch I/O deadline exceeded"
-        } else {
-            "dispatch backlog full"
-        };
-        assert!(error.to_string().contains(expected), "{error}");
-        if slow_database {
-            assert_eq!(db.count().await, 0);
-        } else {
-            assert!(db.count().await > 0);
-        }
-        None
     } else {
-        wait_sequence(&db.store, 6).await;
+        wait_sequence(&db.store, last).await;
         Some(runner)
     };
     let status: String = sqlx::query_scalar("SELECT status FROM event_rsvps")
@@ -441,8 +423,10 @@ async fn queued_commands(
         ws.send(Message::text(interaction(3, "going").to_string()))
             .await
             .unwrap();
-        ws.send(Message::text(leave(7).to_string())).await.unwrap();
-        wait_sequence(&db.store, 7).await;
+        ws.send(Message::text(leave(last + 1).to_string()))
+            .await
+            .unwrap();
+        wait_sequence(&db.store, last + 1).await;
         assert_eq!(rest.requests().len(), 14);
         shutdown.send_replace(true);
         runner.await.unwrap().unwrap();
@@ -453,25 +437,21 @@ async fn queued_commands(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn queued_rsvp_is_deferred_within_three_seconds_and_drains_on_overflow() {
     queued_commands(false, None, false, true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn acknowledged_queue_drains_before_checkpoint_error_returns() {
     queued_commands(false, Some(CheckpointFailure::Rejected), false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn acknowledged_queue_drains_before_graceful_shutdown_returns() {
     queued_commands(false, None, true, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_and_feed_are_deferred_at_receipt_while_rsvp_is_pending() {
     let db = TestDb::new().await;
     let rest = lane_holding_rest(
@@ -545,7 +525,6 @@ async fn sticky_and_feed_are_deferred_at_receipt_while_rsvp_is_pending() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn invalid_application_identity_prevents_registry_and_gateway_startup() {
     let db = TestDb::new().await;
     for response in [

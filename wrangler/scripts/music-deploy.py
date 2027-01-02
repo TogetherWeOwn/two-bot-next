@@ -8,21 +8,23 @@ local claim:
             (with --run, uploaded with that message; with --pool, serving that
             MUSIC_POOL_SIZE or the committed one)
   promote   one staging snapshot: staging serves SHA, uploaded by a successful
-            staging run of the workflow on main (the staging-first rule), and a
+            staging run of the workflow (the staging-first rule), and a
             committed production pool above zero needs that staging pool at
-            zero with positive exit evidence for every staging player (the
-            three Discord apps are shared)
+            zero with no staging player still running (the three Discord apps
+            are shared)
   drain     production serves SHA, uploaded by a first-attempt production or
-            drain run of the workflow on main, so drain never ships new code
+            drain run of the workflow, so drain never ships new code
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
             structured 404/10007 for two-music-production (never uploaded), and
             main commits production pool 0; with --production-holds N, production
             may be live but must serve (and main commit) a pool of at most N, so
-            staging arms only the identities above it
+            staging arms only the identities above it. Every token in
+            STAGING_APP_TOKENS (comma-separated: all that the run starts or seats)
+            must belong to its own Discord app, none of them production's
   deploy-followups  upload and verify the private Discord delivery Worker
   catalogue    compare intended, account and published search fingerprints
-  needed    deploy-music-auto: does production still lack a main commit's Music inputs
   forward   a release run: refuse a SHA older than production, or any after a drain
+  observability  verify a production Worker kept Logs, Traces and query redaction
 
 Run from wrangler/ with Cloudflare credentials in the environment.
 """
@@ -30,6 +32,7 @@ Run from wrangler/ with Cloudflare credentials in the environment.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import json
@@ -44,9 +47,11 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
+from typing import Protocol, cast
 
 CONFIG = "music.wrangler.toml"
 FOLLOWUPS_CONFIG = "music-followups.wrangler.toml"
@@ -56,27 +61,24 @@ RUN_MESSAGE = re.compile(r"music (staging|production|drain) run ([1-9][0-9]{0,19
 NAMESPACE_ID = re.compile(r"[0-9a-f]{32}")
 OBJECT_ID = re.compile(r"[0-9a-f]{64}")
 UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+DISCORD_ID = re.compile(r"[1-9][0-9]{16,19}")
 CATALOGUE_ROUTE = "/release/catalogue"
 MAX_CATALOGUE_IDS = 1_000_000
-RELEASE_INPUTS = (
-    "wrangler/src/music/", "wrangler/src/request-id.ts", "wrangler/src/worker-request-id.ts",
-    "wrangler/src/security-headers.ts", "wrangler/src/stream-read.ts", "wrangler/src/music-bridge.ts",
-    "wrangler/music.wrangler.toml", "wrangler/music-followups.wrangler.toml",
-    "wrangler/package.json", "wrangler/package-lock.json",
-    "crates/music-worker/", "crates/music-core/", "crates/music-nntune/", "crates/music-worker-dave/",
-    "crates/music-audio/", "crates/core/", "crates/voice-probe/",
-    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
-)
 PRODUCTION_TITLE = re.compile(r"music (release|production|drain) ([0-9a-f]{40})")
 # A staging player that never started has no VM to stop: its record reads inactive
 # with no start time and no location, and the staging rollout that follows every
 # qualification run leaves exactly that.
 INACTIVE_SETTLED = timedelta(minutes=10)
-REFUSED_EXIT_EVIDENCE = "a staging music player is active or lacks current exit evidence"
+# Every state Cloudflare documents for a container instance.
+INSTANCE_STATES = ("provisioning", "running", "failed", "stopping", "stopped", "unhealthy", "inactive", "unknown")
 
 
 class Refused(Exception):
     pass
+
+
+class NotFound(Refused):
+    """Cloudflare answered 404. For a player that is a missing record, so require_none_running has to decide."""
 
 
 class Settling(Refused):
@@ -115,7 +117,7 @@ def uploader(message: str, actions: set[str]) -> tuple[str, str]:
 
 
 def require_run(run: dict, action: str, run_id: str, sha: str, repo: str, current: bool = False) -> None:
-    """The uploading run: this workflow, from main, the named action on `sha`, finished.
+    """The uploading run: this workflow, from main or a production- tag, the named action on `sha`, finished.
 
     Staging qualification needs success. A production or drain upload passed
     every pre-upload gate, so a later failure or cancellation must not block a drain.
@@ -128,12 +130,13 @@ def require_run(run: dict, action: str, run_id: str, sha: str, repo: str, curren
         titles.add(f"music {action} {sha}")
     done = current or (run.get("status") == "completed" and run.get("conclusion") in finished)
     if (str(run.get("id")) != run_id or run.get("path", "").split("@")[0] != WORKFLOW
-            or run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main"
+            or run.get("event") != "workflow_dispatch"
+            or not re.fullmatch(r"main|production-.+", str(run.get("head_branch")))
             or (run.get("repository") or {}).get("full_name") != repo
             or (run.get("head_repository") or {}).get("full_name") != repo
             or run.get("display_title") not in titles
             or run.get("run_attempt") != 1 or not done):
-        raise Refused(f"run {run_id} attempt 1 is not a finished {action} deploy of {sha} from main")
+        raise Refused(f"run {run_id} attempt 1 is not a finished {action} deploy of {sha} from main or a production- tag")
 
 
 def live_pool(version: dict) -> int | None:
@@ -196,6 +199,61 @@ def _open(request: urllib.request.Request):
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(request, timeout=30)
 
 
+@contextlib.contextmanager
+def _response(request: urllib.request.Request):
+    """The answer to `request`, closed on leaving. An HTTPError is an open response too, and Python
+    can print the provider's text when it has to clean one up."""
+    try:
+        with _open(request) as response:
+            yield response
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise
+
+
+def whole_body(response) -> bytes:
+    """The body of a reply that says once where it ends and arrived up to there.
+
+    http.client is more lenient. It returns a body that is shorter than declared, or chunks without their ending."""
+    headers = response.headers
+    # It also ignores a header that follows a broken line or is folded into the header above it.
+    hidden = headers.defects or headers.get_payload() or re.search(r"[\r\n]", "".join(headers.values()))
+    lengths = headers.get_all("Content-Length", [])
+    codings = [coding.lower() for coding in headers.get_all("Transfer-Encoding", [])]
+    if hidden or codings != ([] if lengths else ["chunked"]):
+        raise IncompleteRead(b"")
+    if lengths:
+        body = response.read(65536)
+        if lengths != [str(len(body))]:
+            raise IncompleteRead(body)
+        return body
+    body = b""
+    while True:
+        # A chunk is its size in hex, a line end, that many bytes and a line end. The last one has size 0.
+        size = re.fullmatch(rb"([0-9a-fA-F]{1,5})\r\n", response.fp.readline(7))
+        part = response.fp.read(int(size[1], 16)) if size else b""
+        body += part
+        if not size or response.fp.read(2) != b"\r\n" or len(body) > 65536:
+            raise IncompleteRead(body)
+        if not part:
+            return body
+
+
+def unique(pairs: list[tuple[str, object]]) -> dict:
+    """A JSON object that names every key once. json.loads alone would keep only the last value of a repeated key."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def complete_json(response, status: int = 200) -> object:
+    """The JSON of a reply that proves something about production or a Discord app. Anything partial or ambiguous raises."""
+    if response.status != status:
+        raise ValueError("unexpected status")
+    return json.loads(whole_body(response), object_pairs_hook=unique)
+
+
 def catalogue_request(origin: str, key: bytes, after: int) -> urllib.request.Request:
     body = str(after).encode("ascii")
     stamp = int(time.time())
@@ -212,12 +270,6 @@ def catalogue_request(origin: str, key: bytes, after: int) -> urllib.request.Req
 
 
 def catalogue_receipt(raw: bytes) -> dict:
-    def unique(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate key")
-        return result
-
     try:
         evidence = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
         if len(raw) > 1024 or not isinstance(evidence, dict) or set(evidence) != {"account", "search"}:
@@ -256,7 +308,7 @@ def verify_catalogue(env: str, sha: str, repo: str) -> None:
     while time.monotonic() < deadline:
         try:
             request = catalogue_request(origin, signing_key, after)
-            with _open(request) as response:
+            with _response(request) as response:
                 if response.status == 200 and response.headers.get("x-music-version-id") == version_id:
                     raw = response.read(1025)
                     nonce = request.get_header("X-music-nonce")
@@ -307,21 +359,24 @@ def settings_request(name: str) -> urllib.request.Request:
 
 def cloudflare_evidence(path: str) -> dict:
     limit = 2 << 20
-    failure = "Cloudflare staging player readback is unavailable or malformed"
+    unavailable = "Cloudflare staging player readback is unavailable"
+    malformed = "Cloudflare staging player readback is malformed"
     try:
         with _open(cloudflare_request(path)) as response:
             body = response.read(limit + 1)
             if response.status != 200 or len(body) > limit:
-                raise Refused(failure)
+                raise Refused(malformed)
         evidence = json.loads(body)
     except urllib.error.HTTPError as error:
         error.close()
-        raise Refused(failure) from None
-    except (OSError, ValueError, RecursionError, HTTPException):
-        raise Refused(failure) from None
+        raise (NotFound if error.code == 404 else Refused)(f"{unavailable} (HTTP {error.code})") from None
+    except (OSError, HTTPException):
+        raise Refused(f"{unavailable} (no answer)") from None
+    except (ValueError, RecursionError):
+        raise Refused(malformed) from None
     # The Durable Object roster can omit errors or return null on success.
     if not isinstance(evidence, dict) or evidence.get("success") is not True or evidence.get("errors") not in (None, []):
-        raise Refused(failure)
+        raise Refused(malformed)
     return evidence
 
 
@@ -391,43 +446,45 @@ def evidence_time(value: object) -> datetime:
     raise Refused("Cloudflare staging player evidence has an invalid timestamp")
 
 
-def record_summary(row: object) -> str:
-    """The record fields behind a refusal, so the log says why without Cloudflare access."""
-    status = row.get("status") if isinstance(row, dict) else None
+def record_summary(row: dict) -> str:
+    """Why a record is refused. CI logs are public, so this never repeats a value Cloudflare sent."""
+    status = row.get("status")
     status = status if isinstance(status, dict) else {}
-    updated = status.get("updated_at")
+    state = status.get("state")
     try:
-        age = f"{(datetime.now(timezone.utc) - evidence_time(updated)).total_seconds():.0f}s"
+        age = f"{(datetime.now(timezone.utc) - evidence_time(status.get('updated_at'))).total_seconds():.0f}s ago"
     except Refused:
-        age = "unknown"
-    row = row if isinstance(row, dict) else {}
-    fields = {"state": status.get("state"), "started_at": row.get("started_at"), "location": row.get("location")}
-    return ", ".join(f"{name} {json.dumps(value)[:40]}" for name, value in fields.items()) + f", age {age}"
+        age = "at an unknown time"
+    return (f"state {state if state in INSTANCE_STATES else 'unrecognized'}, "
+            f"{'not started' if row.get('started_at') is None else 'started'}, "
+            f"{'not placed' if row.get('location') is None else 'placed'}, updated {age}")
 
 
 def terminal_record(row: object, actor: str, application: str) -> tuple[str, datetime]:
-    refusal = f"{REFUSED_EXIT_EVIDENCE} (player {actor}: {record_summary(row)})"
-    if isinstance(row, dict) and row.get("id") == actor and row.get("application_id") == application:
-        status = row.get("status")
-        state = status.get("state") if isinstance(status, dict) else None
-        if state in ("stopped", "inactive"):
-            updated = evidence_time(status.get("updated_at"))
-            started = row.get("started_at")
-            now = datetime.now(timezone.utc)
-            if updated <= now:
-                if state == "stopped" and (started is None or evidence_time(started) <= updated):
+    if not isinstance(row, dict) or row.get("id") != actor or row.get("application_id") != application:
+        raise Refused("Cloudflare's answer for a staging music player is not that player's record")
+    refusal = f"a staging music player is active or lacks current exit evidence ({record_summary(row)})"
+    status = row.get("status")
+    state = status.get("state") if isinstance(status, dict) else None
+    if state in ("stopped", "inactive"):
+        updated = evidence_time(status.get("updated_at"))
+        started = row.get("started_at")
+        now = datetime.now(timezone.utc)
+        if updated <= now:
+            if state == "stopped" and (started is None or evidence_time(started) <= updated):
+                return state, updated
+            if state == "inactive" and started is None and row.get("location") is None:
+                if now - updated > INACTIVE_SETTLED:
                     return state, updated
-                if state == "inactive" and started is None and row.get("location") is None:
-                    if now - updated > INACTIVE_SETTLED:
-                        return state, updated
-                    raise Settling(refusal, updated + INACTIVE_SETTLED)
+                raise Settling(refusal, updated + INACTIVE_SETTLED)
     raise Refused(refusal)
 
 
 def verify_player_exits_once_settled(namespace: str, application: str, attempts: int = 3) -> None:
+    known: set[str] = set()
     for attempt in range(attempts):
         try:
-            return verify_player_exits(namespace, application)
+            return verify_player_exits(namespace, application, known)
         except Settling as settling:
             wait = (settling.ready_at - datetime.now(timezone.utc)).total_seconds()
             if attempt == attempts - 1 or wait > INACTIVE_SETTLED.total_seconds():
@@ -436,9 +493,29 @@ def verify_player_exits_once_settled(namespace: str, application: str, attempts:
             time.sleep(max(wait, 0) + 1)
 
 
-def verify_player_exits(namespace: str, application: str) -> None:
+def require_none_running(application: str) -> None:
+    """Cloudflare removes the record of a stopped player after a while. Its count of running players still answers then.
+
+    `active` plus `assigned` is Cloudflare's own definition of the running players. The other counts include idle spares."""
+    result = cloudflare_evidence(f"/containers/applications/{application}").get("result")
+    health = result.get("health") if isinstance(result, dict) and result.get("id") == application else None
+    counts = health.get("instances") if isinstance(health, dict) else None
+    running = [counts.get(state) for state in ("active", "assigned")] if isinstance(counts, dict) else [None]
+    if any(type(count) is not int or count < 0 for count in running):
+        raise Refused("Cloudflare's count of running staging music players is malformed")
+    if sum(running):
+        raise Refused(f"Cloudflare counts {sum(running)} running staging music players, and at least one has no instance record")
+
+
+def verify_player_exits(namespace: str, application: str, known: set[str] | None = None) -> None:
+    """Require that every player Cloudflare stores or lists, and every player already in `known`, has stopped.
+
+    A player with a record must show its exit. One without a record passes only while Cloudflare counts no running player.
+
+    New players join `known`, so none is forgotten when it leaves Cloudflare's lists while the caller waits for another one."""
+    known = set() if known is None else known
+    present = set()
     objects = inventory(f"/workers/durable_objects/namespaces/{namespace}/objects", "cursor", "cursor", "limit")
-    known = set()
     seen = set()
     for obj in objects:
         actor = obj.get("id")
@@ -447,7 +524,7 @@ def verify_player_exits(namespace: str, application: str) -> None:
             raise Refused("Cloudflare staging MusicBot namespace inventory is malformed")
         seen.add(actor)
         if stored:
-            known.add(actor)
+            present.add(actor)
 
     path = f"/containers/applications/{application}"
     listed = {}
@@ -455,55 +532,139 @@ def verify_player_exits(namespace: str, application: str) -> None:
         actor = row.get("id")
         if not isinstance(actor, str) or not OBJECT_ID.fullmatch(actor) or actor in listed:
             raise Refused("Cloudflare staging player instance inventory is malformed")
-        listed[actor] = terminal_record(row, actor, application)
-    known.update(listed)
-    if not known:
-        raise Refused("Cloudflare is missing exit evidence for staging music players")
+        listed[actor] = row
+    present.update(listed)
+    known.update(present)
+    missing, wait = False, None
+    try:
+        exits = {actor: terminal_record(row, actor, application) for actor, row in listed.items()}
+    except Settling as settling:
+        wait = settling
     for actor in sorted(known):
-        latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
-        current = terminal_record(latest, actor, application)
-        previous = listed.get(actor)
+        try:
+            current = terminal_record(cloudflare_evidence(f"{path}/instances/{actor}").get("result"), actor, application)
+        except NotFound:
+            missing = True
+            continue
+        except Settling as settling:
+            # A wait cannot put this player back in Cloudflare's lists.
+            if not wait and actor not in present:
+                raise Refused(str(settling)) from None
+            wait = wait or settling
+        except Refused:
+            if not wait:
+                raise
+        # Every player is read again after the wait. Until then only a missing record matters.
+        if wait:
+            continue
+        previous = exits.get(actor)
         if (current[0] == "inactive" or (previous and previous[0] == "inactive")) and current != previous:
             raise Refused("the reviewed inactive staging player record needs matching list and direct evidence")
         if previous and current[1] < previous[1]:
             raise Refused("Cloudflare returned stale staging player exit evidence")
+    if missing or not present:
+        require_none_running(application)
+    if wait:
+        raise wait
+
+
+def is_discord_id(value: object) -> bool:
+    """Whether this is 17 to 20 digits, as Discord writes an ID, that fit in its unsigned 64 bits."""
+    return isinstance(value, str) and DISCORD_ID.fullmatch(value) is not None and int(value) < 2 ** 64
+
+
+def script_settings(response) -> dict:
+    """A Worker's settings, shaped like a version, if the whole answer says that Cloudflare served them; otherwise empty."""
+    payload = complete_json(response)
+    succeeded = isinstance(payload, dict) and payload.get("success") is True and payload.get("errors") in (None, [])
+    return {"resources": payload.get("result")} if succeeded else {}
 
 
 def production_absent() -> bool:
-    """True only on Cloudflare's structured 404/10007 for the production music Worker script."""
+    """True only on Cloudflare's structured 404/10007 for the production music Worker script, from the account that serves production.
+
+    False if Cloudflare serves the script. A 404 that contradicts itself is neither, so it raises."""
     try:
-        with _open(settings_request("two-bot-next-production")):
-            pass
-    except OSError as error:
+        with _response(settings_request("two-bot-next-production")) as response:
+            if not version_bindings(script_settings(response)):
+                raise ValueError("no settings")
+    except (OSError, ValueError, RecursionError, HTTPException) as error:
         raise Refused("the Cloudflare account does not serve two-bot-next-production") from error
     try:
         with _open(settings_request("two-music-production")):
             return False
     except urllib.error.HTTPError as error:
-        if error.code != 404:
-            raise Refused(f"Cloudflare answered {error.code} for the production music Worker") from error
-        try:
-            errors = json.loads(error.read(65536)).get("errors")
-        except (ValueError, AttributeError) as bad:
-            raise Refused("Cloudflare's 404 carried no structured error") from bad
-        return isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict) and errors[0].get("code") == 10007
-    except OSError as error:
+        with error:
+            if error.code != 404:
+                raise Refused(f"Cloudflare answered {error.code} for the production music Worker") from error
+            try:
+                answer = complete_json(error.fp, 404)
+            except (OSError, HTTPException) as lost:
+                raise Refused("Cloudflare's 404 for the production music Worker did not arrive in full") from lost
+            except (ValueError, RecursionError) as bad:
+                raise Refused("Cloudflare's 404 carried no structured error") from bad
+        match answer:
+            # int() keeps out 10007.0, which Python takes as equal to 10007.
+            case {"success": False, "errors": [{"code": int(code)}]} if code == 10007 and answer.get("result") is None:
+                return True
+        raise Refused("Cloudflare's 404 does not prove that the production music Worker was never uploaded")
+    except (OSError, HTTPException) as error:
         raise Refused("could not reach Cloudflare to prove production absent") from error
 
 
-def production_pool() -> int | None:
-    """The MUSIC_POOL_SIZE the production music Worker serves, from its read-only script settings; None if not 0 to 3."""
+def production_version() -> dict:
+    """The bindings the production music Worker serves, from its read-only script settings; empty if they are not a music Worker's."""
     try:
-        with _open(settings_request("two-music-production")) as response:
-            body = response.read(65537)
-        payload = json.loads(body) if len(body) <= 65536 else None
+        with _response(settings_request("two-music-production")) as response:
+            version = script_settings(response)
     except (OSError, ValueError, RecursionError, HTTPException) as error:
         raise Refused("could not read the production music pool") from error
-    result = payload.get("result") if isinstance(payload, dict) and payload.get("success") is True else None
-    bindings = result.get("bindings") if isinstance(result, dict) else None
-    if not isinstance(bindings, list) or not any(isinstance(b, dict) and b.get("name") == "MUSIC_BOT" for b in bindings):
+    return version if any(b.get("name") == "MUSIC_BOT" for b in version_bindings(version) or []) else {}
+
+
+def production_apps(holds: int) -> tuple[int, list[str]] | None:
+    """The pool production serves and the Discord app of every slot it may hold; None if it was never uploaded."""
+    if production_absent():
         return None
-    return live_pool({"resources": {"bindings": bindings}})
+    version = production_version() if holds else {}
+    pool = live_pool(version)
+    if pool is None or pool > holds:
+        raise Refused("two-music-production exists, so it may hold the shared music apps")
+    apps = []
+    # A drained slot still counts: its player can be stopping, and the next release arms it again.
+    for slot in range(1, holds + 1):
+        found = [b for b in version_bindings(version) or [] if b.get("name") == f"MUSIC_BOT_APP_{slot}"]
+        app = found[0].get("text") if len(found) == 1 and found[0].get("type") == "plain_text" else None
+        if not is_discord_id(app):
+            raise Refused(f"production does not serve one readable Discord app ID for music slot {slot}")
+        apps.append(app)
+    return pool, apps
+
+
+def discord_app(token: str) -> str:
+    """The Discord app that `token` logs in as, as Discord reports it."""
+    # A malformed token could echo into a header error.
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}", token):
+        raise Refused("a staging music token is missing or disarmed, so its Discord app is unknown")
+    request = urllib.request.Request("https://discord.com/api/v10/applications/@me", headers={
+        "Authorization": f"Bot {token}", "User-Agent": "DiscordBot (https://github.com/TogetherWeOwn/two-bot-next, 1)"})
+    try:
+        with _response(request) as response:
+            app = complete_json(response).get("id")
+    except (OSError, ValueError, AttributeError, RecursionError, HTTPException):
+        app = None
+    if not is_discord_id(app):
+        raise Refused("Discord did not say which app a staging music token belongs to")
+    return app
+
+
+def require_separate_apps(tokens: list[str], holds: int) -> None:
+    production = production_apps(holds)
+    apps = [discord_app(token) for token in tokens] + (production[1] if production else [])
+    if len(set(apps)) != len(apps):
+        raise Refused("a staging music token shares its Discord app with production or with another staging token")
+    if production_apps(holds) != production:
+        raise Refused("production changed while the Discord apps were compared")
 
 
 def served(env: str, config: str = CONFIG) -> dict:
@@ -532,7 +693,7 @@ def require_disabled_observability(observability: object) -> None:
 
 def followups_settings(path: str) -> dict:
     try:
-        with _open(cloudflare_request(path)) as response:
+        with _response(cloudflare_request(path)) as response:
             body = response.read(65537)
             if len(body) > 65536:
                 raise Refused("Discord delivery script settings exceed the readback limit")
@@ -565,6 +726,64 @@ def verify_followups(env: str, sha: str, message: str) -> None:
     print(f"{env} Discord delivery serves {live.get('id')} tagged {sha} with telemetry disabled")
 
 
+class _Readable(Protocol):
+    def read(self, size: int = -1) -> bytes: ...
+
+
+OBSERVED_WORKERS: tuple[str, str] = ("two-bot-next-production", "two-music-production")
+EXPECTED_OBSERVABILITY: dict[str, object] = {
+    "enabled": True,
+    "redact_query_string": True,
+    "head_sampling_rate": 1,
+    "logs": {"enabled": True, "invocation_logs": True, "head_sampling_rate": 1},
+    "traces": {"enabled": True, "head_sampling_rate": 0.1},
+}
+
+
+def require_enabled_observability(observability: object, worker: str) -> None:
+    def check(actual: object, expected: dict[str, object], prefix: str) -> None:
+        if not isinstance(actual, dict):
+            raise Refused(f"{worker} observability readback is missing {prefix or 'settings'}")
+        actual_dict = cast(dict[object, object], actual)
+        for key, want in expected.items():
+            field = f"{prefix}.{key}" if prefix else key
+            got = actual_dict.get(key)
+            if isinstance(want, dict):
+                check(got, cast(dict[str, object], want), field)
+            elif isinstance(want, bool):
+                if got is not want:
+                    raise Refused(f"{worker} observability {field} must be {want!r}")
+            elif type(got) not in (int, float) or got != want:
+                raise Refused(f"{worker} observability {field} must be {want!r}")
+
+    check(observability, EXPECTED_OBSERVABILITY, "")
+
+
+def verify_worker_observability(worker: str) -> None:
+    if worker not in OBSERVED_WORKERS:
+        raise Refused(f"unsupported observability readback worker: {worker}")
+    try:
+        with cast(AbstractContextManager[_Readable], _response(cloudflare_request(f"/workers/scripts/{worker}/script-settings"))) as response:
+            body = response.read(65537)
+            if len(body) > 65536:
+                raise Refused(f"{worker} script settings exceed the readback limit")
+            payload = cast(object, json.loads(body))
+    except (OSError, ValueError, RecursionError, HTTPException) as error:
+        raise Refused(f"could not read {worker} script settings") from error
+    if not isinstance(payload, dict):
+        raise Refused(f"could not verify {worker} script settings")
+    payload_dict = cast(dict[str, object], payload)
+    result = payload_dict.get("result")
+    if (payload_dict.get("success") is not True
+            or payload_dict.get("errors") not in (None, []) or not isinstance(result, dict)):
+        raise Refused(f"could not verify {worker} script settings")
+    result_dict = cast(dict[str, object], result)
+    if "observability" not in result_dict:
+        raise Refused(f"{worker} observability readback is missing")
+    require_enabled_observability(result_dict.get("observability"), worker)
+    print(f"{worker} observability readback verified: logs=1 invocation_logs=true traces=0.1 redact_query_string=true")
+
+
 def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
     """The run ID that uploaded `version`, once GitHub confirms that run."""
     action, run_id = uploader(require_tag(version, sha), actions)
@@ -590,20 +809,6 @@ def backwards(base: tuple[str, str] | None, sha: str, is_ancestor) -> str | None
     return None
 
 
-def release_needed(base: tuple[str, str] | None, sha: str, is_ancestor, changed) -> tuple[bool, str]:
-    """Whether `sha` should reach production by itself, and why not if it should not."""
-    if base is None:
-        return True, "no earlier production release"
-    if reason := backwards(base, sha, is_ancestor):
-        return False, reason
-    live = base[1]
-    if live == sha:
-        return False, "production already serves this commit"
-    if not changed(live, sha):
-        return False, f"no Music input changed since {live}"
-    return True, f"Music inputs changed since {live}"
-
-
 def last_release(repo: str) -> tuple[str, str] | None:
     runs = json.loads(subprocess.run(
         ["gh", "api", "--method", "GET", f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs",
@@ -619,7 +824,7 @@ def last_release(repo: str) -> tuple[str, str] | None:
 
 
 def git_says(*args: str) -> int:
-    return subprocess.run(["git", *args], capture_output=True).returncode
+    return subprocess.run(["git", *args], capture_output=True, check=False).returncode
 
 
 def is_ancestor(old: str, new: str) -> bool:
@@ -628,35 +833,30 @@ def is_ancestor(old: str, new: str) -> bool:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue", "needed", "forward"])
+    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue", "forward", "observability"])
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--pool", help="live: also require this served pool size, or the committed one")
     parser.add_argument("--run", help="live: also require this exact upload message")
+    parser.add_argument("--worker", choices=OBSERVED_WORKERS, default="two-music-production",
+                        help="observability: production Worker script name to verify")
     parser.add_argument("--production-holds", type=int, choices=range(4), default=0,
                         help="qualify: the largest production pool tolerated; staging arms only identities above it")
     args = parser.parse_args(argv)
     try:
+        if cast(str, args.check) == "observability":
+            verify_worker_observability(cast(str, args.worker))
+            return 0
         if args.check == "qualify":
             if committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production") > args.production_holds:
                 raise Refused(f"main commits a production pool above {args.production_holds}")
-            if not production_absent():
-                pool = production_pool() if args.production_holds else None
-                if pool is None or pool > args.production_holds:
-                    raise Refused("two-music-production exists, so it may hold the shared music apps")
-            print(f"production holds at most {args.production_holds} music identities; staging may arm the rest")
+            require_separate_apps(os.environ.get("STAGING_APP_TOKENS", "").split(","), args.production_holds)
+            print(f"production holds at most {args.production_holds} music identities, on other Discord apps than staging's")
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
-        if args.check == "needed":
-            deploy, reason = release_needed(
-                last_release(args.repo), args.sha, is_ancestor,
-                lambda old, new: git_says("diff", "--quiet", old, new, "--", *RELEASE_INPUTS) != 0)
-            print(f"{'releasing' if deploy else 'skipping'} {args.sha}: {reason}")
-            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                out.write(f"deploy={str(deploy).lower()}\n")
-        elif args.check == "forward":
+        if args.check == "forward":
             if reason := backwards(last_release(args.repo), args.sha, is_ancestor):
                 raise Refused(reason)
             print(f"releasing {args.sha} does not go backwards")

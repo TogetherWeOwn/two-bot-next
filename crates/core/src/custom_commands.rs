@@ -10,6 +10,8 @@
 //! executor. The interaction router must enforce guild scope and ManageGuild
 //! for admin commands. Neither router nor executor is reimplemented here.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::collections::HashSet;
 
 use super::commands::{merge_commands, CommandDefinition, CustomCommand, GUILD_COMMAND_LIMIT};
@@ -87,10 +89,10 @@ pub enum TemplateError {
 fn placeholder_end(bytes: &[u8], i: usize) -> Option<usize> {
     let mut j = i + 1;
     let start = j;
-    while j < bytes.len() && bytes[j].is_ascii_lowercase() {
+    while bytes.get(j).is_some_and(u8::is_ascii_lowercase) {
         j += 1;
     }
-    if j > start && j < bytes.len() && bytes[j] == b'}' {
+    if j > start && bytes.get(j) == Some(&b'}') {
         Some(j + 1)
     } else {
         None
@@ -109,7 +111,7 @@ pub fn placeholders_in(template: &str) -> Vec<String> {
         if found.len() >= MAX_PLACEHOLDERS {
             break;
         }
-        if bytes[i] == b'{' {
+        if bytes.get(i) == Some(&b'{') {
             if let Some(end) = placeholder_end(bytes, i) {
                 let key = template[i + 1..end - 1].to_owned();
                 if !found.contains(&key) {
@@ -155,7 +157,7 @@ pub fn render_template(template: &str, ctx: &TemplateContext) -> Result<String, 
     let mut out = String::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'{' {
+        if bytes.get(i) == Some(&b'{') {
             if let Some(end) = placeholder_end(bytes, i) {
                 let key = &template[i + 1..end - 1];
                 let text = match key {
@@ -174,7 +176,9 @@ pub fn render_template(template: &str, ctx: &TemplateContext) -> Result<String, 
                 continue;
             }
         }
-        let ch = template[i..].chars().next().expect("char boundary");
+        let Some(ch) = template.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1053,11 +1057,6 @@ pub const ARGS_TOO_LONG_REPLY: &str =
 /// sends nothing. Content-free: names no member text and no measurement.
 pub const ARGS_TOO_LONG_REASON: &str = "args_too_long";
 
-/// Closed vocabulary for the slash malformed class: slash refusals carry no
-/// audit row, so this names the contract case (agent fixtures `ARG-03`), not
-/// a persisted field.
-pub const ARGS_MALFORMED_REASON: &str = "args_malformed";
-
 /// Remainder after the first `!`-trigger token: skip the token, then one run
 /// of leading ASCII whitespace, and keep the rest verbatim (interior spacing,
 /// newlines and casing preserved). No remainder (or only whitespace after
@@ -1313,13 +1312,6 @@ fn text_eligibility_lines(row: &StoredCommand, gate: Option<bool>) -> String {
         }
     }
     out
-}
-
-/// Private definition summary with the current text-trigger eligibility
-/// unknown: the caller has no effective text-command gate to report.
-#[must_use]
-pub fn format_inspect_summary(row: &StoredCommand) -> String {
-    format_inspect_summary_with_gate(row, None)
 }
 
 /// Private definition summary: saved description, saved enabled state (kept

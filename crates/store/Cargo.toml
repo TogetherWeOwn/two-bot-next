@@ -2,17 +2,10 @@
 test = [
     { name = "it", path = "tests/it/main.rs" },
     { name = "assistant_cap_ledger_acceptance", path = "tests/assistant_cap_ledger_acceptance.rs" },
-    { name = "backfill_audit_log", path = "tests/backfill_audit_log.rs" },
-    { name = "backfill_bans_invites_onboarding", path = "tests/backfill_bans_invites_onboarding.rs" },
     { name = "backfill_cursors", path = "tests/backfill_cursors.rs" },
-    { name = "backfill_event_users_reactions_pins", path = "tests/backfill_event_users_reactions_pins.rs" },
     { name = "backfill_history", path = "tests/backfill_history.rs" },
     { name = "explain_seqscan", path = "tests/explain_seqscan.rs" },
-    { name = "funnel_db_containment_acceptance", path = "tests/funnel_db_containment_acceptance.rs" },
-    { name = "invite_uses_saturation_acceptance", path = "tests/invite_uses_saturation_acceptance.rs" },
     { name = "journal", path = "tests/journal.rs" },
-    { name = "journal_writer", path = "tests/journal_writer.rs" },
-    { name = "membership_pg", path = "tests/membership_pg.rs" },
     { name = "postgres", path = "tests/postgres.rs" },
 ]
 
@@ -26,22 +19,21 @@ license.workspace = true
 
 # S6 runtime store (TOG-9811): sqlx Postgres pool, checksum migration runner
 # (bot range 0001-0999; feature slices use 0100-0339 inside this directory),
-# funnel + invite-snapshot persistence behind the core sync seams, and the
-# `web_v1` read-only contract views.
+# the rollback journal, history backfill, and the `web_v1` read-only contract
+# views.
 #
 # Intra-workspace path dep carries an explicit version (still resolved via
 # path): cargo-deny `wildcards = "deny"` rejects version-less deps.
 
 [dependencies]
 two-bot-core = { version = "0.4.0", path = "../core", features = ["db"] }
-serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 two-bot-discord = { version = "0.4.0", path = "../discord" }
 twilight-model = { workspace = true }
 

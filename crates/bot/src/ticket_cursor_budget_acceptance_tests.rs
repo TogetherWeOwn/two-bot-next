@@ -36,19 +36,13 @@ fn cursor_ticket(id: u64) -> Ticket {
         created_at: id as i64,
         closing_started_at: None,
         closed_at: None,
+        notice: None,
     }
-}
-
-/// One process-wide capture for this binary (see
-/// `tracing_capture::global`): each test reads only the text appended after
-/// its own start offset.
-fn skip_budget_log_capture() -> &'static crate::tracing_capture::Capture {
-    crate::tracing_capture::global()
 }
 
 #[tokio::test(start_paused = true)]
 async fn mid_batch_cursor_resumes_past_the_cursor_without_over_skip() {
-    let log_start = skip_budget_log_capture().text().len();
+    let mark = crate::tracing_capture::global().mark();
     let cursor = TaskMutex::new(Some((4, "4".to_string())));
     let attempted = TaskMutex::new(Vec::new());
     let failed = recovery_batch(
@@ -71,9 +65,8 @@ async fn mid_batch_cursor_resumes_past_the_cursor_without_over_skip() {
         Some((11, "11".to_string())),
         "resume ends at the last attempted row"
     );
-    let logs = skip_budget_log_capture().text();
-    let fresh = &logs[log_start..];
-    let line = fresh
+    let logs = mark.text();
+    let line = logs
         .lines()
         .find(|line| line.contains("ticket recovery skipped behind-cursor rows"))
         .expect("partial-skip pass must log the skip outcome");

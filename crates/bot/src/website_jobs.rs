@@ -1,7 +1,10 @@
 //! Runtime adapters for the three existing website-contract domains, plus the
 //! `guild_settings` hot-reload poll registered alongside them (TOG-10898).
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
 
 use serde_json::Value;
 use sqlx::PgPool;
@@ -13,11 +16,14 @@ use two_bot_core::{
     backup::guild_config::LIVE_GUILD_ID,
     build_community_snapshot, build_counter_reading,
     database_tls::{self, TlsPolicy},
-    diagnose_rank_roles, match_rank_roles, normalize_events, now_iso, plan_rank_heal,
-    read_raid_windows, replace_events, write_counter, write_rank_snapshot, Config, JobGate,
-    RankHeal, RankKey, RankRole, RankRungProblem, RawScheduledEvent, RosterMember,
-    ScheduledEventsSkip, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS,
-    SCHEDULED_EVENTS_INTERVAL_MS,
+    diagnose_rank_roles,
+    event_reminder_store::EventStart,
+    format_iso_millis, match_rank_roles, normalize_events, now_iso, read_raid_windows,
+    replace_events,
+    website_store::write_rank_snapshot_at,
+    write_counter, Config, EventStatus, JobGate, RankKey, RankRole, RankRungProblem,
+    RawScheduledEvent, RosterMember, ScheduledEvent, ScheduledEventsSkip, WebsiteStoreError,
+    LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
 };
 use two_bot_discord::executor::{ActionExecutor, DiscordError};
 use two_bot_discord::internal_events::canonical_snowflake;
@@ -53,10 +59,6 @@ mod tests;
 mod snapshot_tests;
 
 #[cfg(test)]
-#[path = "website_rank_repair_acceptance_tests.rs"]
-mod rank_repair_acceptance_tests;
-
-#[cfg(test)]
 #[path = "website_idle_scan_tests.rs"]
 mod idle_scan_tests;
 
@@ -76,6 +78,9 @@ mod events_dispatch_tests;
 #[path = "website_cadence_sim_tests.rs"]
 mod cadence_sim_tests;
 
+// Leave time for the reads and publication after a predecessor's 60 s lease.
+const WEBSITE_JOB_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Clone, Copy)]
 pub enum Kind {
     Counter,
@@ -84,6 +89,27 @@ pub enum Kind {
 }
 
 impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Counter => NAMES[0],
+            Self::Rank => NAMES[1],
+            Self::Events => NAMES[2],
+        }
+    }
+
+    fn read<T>(self, result: Result<Option<T>, DiscordError>) -> Result<T, ErrorClass> {
+        result
+            .map_err(|error| {
+                tracing::warn!(
+                    job = self.name(),
+                    cause = error.cause(),
+                    "periodic job Discord read failed"
+                );
+                ErrorClass::Rest
+            })?
+            .ok_or(ErrorClass::Rest)
+    }
+
     /// Whole-tick Events entry point with [`JobGate`] single-flight: a tick
     /// that cannot acquire the gate skips at once (`Ok`, no fetch, no
     /// publish, no queue, no error); otherwise the guard is held across the
@@ -95,7 +121,6 @@ impl Kind {
         guild: &str,
         observation: &ObservationLane,
         shutdown: &watch::Receiver<bool>,
-        rank_heal: bool,
         gate: &JobGate,
     ) -> Result<(), ErrorClass> {
         let Some(_guard) = gate.try_acquire() else {
@@ -108,7 +133,7 @@ impl Kind {
             guild,
             observation,
             shutdown,
-            RankLadderConfig::ByName { rank_heal },
+            RankLadderConfig::ByName,
         )
         .await
     }
@@ -162,33 +187,135 @@ fn website_tick_schedules(roster_sample: u64) -> [(Kind, Duration, Duration); 3]
     ]
 }
 
-/// A rank tick that must decide to grant roles needs a roster at most this old.
+/// While the gateway delivers no member events, a scanned roster is reused only
+/// this long: enough for the rank tick right behind the counter to share it.
 const MAX_SHARED_ROSTER_AGE: Duration = Duration::from_secs(10);
 
-/// While no member change is signalled, a scanned roster is reused for this
-/// long, then the counter reconciles with one scan: at most 96 scans a day.
+/// While member events flow and no change is signalled, a scanned roster is
+/// reused for this long, then the counter reconciles with one scan: at most 96
+/// scans a day.
 pub(crate) const ROSTER_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// The roster one tick read; `generation` was read before its first request.
 pub(crate) struct CounterRoster {
     pub(crate) guild: String,
     pub(crate) started_at: Instant,
+    /// Ordering stamp for ranks. Reusing the roster must not advance it.
+    pub(crate) observed_at: String,
     pub(crate) generation: u64,
     pub(crate) members: Vec<RosterMember>,
 }
 
 impl CounterRoster {
-    fn is_current(&self, guild: &str, now: Instant, generation: u64) -> bool {
+    fn is_current(&self, guild: &str, now: Instant, generation: u64, max_age: Duration) -> bool {
         self.guild == guild
             && self.generation == generation
-            && now.saturating_duration_since(self.started_at) < ROSTER_RECONCILE_INTERVAL
+            && now.saturating_duration_since(self.started_at) < max_age
     }
 }
 
-/// The shared counter/rank lane and the watch that says if its roster is current.
+/// The newest event list that Discord gave, to the poll or for a reminder. The stored events
+/// can be older, because saving a list can fail.
+#[derive(Clone, Default)]
+pub(crate) struct NewestEvents(Arc<EventReads>);
+
+#[derive(Default)]
+struct EventReads {
+    newest: std::sync::Mutex<EventList>,
+    /// How many requests for the list Discord still has to answer.
+    open: watch::Sender<usize>,
+}
+
+/// A request for the list, until its answer is in `NewestEvents` or can't come anymore.
+struct OpenRead(NewestEvents);
+
+impl Drop for OpenRead {
+    fn drop(&mut self) {
+        self.0 .0.open.send_modify(|open| *open -= 1);
+    }
+}
+
+#[derive(Default)]
+struct EventList {
+    sent_at: Option<Instant>,
+    /// `sent_at` in milliseconds on the system clock, which the stored events use.
+    read_at: i64,
+    scheduled: Vec<EventStart>,
+}
+
+impl NewestEvents {
+    fn list(&self) -> std::sync::MutexGuard<'_, EventList> {
+        self.0.newest.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open_read(&self) -> OpenRead {
+        self.0.open.send_modify(|open| *open += 1);
+        OpenRead(self.clone())
+    }
+
+    /// Whether Discord still has to answer a request for the list. A read normally has the send
+    /// lane until then, but a reply to a member can take the lane from it.
+    pub(crate) fn has_open_read(&self) -> bool {
+        *self.0.open.borrow() > 0
+    }
+
+    /// Wait for the answer to every request for the list. Each one has a few seconds at most.
+    pub(crate) async fn every_read_is_answered(&self) {
+        let mut open = self.0.open.subscribe();
+        let _ = open.wait_for(|open| *open == 0).await;
+    }
+
+    /// Keep a list, unless there is one that was asked for later. A request can wait for the
+    /// send lane while a later one overtakes it, so only the time at which it was sent counts.
+    /// Gives back that time for the stored events, or `None` if the list was not kept.
+    fn learn(&self, sent_at: Instant, events: &[ScheduledEvent]) -> Option<String> {
+        let sent = time::OffsetDateTime::now_utc() - sent_at.elapsed();
+        let read_at = sent.unix_timestamp() * 1000 + i64::from(sent.millisecond());
+        self.learn_at(sent_at, read_at, events)
+    }
+
+    pub(crate) fn learn_at(
+        &self,
+        sent_at: Instant,
+        mut read_at: i64,
+        events: &[ScheduledEvent],
+    ) -> Option<String> {
+        let mut list = self.list();
+        if list.sent_at.is_some_and(|newest| sent_at < newest) {
+            return None;
+        }
+        // The system clock can have been set back since.
+        read_at = read_at.max(list.read_at + 1);
+        let scheduled = events
+            .iter()
+            .filter(|event| event.status == EventStatus::Scheduled)
+            .map(|event| (event.id.clone(), event.starts_at.clone()));
+        *list = EventList {
+            sent_at: Some(sent_at),
+            read_at,
+            scheduled: scheduled.collect(),
+        };
+        Some(format_iso_millis(read_at))
+    }
+
+    /// Whether an event that was read at `read_at` still counts: either this list is not newer,
+    /// or it has the event at the same start.
+    pub(crate) fn agrees_with(&self, event: &EventStart, read_at: &str) -> bool {
+        let list = self.list();
+        *read_at >= *format_iso_millis(list.read_at) || list.scheduled.contains(event)
+    }
+
+    pub(crate) fn scheduled(&self) -> Vec<EventStart> {
+        self.list().scheduled.clone()
+    }
+}
+
+/// The shared counter/rank lane and the watch that says if its roster is current, and the
+/// newest event list.
 pub(crate) struct ObservationLane {
     roster: Mutex<Option<CounterRoster>>,
     watch: &'static RosterWatch,
+    pub(crate) events: NewestEvents,
 }
 
 impl ObservationLane {
@@ -196,6 +323,7 @@ impl ObservationLane {
         Self {
             roster: Mutex::new(initial),
             watch,
+            events: NewestEvents::default(),
         }
     }
 
@@ -207,7 +335,7 @@ impl ObservationLane {
 #[cfg(test)]
 impl Default for ObservationLane {
     fn default() -> Self {
-        Self::with_watch(None, Box::leak(Box::new(RosterWatch::default())))
+        Self::with_watch(None, RosterWatch::leaked_live())
     }
 }
 
@@ -215,32 +343,46 @@ impl Default for ObservationLane {
 /// during the scan leaves the result stale. `None`: truncated at the budget.
 async fn scan_roster(
     kind: Kind,
+    tick_started_at: String,
     rest: &ActionExecutor,
     guild: &str,
     lane: &ObservationLane,
 ) -> Result<Option<CounterRoster>, ErrorClass> {
     let generation = lane.watch.generation();
-    let started_at = Instant::now();
-    match roster(rest, guild, BOT_FLOOR_MAX_PAGES).await? {
-        RosterScan::Complete(members) => Ok(Some(CounterRoster {
-            guild: guild.to_owned(),
-            started_at,
-            generation,
-            members,
-        })),
-        RosterScan::Truncated => {
-            let job = if matches!(kind, Kind::Counter) {
-                "counter"
-            } else {
-                "rank"
-            };
-            tracing::warn!(
-                job,
-                "roster truncated at the page budget; publication skipped"
-            );
-            Ok(None)
+    let mut started_at = None;
+    let mut after = 0;
+    let mut members = Vec::new();
+    for _ in 0..BOT_FLOOR_MAX_PAGES {
+        let path = format!("/guilds/{guild}/members?limit=1000&after={after}");
+        let (page, sent_at) = kind.read(
+            rest.get_job_json_once_by(&path, rest.boot_lane_deadline())
+                .await,
+        )?;
+        let first_send = *started_at.get_or_insert(sent_at);
+        let page = roster_page(&page, &mut after)?;
+        let complete = page.len() < 1000;
+        members.extend(page);
+        if complete {
+            return Ok(Some(CounterRoster {
+                guild: guild.to_owned(),
+                started_at: first_send,
+                // A counter hands off its completed scan. A rank tick owns its
+                // observation from before its first read.
+                observed_at: match kind {
+                    Kind::Rank => tick_started_at,
+                    _ => now_iso(),
+                },
+                generation,
+                members,
+            }));
         }
     }
+    // A full final page cannot prove completion. Never publish a partial roster.
+    tracing::warn!(
+        job = kind.name(),
+        "roster truncated at the page budget; publication skipped"
+    );
+    Ok(None)
 }
 
 /// Shared REST/DB context: website jobs also read `observation`; the community
@@ -251,8 +393,11 @@ pub(crate) struct Context {
     pub(crate) pool: OnceCell<PgPool>,
     pub(crate) rest: ActionExecutor,
     pub(crate) guild: String,
-    observation: ObservationLane,
+    pub(crate) observation: ObservationLane,
     events_gate: JobGate,
+    /// Events whose reminder was due when the event list could not be read. No other read is
+    /// made for them.
+    pub(crate) unread_events: Mutex<Vec<EventStart>>,
 }
 
 impl Context {
@@ -266,6 +411,7 @@ impl Context {
                 )
                 .await
                 .map_err(|_| ErrorClass::Database)?;
+                two_bot_core::database_pool::release_idle(db.pool(), 0);
                 Ok(db.pool().clone())
             })
             .await
@@ -277,11 +423,10 @@ impl Context {
     /// never touches the gate. The scheduler closure calls this instead of
     /// branching itself, so the routing stays unit-testable next to the tick
     /// it guards.
-    async fn run_tick(
+    pub(crate) async fn run_tick(
         &self,
         kind: Kind,
         shutdown: &watch::Receiver<bool>,
-        rank_heal: bool,
     ) -> Result<(), ErrorClass> {
         if matches!(kind, Kind::Events) {
             return Kind::run_events_tick(
@@ -290,7 +435,6 @@ impl Context {
                 &self.guild,
                 &self.observation,
                 shutdown,
-                rank_heal,
                 &self.events_gate,
             )
             .await;
@@ -302,7 +446,6 @@ impl Context {
             &self.guild,
             &self.observation,
             shutdown,
-            rank_heal,
         )
         .await
     }
@@ -329,6 +472,7 @@ impl Context {
             guild,
             observation: ObservationLane::default(),
             events_gate: JobGate::default(),
+            unread_events: Default::default(),
         }
     }
 }
@@ -411,17 +555,22 @@ pub async fn serve(
     eventsub_receiver: Option<crate::eventsub_http::BoundEventsubReceiver>,
     member: Option<Arc<MemberRuntime>>,
     voice_cache: Arc<two_bot_discord::SharedCache>,
+    membership: Arc<crate::membership::Membership>,
 ) -> std::io::Result<()> {
     let mut registered = Vec::new();
     let mut parked = Vec::new();
     let activation = BootActivation::from_config(config);
     if let Ok((token, url, guild)) = crate::gateway_prerequisites(config) {
-        registered.push(crate::settings_jobs::job(url));
+        registered.push(crate::settings_jobs::job_on(url, gateway.database.clone()));
         let rest = admission_pool(url).and_then(|pool| {
-            governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool)
+            let executor =
+                governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool.clone())?;
+            two_bot_core::database_pool::release_idle(&pool, 0);
+            Ok(executor)
         });
         match rest {
             Ok(rest) => {
+                membership.ask(rest.clone());
                 let context = Arc::new(Context {
                     url: url.to_owned(),
                     pool: OnceCell::new(),
@@ -429,25 +578,20 @@ pub async fn serve(
                     guild: guild.to_string(),
                     observation: ObservationLane::with_watch(None, RosterWatch::global()),
                     events_gate: JobGate::default(),
+                    unread_events: Default::default(),
                 });
-                let rank_heal = activation.rank_heal_permitted();
                 for (name, (kind, cadence, startup_jitter)) in NAMES
                     .into_iter()
                     .zip(website_tick_schedules(rand::random()))
                 {
                     let context = context.clone();
                     let shutdown = shutdown.subscribe();
-                    let rank_heal = rank_heal && matches!(kind, Kind::Rank);
                     registered.push(Job {
                         name,
                         cadence,
                         cadence_source: None,
                         startup_jitter,
-                        timeout: Duration::from_secs(if matches!(kind, Kind::Counter) {
-                            45
-                        } else {
-                            120
-                        }),
+                        timeout: WEBSITE_JOB_TIMEOUT,
                         action: Arc::new(move || {
                             let context = context.clone();
                             let shutdown = shutdown.clone();
@@ -456,14 +600,15 @@ pub async fn serve(
                                     biased;
                                     _ = server::shutdown_requested(shutdown.clone()) => Ok(()),
                                     result = async {
-                                        context.run_tick(kind, &shutdown, rank_heal).await
+                                        context.run_tick(kind, &shutdown).await
                                     } => result,
                                 }
                             })
                         }),
                     });
                 }
-                let scheduled = scheduled_jobs::register(context.clone(), &activation);
+                let scheduled =
+                    scheduled_jobs::register(context.clone(), shutdown.subscribe(), &activation);
                 let scheduled_parked = scheduled.is_none();
                 registered.extend(scheduled);
                 if let Some(job) = crate::giveaway_runtime::register(context.clone(), &activation) {
@@ -511,7 +656,12 @@ pub async fn serve(
         tracing::info!("website jobs parked: gateway prerequisites missing");
     }
 
-    if let RetentionRegistration::Active(job, heat) = retention_registration(config) {
+    let member_count_cache = voice_cache.clone();
+    registered.extend(crate::retention_unqueued::register(
+        config,
+        Arc::clone(&membership),
+    ));
+    if let RetentionRegistration::Active(job, heat) = retention_registration(config, membership) {
         if let Some((pool, guild)) = heat {
             registered.push(heat::job(pool, guild, voice_cache, gateway.gateway.clone()));
         }
@@ -522,6 +672,8 @@ pub async fn serve(
         registered.push(service.recovery_job());
     }
     registered.extend(crate::event_social::register(config));
+    registered.extend(crate::retention_alerts::register(config));
+    registered.extend(crate::member_count::register(config, member_count_cache));
     registered.extend(crate::steam_jobs::register(config, |key| {
         std::env::var(key).ok()
     }));
@@ -568,9 +720,13 @@ enum RetentionRegistration {
 
 /// Resolve the retention scheduler registration from the process environment
 /// and the database binding alone: the job never needs a Discord token or
-/// guild. Anything but the exact `execute` opt-in is dry run or parked, and
+/// guild. Without a gateway it holds every guild purge and still expires the
+/// rest. Anything but the exact `execute` opt-in is dry run or parked, and
 /// a missing/unusable database parks without attempting destructive work.
-fn retention_registration(config: &Config) -> RetentionRegistration {
+fn retention_registration(
+    config: &Config,
+    membership: Arc<crate::membership::Membership>,
+) -> RetentionRegistration {
     let setting = std::env::var(crate::retention_jobs::MODE_SETTING).ok();
     let mode = match crate::retention_jobs::mode_from_setting(setting.as_deref()) {
         Ok(mode) => mode,
@@ -594,13 +750,15 @@ fn retention_registration(config: &Config) -> RetentionRegistration {
     };
     match crate::retention_jobs::pool_from_url(&url) {
         Ok(pool) => {
+            two_bot_core::database_pool::release_idle(&pool, 0);
             let heat = match (mode, crate::gateway_prerequisites(config)) {
                 (two_bot_cutover::retention::RetentionMode::Execute, Ok((_, _, guild))) => {
                     Some((pool.clone(), guild))
                 }
                 _ => None,
             };
-            RetentionRegistration::Active(crate::retention_jobs::job(pool, mode), heat)
+            let job = crate::retention_jobs::job(pool, mode, membership);
+            RetentionRegistration::Active(job, heat)
         }
         Err(_) => {
             tracing::warn!("retention parked: invalid database configuration");
@@ -646,11 +804,15 @@ async fn registered_statuses(
                 .filter(|&name| name == crate::steam_jobs::NAME),
         )
         .collect();
-    if registered
-        .iter()
-        .any(|job| job.name == crate::event_social::NAME)
-    {
-        names.push(crate::event_social::NAME);
+    for name in [
+        crate::event_social::NAME,
+        crate::retention_alerts::NAME,
+        crate::member_count::NAME,
+        crate::retention_unqueued::NAME,
+    ] {
+        if registered.iter().any(|job| job.name == name) {
+            names.push(name);
+        }
     }
     if crate::automod_gateway::enabled() {
         names.push(crate::automod_gateway::JOB_NAME);
@@ -749,19 +911,6 @@ pub(crate) async fn get(rest: &ActionExecutor, path: &str) -> Result<Value, Erro
         .ok_or(ErrorClass::Rest)
 }
 
-/// [`get`] plus the raw wire-body length, for callers enforcing a wire-body
-/// cap. The length is measured over the collected response bytes, never over
-/// a re-serialization of the parsed value.
-async fn get_with_body_len(
-    rest: &ActionExecutor,
-    path: &str,
-) -> Result<(Value, usize), ErrorClass> {
-    rest.get_json_with_body_len(path)
-        .await
-        .map_err(|_| ErrorClass::Rest)?
-        .ok_or(ErrorClass::Rest)
-}
-
 fn snowflake(value: &Value) -> Result<u64, ErrorClass> {
     value
         .as_str()
@@ -806,57 +955,6 @@ fn roster_page(page: &Value, after: &mut u64) -> Result<Vec<RosterMember>, Error
         members.push(parsed);
     }
     Ok(members)
-}
-
-pub(crate) enum RosterScan {
-    Complete(Vec<RosterMember>),
-    Truncated,
-}
-
-/// Only a confirmed 404 proves departure. Other failed reads, misbound user
-/// identities and incomplete role facts are never an empty membership.
-async fn rank_repair_member(
-    rest: &ActionExecutor,
-    guild: &str,
-    member_id: &str,
-) -> Result<Option<RosterMember>, ErrorClass> {
-    let Some(value) = rest
-        .get_json_strict(&format!("/guilds/{guild}/members/{member_id}"))
-        .await
-        .map_err(|_| ErrorClass::Rest)?
-    else {
-        return Ok(None);
-    };
-    let member = roster_member(&value)?;
-    if member.user_id != member_id {
-        return Err(ErrorClass::Rest);
-    }
-    Ok(Some(member))
-}
-
-/// Discord's paginated roster is the denominator, never approximate counts.
-/// A full final page cannot prove completion; never expose a partial roster.
-pub(crate) async fn roster(
-    rest: &ActionExecutor,
-    guild: &str,
-    max_pages: usize,
-) -> Result<RosterScan, ErrorClass> {
-    let mut after = 0;
-    let mut members = Vec::new();
-    for _ in 0..max_pages {
-        let page = rest
-            .get_json_once(&format!("/guilds/{guild}/members?limit=1000&after={after}"))
-            .await
-            .map_err(|_| ErrorClass::Rest)?
-            .ok_or(ErrorClass::Rest)?;
-        let page = roster_page(&page, &mut after)?;
-        let complete = page.len() < 1000;
-        members.extend(page);
-        if complete {
-            return Ok(RosterScan::Complete(members));
-        }
-    }
-    Ok(RosterScan::Truncated)
 }
 
 /// Legacy BOT_FLOOR_MAX_PAGES: ten full pages plus one termination probe.
@@ -920,30 +1018,19 @@ fn raw_event(value: &Value, guild: &str) -> Result<RawScheduledEvent, ErrorClass
     })
 }
 
-/// Cap on Discord role grants per rank tick. The cutover incident repaired 5
-/// members; above this the tick heals nothing and fails closed as
-/// [`ErrorClass::Configuration`], so a mass misconfiguration can never become
-/// a mass grant. Each member needs at most four grants (five rungs).
-pub(crate) const MAX_RANK_SELF_HEAL_GRANTS_PER_TICK: usize = 25;
-
-/// Audit-log reason on every rank self-heal grant (ASCII, far under the
-/// 512-char `X-Audit-Log-Reason` bound the executor enforces).
-pub(crate) const RANK_SELF_HEAL_AUDIT_REASON: &str =
-    "rank ladder self-heal: grant missing lower rank roles";
-
-const HOME_RANK_ROLE_IDS: &str = "TWO_HOME_RANK_ROLE_IDS";
+pub(crate) const HOME_RANK_ROLE_IDS: &str = "TWO_HOME_RANK_ROLE_IDS";
 
 #[derive(Clone, Copy)]
 enum RankLadderConfig<'a> {
-    ByName { rank_heal: bool },
+    ByName,
     HomeRoleIds(&'a str),
 }
 
 impl<'a> RankLadderConfig<'a> {
-    fn for_guild(guild: &str, configured: Option<&'a str>, rank_heal: bool) -> Self {
+    fn for_guild(guild: &str, configured: Option<&'a str>) -> Self {
         match (guild, configured) {
             (LIVE_GUILD_ID, Some(ids)) => Self::HomeRoleIds(ids),
-            _ => Self::ByName { rank_heal },
+            _ => Self::ByName,
         }
     }
 
@@ -956,18 +1043,14 @@ impl<'a> RankLadderConfig<'a> {
                 }
                 resolve_home_rank_roles(ids, roles)
             }
-            Self::ByName { .. } => resolve_named_rank_roles(roles),
+            Self::ByName => resolve_named_rank_roles(roles),
         }
-    }
-
-    fn may_heal(self) -> bool {
-        matches!(self, Self::ByName { rank_heal: true })
     }
 }
 
 /// Require a complete, one-to-one binding for the home read path. A new role
 /// with the same name cannot stand in for a missing configured role.
-fn configured_home_rank_roles(configured: &str) -> Option<Vec<RankRole>> {
+pub(crate) fn configured_home_rank_roles(configured: &str) -> Option<Vec<RankRole>> {
     let mut entries = configured.split(',');
     let mut ladder: Vec<RankRole> = Vec::with_capacity(RankKey::ALL.len());
     for key in RankKey::ALL {
@@ -1056,155 +1139,10 @@ fn resolve_named_rank_roles(roles: &[Value]) -> Result<Vec<RankRole>, ErrorClass
     Err(ErrorClass::Configuration)
 }
 
-/// Heal-phase Discord failures keep precise classes: a confirmed refusal
-/// (hierarchy, permissions, unknown role) proves the ladder cannot be healed
-/// and reads as [`ErrorClass::Configuration`]; wire uncertainty stays
-/// [`ErrorClass::Rest`] for the next tick. Nothing publishes either way.
-fn heal_error(error: DiscordError) -> ErrorClass {
-    match error {
-        DiscordError::Rejected(_) => ErrorClass::Configuration,
-        _ => ErrorClass::Rest,
-    }
-}
-
-/// Revalidate each candidate in `plan` immediately before its grant, then
-/// report whether repair completed (`true`) or stopped mid-heal (`false`).
-/// Completion still requires authoritative post-repair verification before
-/// publication; Discord grants already applied cannot be rolled back.
-/// Fails closed before any mutation when the plan is empty or over bound,
-/// when the guild roles carry no provable hierarchy, or when any target sits
-/// at or above the bot's highest role. The original candidate queue never
-/// grows: at most 25 eligibility reads and 25 grants, even under role churn.
-async fn heal_rank_ladder(
-    rest: &ActionExecutor,
-    guild: &str,
-    guild_roles: &Value,
-    plan: &[RankHeal],
-    shutdown: &watch::Receiver<bool>,
-) -> Result<bool, ErrorClass> {
-    if plan.is_empty() {
-        tracing::warn!(
-            job = "rank",
-            "rank ladder not nested with no healable rungs; publication skipped"
-        );
-        return Err(ErrorClass::Configuration);
-    }
-    if plan.len() > MAX_RANK_SELF_HEAL_GRANTS_PER_TICK {
-        tracing::warn!(
-            job = "rank",
-            grants = plan.len(),
-            max = MAX_RANK_SELF_HEAL_GRANTS_PER_TICK,
-            "rank self-heal over bound; publication skipped"
-        );
-        return Err(ErrorClass::Configuration);
-    }
-    if publication_stopped(shutdown) {
-        return Ok(false);
-    }
-    let Some(roles_array) = guild_roles.as_array() else {
-        tracing::warn!(
-            job = "rank",
-            "rank self-heal cannot read guild roles; publication skipped"
-        );
-        return Err(ErrorClass::Configuration);
-    };
-    let ladder_roles = roles_array
-        .iter()
-        .map(|role| {
-            let id = snowflake(&role["id"])?;
-            let name = role["name"].as_str().ok_or(ErrorClass::Rest)?;
-            Ok((id.to_string(), name.to_owned()))
-        })
-        .collect::<Result<Vec<_>, ErrorClass>>()?;
-    let ladder = match_rank_roles(&ladder_roles).ok_or(ErrorClass::Configuration)?;
-    let mut positions = HashMap::new();
-    for role in roles_array {
-        let (Some(id), Some(position)) = (role["id"].as_str(), role["position"].as_i64()) else {
-            tracing::warn!(
-                job = "rank",
-                "rank self-heal cannot prove role hierarchy; publication skipped"
-            );
-            return Err(ErrorClass::Configuration);
-        };
-        positions.insert(id.to_owned(), position);
-    }
-    let bot_id = rest.current_bot_user_id().await.map_err(heal_error)?;
-    let guild_id: u64 = guild.parse().map_err(|_| ErrorClass::Configuration)?;
-    let bot_roles = rest
-        .member_role_ids(guild_id, bot_id)
-        .await
-        .map_err(heal_error)?;
-    let bot_highest = bot_roles
-        .iter()
-        .filter_map(|id| positions.get(id).copied())
-        .max();
-    let Some(bot_highest) = bot_highest else {
-        tracing::warn!(
-            job = "rank",
-            "rank self-heal cannot read the bot hierarchy; publication skipped"
-        );
-        return Err(ErrorClass::Configuration);
-    };
-    for grant in plan {
-        let position = positions.get(&grant.role_id).copied();
-        if position.is_none_or(|position| position >= bot_highest) {
-            tracing::warn!(
-                job = "rank",
-                member = grant.member_id.as_str(),
-                role = grant.key.label(),
-                "rank self-heal target at or above the bot; publication skipped"
-            );
-            return Err(ErrorClass::Configuration);
-        }
-    }
-    for grant in plan {
-        if publication_stopped(shutdown) {
-            return Ok(false);
-        }
-        let observed = rank_repair_member(rest, guild, &grant.member_id)
-            .await
-            .inspect_err(|_| {
-                tracing::warn!(
-                    job = "rank",
-                    "rank self-heal eligibility unverified; publication skipped"
-                );
-            })?;
-        let Some(member) = observed else {
-            continue;
-        };
-        if !plan_rank_heal(std::slice::from_ref(&member), &ladder, &[]).contains(grant) {
-            continue;
-        }
-        if publication_stopped(shutdown) {
-            return Ok(false);
-        }
-        rest.set_member_role(
-            guild,
-            &grant.member_id,
-            &grant.role_id,
-            true,
-            RANK_SELF_HEAL_AUDIT_REASON,
-        )
-        .await
-        .map_err(heal_error)?;
-        tracing::info!(
-            job = "rank",
-            member = grant.member_id.as_str(),
-            role = grant.key.label(),
-            "rank ladder self-heal grant applied; observation pending"
-        );
-    }
-    Ok(true)
-}
-
 /// Cancel queued/in-flight observations directly, without waiting for the job
 /// supervisor to abort us. Biased selection discards a simultaneously-ready REST
 /// result; publication fences also cover shutdown arriving during that poll.
 /// This cannot undo a database commit already submitted before shutdown.
-///
-/// `rank_heal` is the boot-resolved live-identity fence for the rank ladder
-/// self-heal: only the rank tick consults it, and only a permitted identity
-/// may grant roles. Every other kind ignores it.
 pub(crate) async fn run_once(
     kind: Kind,
     pool: &PgPool,
@@ -1212,7 +1150,6 @@ pub(crate) async fn run_once(
     guild: &str,
     observation: &ObservationLane,
     shutdown: &watch::Receiver<bool>,
-    rank_heal: bool,
 ) -> Result<(), ErrorClass> {
     let home_roles = if matches!(kind, Kind::Rank) && guild == LIVE_GUILD_ID {
         std::env::var_os(HOME_RANK_ROLE_IDS)
@@ -1224,7 +1161,6 @@ pub(crate) async fn run_once(
         home_roles
             .as_ref()
             .map(|value| value.to_str().unwrap_or_default()),
-        rank_heal,
     );
     tokio::select! {
         biased;
@@ -1255,16 +1191,29 @@ fn snapshot_age_exceeded(observed: time::OffsetDateTime, now: time::OffsetDateTi
     now - observed > MAX_SCHEDULED_EVENTS_SNAPSHOT_AGE
 }
 
-/// One Events snapshot attempt with the observation stamp injected.
-/// Production stamps `observed_at` from the real clock in [`snapshot_once`]
-/// immediately before the GET; age-bound tests inject a fixed stamp here
-/// instead of waiting for a slow response.
+/// One Events snapshot attempt.
 ///
 /// Whole-response gates, in order: the raw wire-body cap (including unknown
 /// fields and JSON-insignificant bytes), shape/normalization, then snapshot
 /// age before storage. Older-than-five-minute observations skip the whole
 /// replacement, including empty snapshots, with `StaleSnapshot`. The store's
 /// independent epoch claim still rejects older-than-committed observations.
+pub(crate) async fn snapshot_events(
+    pool: &PgPool,
+    rest: &ActionExecutor,
+    guild: &str,
+    newest: &NewestEvents,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(), ErrorClass> {
+    match read_events(rest, guild, newest).await? {
+        Some((read_at, events)) => save_events(pool, guild, shutdown, &read_at, &events).await,
+        None => Ok(()),
+    }
+}
+
+/// [`snapshot_events`] for a test that has no reminders. It sets the time of the read, so that
+/// it does not have to wait for a slow answer.
+#[cfg(test)]
 pub(crate) async fn snapshot_events_once(
     pool: &PgPool,
     rest: &ActionExecutor,
@@ -1272,21 +1221,56 @@ pub(crate) async fn snapshot_events_once(
     shutdown: &watch::Receiver<bool>,
     observed_at: &str,
 ) -> Result<(), ErrorClass> {
-    let (response, body_len) = get_with_body_len(
-        rest,
-        &format!("/guilds/{guild}/scheduled-events?with_user_count=true"),
-    )
-    .await?;
-    if body_len > MAX_SCHEDULED_EVENTS_BODY_BYTES {
+    let read = read_events(rest, guild, &NewestEvents::default()).await?;
+    let (_, events) = read.expect("the only list");
+    save_events(pool, guild, shutdown, observed_at, &events).await
+}
+
+/// The events in the body of an answer from Discord.
+fn event_list(body: &[u8], guild: &str) -> Result<Vec<ScheduledEvent>, ErrorClass> {
+    if body.len() > MAX_SCHEDULED_EVENTS_BODY_BYTES {
         return Err(ErrorClass::Rest);
     }
-    let raw = response
-        .as_array()
-        .ok_or(ErrorClass::Rest)?
+    let list: Vec<Value> = serde_json::from_slice(body).map_err(|_| ErrorClass::Rest)?;
+    let raw = list
         .iter()
         .map(|value| raw_event(value, guild))
         .collect::<Result<Vec<_>, _>>()?;
-    let events = normalize_events(&raw).ok_or(ErrorClass::Rest)?;
+    normalize_events(&raw).ok_or(ErrorClass::Rest)
+}
+
+/// Discord's current event list and when it was read, or `None` if `newest` has a list that was
+/// asked for later. `newest` gets the answer also when nobody waits for this read anymore, and
+/// knows until then that it is missing. An error means that there is no usable answer.
+pub(crate) async fn read_events(
+    rest: &ActionExecutor,
+    guild: &str,
+    newest: &NewestEvents,
+) -> Result<Option<(String, Vec<ScheduledEvent>)>, ErrorClass> {
+    let answer = Arc::new(std::sync::Mutex::new(Err(ErrorClass::Rest)));
+    let (heard, newest, server) = (answer.clone(), newest.clone(), guild.to_owned());
+    let rest = rest.hearing(move |sent_at| {
+        let (open, heard, server) = (newest.open_read(), heard.clone(), server.clone());
+        Box::new(move |body| {
+            let read = event_list(body, &server)
+                .map(|events| Some((open.0.learn(sent_at, &events)?, events)));
+            *heard.lock().unwrap_or_else(PoisonError::into_inner) = read;
+        })
+    });
+    let path = format!("/guilds/{guild}/scheduled-events?with_user_count=true");
+    Kind::Events.read(rest.get_job_json_by(&path, rest.boot_lane_deadline()).await)?;
+    let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::replace(&mut *answer, Err(ErrorClass::Rest))
+}
+
+/// Replace the stored events with a list that was read at `observed_at`.
+pub(crate) async fn save_events(
+    pool: &PgPool,
+    guild: &str,
+    shutdown: &watch::Receiver<bool>,
+    observed_at: &str,
+    events: &[ScheduledEvent],
+) -> Result<(), ErrorClass> {
     if publication_stopped(shutdown) {
         return Ok(());
     }
@@ -1301,7 +1285,7 @@ pub(crate) async fn snapshot_events_once(
         );
         return Ok(());
     }
-    match replace_events(pool, guild, observed_at, &events).await {
+    match replace_events(pool, guild, observed_at, events).await {
         Ok(None) => Ok(()),
         Ok(Some(skip)) => {
             tracing::warn!(
@@ -1325,24 +1309,20 @@ async fn snapshot_once(
     rank_config: RankLadderConfig<'_>,
 ) -> Result<(), ErrorClass> {
     if matches!(kind, Kind::Events) {
-        let fetched_at = now_iso();
-        return snapshot_events_once(pool, rest, guild, shutdown, &fetched_at).await;
+        return snapshot_events(pool, rest, guild, &observation.events, shutdown).await;
     }
     let mut lane = observation.lock().await;
     if publication_stopped(shutdown) {
         return Ok(());
     }
     let previous = lane.take();
+    let tick_started_at = now_iso();
     let Some(windows) = read_raid_windows(pool, guild)
         .await
         .map_err(|_| ErrorClass::Database)?
     else {
         tracing::info!(
-            job = if matches!(kind, Kind::Counter) {
-                "counter"
-            } else {
-                "rank"
-            },
+            job = kind.name(),
             "raid history ungrounded; publication skipped"
         );
         return Ok(());
@@ -1350,13 +1330,23 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    let current_generation = observation.watch.generation();
-    let mut observed = match previous {
-        Some(previous) if previous.is_current(guild, Instant::now(), current_generation) => {
-            previous
+    let max_age = if observation.watch.is_live() {
+        ROSTER_RECONCILE_INTERVAL
+    } else {
+        MAX_SHARED_ROSTER_AGE
+    };
+    let generation = observation.watch.generation();
+    let (observed, settled) = match previous {
+        Some(previous) if previous.is_current(guild, Instant::now(), generation, max_age) => {
+            (previous, true)
         }
-        _ => match scan_roster(kind, rest, guild, observation).await? {
-            Some(scanned) => scanned,
+        _ => match scan_roster(kind, tick_started_at, rest, guild, observation).await? {
+            Some(scanned) => {
+                let settled = observation
+                    .watch
+                    .settles(scanned.generation, &scanned.members);
+                (scanned, settled)
+            }
             None => return Ok(()),
         },
     };
@@ -1373,88 +1363,36 @@ async fn snapshot_once(
         write_counter(pool, guild, &now_iso(), count)
             .await
             .map_err(|_| ErrorClass::Database)?;
-        *lane = Some(observed);
+        if settled {
+            *lane = Some(observed);
+        }
         return Ok(());
     }
-    let guild_object = get(rest, &format!("/guilds/{guild}")).await?;
+    let (guild_object, _) = kind.read(
+        rest.get_job_json_by(&format!("/guilds/{guild}"), rest.boot_lane_deadline())
+            .await,
+    )?;
     let ladder = rank_config.resolve(guild, &guild_object)?;
-    let mut snapshot =
+    let snapshot =
         build_community_snapshot(&observed.members, &ladder, &windows).ok_or(ErrorClass::Rest)?;
-    if !snapshot.nested && observed.started_at.elapsed() > MAX_SHARED_ROSTER_AGE {
-        observed = match scan_roster(kind, rest, guild, observation).await? {
-            Some(scanned) => scanned,
-            None => return Ok(()),
-        };
-        if publication_stopped(shutdown) {
-            return Ok(());
-        }
-        snapshot = build_community_snapshot(&observed.members, &ladder, &windows)
-            .ok_or(ErrorClass::Rest)?;
-    }
-    let mut healed = false;
-    if !snapshot.nested {
-        if !rank_config.may_heal() {
-            tracing::warn!(
-                job = "rank",
-                "rank ladder not nested; self-heal refused for this identity; publication skipped"
-            );
-            return Err(ErrorClass::Configuration);
-        }
-        let mut members = std::mem::take(&mut observed.members);
-        healed = true;
-        let plan = plan_rank_heal(&members, &ladder, &windows);
-        if !heal_rank_ladder(rest, guild, &guild_object["roles"], &plan, shutdown).await? {
-            return Ok(());
-        }
-        let mut affected: Vec<&str> = plan.iter().map(|grant| grant.member_id.as_str()).collect();
-        affected.sort_unstable();
-        affected.dedup();
-        for member_id in affected {
-            if publication_stopped(shutdown) {
-                return Ok(());
-            }
-            let observed = rank_repair_member(rest, guild, member_id)
-                .await
-                .inspect_err(|_| {
-                    tracing::warn!(
-                        job = "rank",
-                        "rank self-heal post-repair state unverified; publication skipped"
-                    );
-                })?;
-            if let Some(observed) = observed {
-                let member = members
-                    .iter_mut()
-                    .find(|member| member.user_id == member_id)
-                    .ok_or(ErrorClass::Rest)?;
-                *member = observed;
-            } else {
-                members.retain(|member| member.user_id != member_id);
-            }
-        }
-        snapshot = build_community_snapshot(&members, &ladder, &windows).ok_or(ErrorClass::Rest)?;
-        if !snapshot.nested {
-            tracing::warn!(
-                job = "rank",
-                "rank ladder still not nested after self-heal; publication skipped"
-            );
-            return Err(ErrorClass::Configuration);
-        }
-        tracing::info!(
-            job = "rank",
-            "rank ladder self-healed: verified observed nested roles"
-        );
-    }
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    write_rank_snapshot(pool, guild, &now_iso(), &snapshot)
-        .await
-        .map_err(|error| match error {
-            WebsiteStoreError::Invariant { .. } => ErrorClass::Configuration,
-            _ => ErrorClass::Database,
-        })?;
-    if !healed {
-        *lane = Some(observed);
+    match write_rank_snapshot_at(pool, guild, &observed.observed_at, &now_iso(), &snapshot).await {
+        Ok(()) => {
+            if settled {
+                *lane = Some(observed);
+            }
+            Ok(())
+        }
+        Err(WebsiteStoreError::Stale) => {
+            tracing::warn!(
+                job = "rank",
+                "a newer snapshot is already published; publication skipped"
+            );
+            Ok(())
+        }
+        Err(WebsiteStoreError::Invariant { .. }) => Err(ErrorClass::Configuration),
+        Err(WebsiteStoreError::Db(_)) => Err(ErrorClass::Database),
     }
-    Ok(())
 }

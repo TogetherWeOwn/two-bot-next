@@ -31,6 +31,8 @@ use two_bot_discord::automod::{partial_edit_delivery, PartialEdit};
 use two_bot_discord::automod_activation::{
     Activation, ActivationOutcome, AutomodActivation, AutomodFacts, RestAutomodFacts,
 };
+use two_bot_discord::automod_lane::LAST_START;
+use two_bot_discord::executor::MODERATION_TIMEOUT_MS;
 use two_bot_discord::ActionExecutor;
 
 use crate::jobs::{self, Job};
@@ -45,9 +47,15 @@ const EXPIRY_CADENCE: Duration = Duration::from_secs(60);
 
 /// Bound on one delivery's claim writes, REST reads and mutations. The worker's
 /// own deadline (20 s including the checkpoint) is fatal; this keeps a slow
-/// Discord from taking the shard down. A timed-out claim stays unsettled for
-/// recorded reconciliation and is never resent.
+/// Discord from taking the shard down. A timed-out claim stays unsettled. Once
+/// its mutation started it waits for recorded reconciliation and is never resent.
 pub(crate) const PROCESS_MAX: Duration = Duration::from_secs(12);
+
+// This bound never cuts a delete that has waited for the send lane. After the answer it
+// has a second to give the lane back, as long as the executor gives a read.
+const _: () = assert!(
+    LAST_START.as_millis() + MODERATION_TIMEOUT_MS as u128 + 1_000 <= PROCESS_MAX.as_millis()
+);
 
 /// Gates resolved from configuration. Owen and the protected roles come from
 /// the moderation settings, never from `TWO_AUTOMOD_ENFORCE`.
@@ -243,6 +251,18 @@ pub(crate) fn build(
     ))
 }
 
+/// From now on, automod claims and violations write only while the gateway
+/// session record is as `store` left it (#3880).
+pub(crate) fn follow(
+    activation: &ProductionAutomod,
+    store: two_bot_cutover::gateway_session::GatewaySessionStore,
+) {
+    activation.ledger().set_record_guard(Arc::new(move || {
+        let store = store.clone();
+        Box::pin(async move { store.hold_record().await })
+    }));
+}
+
 /// Parse a gateway delivery timestamp, refusing unparseable input: a
 /// broken clock must never anchor age math at epoch 0. Callers drop the
 /// delivery from automod inspection on `None`, the same way an
@@ -338,6 +358,25 @@ pub(crate) async fn process<L: AutomodClaimLedger, F: AutomodFacts>(
                 trigger: capture,
             }
         }
+    }
+}
+
+/// [`process`] with a ledger for a delivery that names somebody who is not on record.
+/// It has no verdict, because neither the funnel nor a trigger sees the message.
+pub(crate) async fn process_unrecorded<L, F, T>(
+    activation: &AutomodActivation<L, F>,
+    ledger: &T,
+    delivery: MessageDelivery,
+    at_iso: &str,
+) where
+    L: AutomodClaimLedger,
+    F: AutomodFacts,
+    T: AutomodClaimLedger,
+{
+    refresh_from_poller(activation, delivery.guild_id.as_deref());
+    let processed = activation.process_with(ledger, delivery, at_iso);
+    if tokio::time::timeout(PROCESS_MAX, processed).await.is_err() {
+        warn!("automod delivery timed out; it has no claim");
     }
 }
 

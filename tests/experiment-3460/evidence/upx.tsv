@@ -1,0 +1,16 @@
+round	program	start_s	RssAnon_kB	RssFile_kB
+0	base	0.46	1444	9748
+0	upx-nrv	1.79	22012	2076
+0	upx-lzma	7.25	22008	2136
+1	base	0.41	1444	9728
+1	upx-nrv	1.78	22016	2144
+1	upx-lzma	6.68	22012	2224
+2	base	0.58	1444	10556
+2	upx-nrv	2.51	22012	2336
+2	upx-lzma	6.85	22012	2320
+3	base	0.38	1448	10400
+3	upx-nrv	1.8	22016	2204
+3	upx-lzma	6.77	22012	2284
+4	base	0.38	1440	10304
+4	upx-nrv	1.8	22016	2252
+4	upx-lzma	6.95	22012	2260

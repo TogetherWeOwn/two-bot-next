@@ -1,5 +1,5 @@
 //! Two owned scratch DATABASES on agent-testdb only. Never read an app URL.
-//! cargo test -p two-bot-cutover --test legacy_copy_db --locked -- --ignored
+//! cargo test -p two-bot-cutover --test legacy_copy_db --locked
 use serde_json::Value;
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
 use sqlx::{PgPool, Row};
@@ -33,6 +33,7 @@ impl Pair {
         let options = guarded_target(
             &format!("postgres://agent_test:@agent-testdb:5432/{}", names[0]),
             false,
+            two_bot_core::database_tls::TlsPolicy::LocalOnly,
         )?
         .ssl_mode(PgSslMode::Disable)
         .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -418,7 +419,6 @@ async fn scenarios(source: PgPool, target: PgPool) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb or the CI service, never staging/production"]
 async fn two_database_copy_acceptance() -> TestResult {
     let pair = Pair::new().await?;
     let source = pair.source.clone();

@@ -11,3 +11,7 @@ fn every_chronology_and_precision_permutation_and_prefix() {
 fn replay_preserves_identity_attribution_metadata_and_presence() {
     contract::replay(&MemStore::new);
 }
+#[test]
+fn in_memory_store_keeps_the_whole_contract() {
+    contract::run(MemStore::new);
+}

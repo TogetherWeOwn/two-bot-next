@@ -43,11 +43,11 @@
 //! provider call, no real credential, `DATABASE_URL` never consulted.
 
 use std::collections::HashSet;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres, Row};
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_core::voice_assistant_cap::{CapDecision, MONTHLY_BUILD_LIMIT};
 use two_bot_core::Snowflake;
 use two_bot_store::{migrate, PgAssistantCapLedger, DB_POOL_MAX};
@@ -72,7 +72,8 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL for DB tests");
-        let options = PgConnectOptions::from_str(&url).expect("invalid TEST_DATABASE_URL");
+        let options =
+            connect_options(&url, TlsPolicy::LocalOnly).expect("invalid TEST_DATABASE_URL");
         let ci_container = std::env::var("CI").as_deref() == Ok("true")
             && matches!(options.get_host(), "localhost" | "127.0.0.1" | "postgres");
         assert!(
@@ -150,7 +151,6 @@ async fn fill_to_cap(ledger: &PgAssistantCapLedger, guild: Snowflake, now: i64) 
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn migration_creates_monthly_builds_table_and_is_idempotent() {
     let fx = Fixture::new().await;
     migrate(&fx.pool)
@@ -177,7 +177,6 @@ async fn migration_creates_monthly_builds_table_and_is_idempotent() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn cap_refusal_at_the_limit_counts_nothing() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -200,7 +199,6 @@ async fn cap_refusal_at_the_limit_counts_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn month_rollover_after_cap_december_to_january() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -222,7 +220,6 @@ async fn month_rollover_after_cap_december_to_january() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn guilds_are_isolated() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -250,7 +247,6 @@ async fn guilds_are_isolated() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn counts_survive_a_new_ledger_instance() {
     let fx = Fixture::new().await;
     {
@@ -274,7 +270,6 @@ async fn counts_survive_a_new_ledger_instance() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn concurrent_attempts_never_exceed_the_cap() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -319,7 +314,6 @@ async fn concurrent_attempts_never_exceed_the_cap() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn zero_guild_is_refused_and_writes_nothing() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -339,7 +333,6 @@ async fn zero_guild_is_refused_and_writes_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn clock_before_the_stored_month_is_refused_and_writes_nothing() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();

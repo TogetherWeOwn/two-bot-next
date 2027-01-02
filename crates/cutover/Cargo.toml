@@ -3,6 +3,7 @@ test = [
     { name = "it", path = "tests/it/main.rs" },
     { name = "admission_configuration", path = "tests/admission_configuration.rs" },
     { name = "audit_switch_cli", path = "tests/audit_switch_cli.rs" },
+    { name = "backfill_snapshots", path = "tests/backfill_snapshots.rs" },
     { name = "cutover_rehearsal", path = "tests/cutover_rehearsal.rs" },
     { name = "dedupe_events_cli", path = "tests/dedupe_events_cli.rs" },
     { name = "fail_open_refusal_acceptance", path = "tests/fail_open_refusal_acceptance.rs" },
@@ -11,10 +12,14 @@ test = [
     { name = "gate_stuck_report", path = "tests/gate_stuck_report.rs" },
     { name = "gateway_batch_journal_acceptance", path = "tests/gateway_batch_journal_acceptance.rs" },
     { name = "gateway_force_identify_cli", path = "tests/gateway_force_identify_cli.rs" },
+    { name = "gateway_milestone_rollback", path = "tests/gateway_milestone_rollback.rs" },
+    { name = "gateway_shared_milestones", path = "tests/gateway_shared_milestones.rs" },
+    { name = "gateway_two_bots", path = "tests/gateway_two_bots.rs" },
     { name = "guild_window_pool_cli_acceptance", path = "tests/guild_window_pool_cli_acceptance.rs" },
     { name = "hotpath_bounds_behavioral_acceptance", path = "tests/hotpath_bounds_behavioral_acceptance.rs" },
     { name = "hotpath_bounds_marker_acceptance", path = "tests/hotpath_bounds_marker_acceptance.rs" },
     { name = "hotpath_review_regressions", path = "tests/hotpath_review_regressions.rs" },
+    { name = "invariants_db", path = "tests/invariants_db.rs" },
     { name = "legacy_copy_db", path = "tests/legacy_copy_db.rs" },
     { name = "legacy_tls_fence", path = "tests/legacy_tls_fence.rs" },
     { name = "legacy_verify_db", path = "tests/legacy_verify_db.rs" },
@@ -25,6 +30,7 @@ test = [
     { name = "pipeline_durability", path = "tests/pipeline_durability.rs" },
     { name = "privacy_concurrent_taps_acceptance", path = "tests/privacy_concurrent_taps_acceptance.rs" },
     { name = "privacy_opt_out", path = "tests/privacy_opt_out.rs" },
+    { name = "privacy_opt_out_analytics", path = "tests/privacy_opt_out_analytics.rs" },
     { name = "privacy_service", path = "tests/privacy_service.rs" },
     { name = "raid_audit_capacity_acceptance", path = "tests/raid_audit_capacity_acceptance.rs" },
     { name = "raid_audit_lock", path = "tests/raid_audit_lock.rs" },
@@ -37,6 +43,9 @@ test = [
     { name = "retention_raw_expiry_bounds", path = "tests/retention_raw_expiry_bounds.rs" },
     { name = "rollback_delta_db", path = "tests/rollback_delta_db.rs" },
     { name = "rollback_delta_import_acceptance", path = "tests/rollback_delta_import_acceptance.rs" },
+    { name = "rollback_delta_members", path = "tests/rollback_delta_members.rs" },
+    { name = "rollback_erased_members", path = "tests/rollback_erased_members.rs" },
+    { name = "rollback_import_locks", path = "tests/rollback_import_locks.rs" },
     { name = "safety_flags_cli", path = "tests/safety_flags_cli.rs" },
     { name = "secret_connection", path = "tests/secret_connection.rs" },
     { name = "self_role_store", path = "tests/self_role_store.rs" },
@@ -77,6 +86,7 @@ two-bot-discord = { version = "0.4.0", path = "../discord" }
 # Store chain source of truth: the migrate runner plans/applies/verifies the
 # store migrations under their own ledger without re-implementing the set.
 two-bot-store = { version = "0.4.0", path = "../store" }
+futures-util = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }
 # Preserve JSON syntax kinds and exact numeric tokens during parity checks.
@@ -96,6 +106,8 @@ libc = "0.2.189"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# `db` for the scheduled-message retry functions.
+two-bot-discord = { version = "0.4.0", path = "../discord", features = ["db"] }
 two-bot-testsupport = { version = "0.4.0", path = "../testsupport" }
 
 [[bin]]
@@ -147,12 +159,20 @@ name = "raid-list"
 path = "src/bin/raid_list.rs"
 
 [[bin]]
+name = "privacy-opt-out"
+path = "src/bin/privacy_opt_out.rs"
+
+[[bin]]
 name = "raid-remove"
 path = "src/bin/raid_remove.rs"
 
 [[bin]]
 name = "gateway-force-identify"
 path = "src/bin/gateway_force_identify.rs"
+
+[[bin]]
+name = "leaderboard-support-hide"
+path = "src/bin/leaderboard_support_hide.rs"
 
 [[bin]]
 name = "reengagement-list"

@@ -112,6 +112,8 @@ notification list, retry delivery or hold the next owned turn.
 
 1. Locate `container_unready_alert` in the affected environment's Worker logs.
    Check the streak and status; do not treat a healthy `/health` as recovery.
+   Server purges wait while the bot is not connected. Check at once
+   [how long they can wait](runbook.md#how-long-a-held-deletion-can-wait).
 2. Correlate existing Container/gateway logs for disconnect/reconnect, invalid
    gateway configuration, startup failure or repeated identification errors.
    Do not fetch or paste credentials. This monitor observes readiness only;

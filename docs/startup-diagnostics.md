@@ -1,8 +1,8 @@
 # Startup diagnostics and Neon URL compatibility
 
 The runtime accepts Neon's libpq `channel_binding` query option, including
-URL-decoded and repeated keys. The shared `database_url::connect_options` boundary
-validates every key, then removes **all** `channel_binding` pairs before SQLx 0.9
+URL-decoded and repeated keys. The shared `database_tls::connect_options` boundary
+validates every key, enforces the caller's TLS policy, then removes **all** `channel_binding` pairs before SQLx 0.9
 parses the URL. Neither keys' values nor raw driver errors are logged. Unknown
 options still fail closed; SSL-mode validation and TLS configuration are unchanged.
 
@@ -136,6 +136,12 @@ waited for the lane`, with `blocked_attempts`, `waited_ms` and `recovered`; a re
 that still fails logs `gateway bootstrap read failed` with the read (`step`) and a
 fixed `cause` token (`admission_blocked`, `timeout`, `rate_limited`,
 `unavailable`, `rejected`, `guard_*`).
+
+If Discord answers that the bot cannot see its configured server, the gateway connects
+without it and logs `configured server is not visible, gateway connects without it`. The
+command registry is published once the bot is in the server. Only the connection can
+tell whether the bot was removed, and server retention waits for that. See
+[configured guild absent](runbook.md#alert-configured-guild-absent).
 
 The shard runner also logs `startup_phase_finished` timings for its checkpoint read,
 command registry publication, and gateway opening through the first authenticated

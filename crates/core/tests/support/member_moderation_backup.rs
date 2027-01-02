@@ -15,7 +15,17 @@ use super::{accepted_unban, ban_state, cleanup, database, generation, unban_stat
 
 async fn backup_database() -> (PgPool, PgPool, String) {
     let (admin, pool, schema) = database().await;
-    for table in dump_file::DUMP_TABLES {
+    // A restore reads and writes the purge queue by its real columns (0438, 0513).
+    sqlx::raw_sql(
+        "CREATE TABLE retention_guild_purge_queue (guild_id TEXT PRIMARY KEY, \
+         enqueued_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), \
+         removal_id UUID NOT NULL DEFAULT gen_random_uuid())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rowless = dump_file::ROWLESS_ALLOCATORS.iter().map(|(table, _)| table);
+    for table in dump_file::DUMP_TABLES.iter().chain(rowless) {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(*table)
             .fetch_one(&pool)
@@ -118,7 +128,6 @@ async fn moderation_snapshot(pool: &PgPool) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn ownership_round_trip_quarantines_expiries_and_preserves_destination_history() {
     let (admin, source, schema) = backup_database().await;
     seed(&source).await;
@@ -220,7 +229,6 @@ async fn ownership_round_trip_quarantines_expiries_and_preserves_destination_his
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn restore_refuses_each_destination_evidence_kind_without_writes() {
     let (admin, source, schema) = backup_database().await;
     seed(&source).await;
@@ -342,7 +350,6 @@ fn legacy_without_ownership(source: &Path, target: &Path) {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn old_v3_restore_quarantines_without_inventing_acceptance() {
     let (admin, source, schema) = backup_database().await;
     seed(&source).await;

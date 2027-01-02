@@ -39,15 +39,29 @@ async fn retention_pending_actual_fetch_is_bounded_independently_of_output_cap()
     for index in 0..60 {
         pending(db.pool(), index).await;
     }
-    let (report, receipts) =
-        Queries::capture(run_retention(db.pool(), RetentionMode::DryRun)).await;
-    let report = report.unwrap();
-    assert_eq!(report.deletions_completed, 25);
-    assert!(report.pending_truncated);
-    assert_fetch_bound(
-        &receipts,
-        |q| q.contains("select request_id") && q.contains("from retention_deletion_requests"),
-        26,
-    );
+    sqlx::query(
+        "UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours'
+         WHERE request_id >= 'pending-010'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
+        let (report, receipts) = Queries::capture(run_retention(db.pool(), mode)).await;
+        let report = report.unwrap();
+        assert_eq!(report.deletions_completed, 25);
+        assert!(report.pending_truncated);
+        assert_eq!(report.deletions_overdue, 50, "all are counted");
+        assert_fetch_bound(
+            &receipts,
+            |q| q.contains("select request_id") && q.contains("from retention_deletion_requests"),
+            26,
+        );
+        assert_fetch_bound(
+            &receipts,
+            |q| q.contains("from retention_deletion_requests"),
+            26,
+        );
+    }
     db.close().await.unwrap();
 }

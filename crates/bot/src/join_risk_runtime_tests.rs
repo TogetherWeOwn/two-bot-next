@@ -1,5 +1,5 @@
 //! Join-risk runtime acceptance against the mock Discord double. The worker
-//! test is ignored and runs only on agent-testdb / the CI service container.
+//! test runs only on agent-testdb / the CI service container.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -382,7 +382,6 @@ impl TestSchema {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn join_risk_worker_posts_persisted_flags_once_and_ignores_the_rest() {
     let db = TestSchema::new().await;
     let store = JoinRiskStore::from_pool(db.pool.clone());
@@ -417,7 +416,6 @@ async fn join_risk_worker_posts_persisted_flags_once_and_ignores_the_rest() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn join_risk_worker_without_send_permission_logs_only_and_never_retries() {
     let db = TestSchema::new().await;
     let store = JoinRiskStore::from_pool(db.pool.clone());

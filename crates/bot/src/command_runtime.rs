@@ -46,30 +46,36 @@
 //! is deferred when automations enable dynamic commands.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     future::Future,
     ops::Deref,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, PoisonError, RwLock,
+        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
     },
     time::Duration,
 };
 
 use crate::member_runtime::MemberRuntime;
+use crate::reaction_queue::{Reaction, ReactionQueue, RETRY_EVERY};
 use crate::self_role_handlers::SelfRoleService;
-use sqlx::{Pool, Postgres};
+use futures_util::future::BoxFuture;
+use sqlx::{PgConnection, Pool, Postgres};
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 use twilight_gateway::Event;
 use twilight_model::{
     application::interaction::{
         application_command::CommandOptionValue, Interaction, InteractionData, InteractionType,
     },
     channel::message::{Message, MessageFlags},
-    gateway::GatewayReaction,
+    gateway::payload::incoming::GuildCreate,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
+    id::{
+        marker::{ChannelMarker, GuildMarker, MessageMarker},
+        Id,
+    },
 };
 use two_bot::voice_rooms::voice_claims_custom_id;
 use two_bot_core::{
@@ -92,6 +98,7 @@ use two_bot_core::{
     },
     funnel::now_millis_for_test,
     help::{canonical_help_selector, unknown_help_branch_correction, unknown_help_correction},
+    lfg_store,
     moderation::ModerationAction,
     router::replies::{InteractionReply, EXPIRED_COMPONENT_REPLY},
     settings::LiveSettings,
@@ -110,7 +117,14 @@ use two_bot_discord::{
     publish_commands, register_channel_handlers, response_for_slash, route_interaction,
     ActionExecutor, ChannelModerationRuntime, DiscordError, LevelingRuntime, RoutedInteraction,
 };
-use two_bot_discord::{executor::InteractionAck, interactions::text_response};
+use two_bot_discord::{
+    executor::{InteractionAck, BLOCKED_RETRY_SLEEP_MS, MODERATION_TIMEOUT_MS},
+    interactions::text_response,
+    repost::{
+        claim_sticky, release_sticky_post, FailedPost, GoneSticky, NotPosted, StickyChange,
+        UnclearClaim,
+    },
+};
 
 use crate::activation::BootActivation;
 use crate::db_log::{
@@ -119,23 +133,26 @@ use crate::db_log::{
 use crate::interaction_admission::{
     accepts_busy_reply, is_privileged, UserSlots, BUSY_REPLY, PER_USER_IN_FLIGHT,
 };
+use crate::sticky_cleanup::{StickyCleanup, SAVE_PAUSE};
 
 /// Audit-log reason for retiring the previous sticky (legacy audits carry a
 /// free-text reason; kept short — `audit_reason` caps at 512 chars).
-const RETIRE_REASON: &str = "sticky re-post";
+pub(crate) const RETIRE_REASON: &str = "sticky re-post";
 /// Reason for deleting a replacement post whose claim moved on.
-const ORPHAN_REASON: &str = "sticky re-post rolled back";
+pub(crate) const ORPHAN_REASON: &str = "sticky re-post rolled back";
 /// Bounded diagnostic code logged when a re-post attempt leaves delivery
 /// uncertainty behind (the store fence stays armed — no retry until an
 /// administrator reconfigures). Fixed vocabulary; the log line carries ids
 /// and cause tokens only, never the sticky body, tokens or member content.
-const UNCERTAIN_DELIVERY_CODE: &str = "sticky_delivery_uncertain";
+pub(crate) const UNCERTAIN_DELIVERY_CODE: &str = "sticky_delivery_uncertain";
 /// Recovery next action for [`UNCERTAIN_DELIVERY_CODE`]: inspect the channel
 /// and resolve any possible orphan before explicitly resetting the sticky.
 /// Never wait out the lease or blindly resend — the fence outlives both.
-const UNCERTAIN_DELIVERY_NEXT_ACTION: &str = "inspect_channel_before_sticky_reset";
+pub(crate) const UNCERTAIN_DELIVERY_NEXT_ACTION: &str = "inspect_channel_before_sticky_reset";
 /// Reason for the `/sticky-remove` Discord cleanup delete.
 const REMOVE_REASON: &str = "sticky-remove";
+/// The bot gives a claim back once more after this time, in case the database got it late.
+const LATE_CLAIM: Duration = Duration::from_secs(60);
 /// Safe reply when the store fails — never leak sqlx internals to Discord.
 const STORE_FAILURE_REPLY: &str = "Sticky command failed; try again.";
 /// Same shape for the feed slice's store failures.
@@ -178,21 +195,83 @@ impl InteractionHandler for SliceHandler {
 pub type VoiceKickVote =
     Arc<dyn Fn(Interaction) -> Pin<Box<dyn Future<Output = bool> + Send + 'static>> + Send + Sync>;
 pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
+pub(crate) type ForgetMemberMilestones = dyn Fn(u64, u64) + Send + Sync;
 
 /// Separate admission budgets prevent message bursts or registry pacing from
-/// consuming interaction acknowledgement capacity. No queued/spawned waiters.
+/// consuming interaction acknowledgement capacity. No queued/spawned waiters, with two
+/// exceptions. In the registry lane a publication for a return to the configured server
+/// waits for the one that Discord may still be refusing; `registry_synced` puts them in
+/// order. Role-menu reactions wait in a bounded [`ReactionQueue`].
 /// `PRIVILEGED` is reserved for permission-gated slash commands from members who
 /// hold the permission; open interactions never enter it, so a burst of them
 /// cannot starve moderation. `BUSY` carries the one-call "busy" replies.
 /// `REACTIONS` keeps self-role reaction bursts off the message lane, so neither
 /// burst can discard the other's automations.
-pub(crate) const DISPATCH_LIMITS: [usize; 6] = [16, 16, 1, 8, 8, 8];
+/// `TEXT_COMMANDS` takes every `!word` message. An answer keeps its slot while it
+/// waits for the send lane, so a burst of them must not use up `MESSAGES`.
+/// `LFG_DELETES` runs one serialized coalescing drainer for deleted LFG post
+/// cleanup so deletion bursts and `lfg_posts` contention never touch `MESSAGES`
+/// and hold at most one feature-pool connection.
+pub(crate) const DISPATCH_LIMITS: [usize; 8] = [16, 16, 2, 8, 8, 8, 64, 1];
 pub(crate) const LANE_MESSAGES: usize = 0;
 pub(crate) const LANE_INTERACTIONS: usize = 1;
 const LANE_REGISTRY: usize = 2;
 pub(crate) const LANE_PRIVILEGED: usize = 3;
 pub(crate) const LANE_BUSY: usize = 4;
 pub(crate) const LANE_REACTIONS: usize = 5;
+pub(crate) const LANE_TEXT_COMMANDS: usize = 6;
+pub(crate) const LANE_LFG_DELETES: usize = 7;
+
+const LFG_DELETE_QUEUE_LIMIT: usize = 8_192;
+const LFG_DELETE_BATCH_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct LfgDeleteQueue {
+    order: VecDeque<u64>,
+    by_channel: HashMap<u64, Vec<u64>>,
+    queued: usize,
+    active: bool,
+    generation: u64,
+}
+
+impl LfgDeleteQueue {
+    fn push(&mut self, channel: u64, messages: &[Id<MessageMarker>]) -> bool {
+        if self.queued.saturating_add(messages.len()) > LFG_DELETE_QUEUE_LIMIT {
+            return false;
+        }
+        let entry = self.by_channel.entry(channel).or_insert_with(|| {
+            self.order.push_back(channel);
+            Vec::with_capacity(messages.len())
+        });
+        entry.extend(messages.iter().map(|id| id.get()));
+        self.queued += messages.len();
+        true
+    }
+
+    fn pop_batch(&mut self, limit: usize) -> Option<(u64, Vec<u64>)> {
+        while let Some(channel) = self.order.pop_front() {
+            let Some(ids) = self.by_channel.get_mut(&channel) else {
+                continue;
+            };
+            if ids.len() <= limit {
+                if let Some(ids) = self.by_channel.remove(&channel) {
+                    self.queued -= ids.len();
+                    return Some((channel, ids));
+                }
+            } else {
+                let taken: Vec<u64> = ids.drain(..limit).collect();
+                self.queued -= taken.len();
+                self.order.push_back(channel);
+                return Some((channel, taken));
+            }
+        }
+        None
+    }
+}
+
+/// Restriction replies to other guilds in flight at once. They use no lane, so
+/// another guild cannot fill one or add to this guild's drop counters.
+const OTHER_GUILD_REPLIES: usize = 2;
 
 const _: () = assert!(
     PER_USER_IN_FLIGHT < DISPATCH_LIMITS[LANE_REACTIONS],
@@ -207,8 +286,19 @@ const SATURATION_LOG_WINDOW_SECS: u64 = 60;
 #[derive(Default)]
 struct DispatchTasks {
     stopped: bool,
+    /// Kept after it ends, because one process does this work once.
+    sticky_start: Option<tokio::task::AbortHandle>,
+    sticky_cleanup: Option<tokio::task::AbortHandle>,
     help: help_ingress::HelpTasks,
+    lfg_deletes: LfgDeleteQueue,
     lanes: [Vec<tokio::task::AbortHandle>; DISPATCH_LIMITS.len()],
+    other_guild_replies: Vec<tokio::task::AbortHandle>,
+    sticky_waits: HashMap<u64, StickyWait>,
+    /// The last post that Discord answered per channel while its settlement task runs.
+    /// Kept independently of `StickyWait` so a timed-out or cancelled handler cannot drop
+    /// a receipt that a concurrent `/sticky` or `/sticky-remove` must save first.
+    sticky_last_posts: HashMap<u64, PostedSticky>,
+    sticky_tasks: Vec<tokio::task::AbortHandle>,
     /// Per-lane drops (test-visible mirror of the global
     /// `two_bot_dispatch_drops_total{lane}` counter, incremented alongside by
     /// `DispatchTasks::record_drop`; fairness drops share their lane's
@@ -217,7 +307,132 @@ struct DispatchTasks {
     last_drop_log: Option<std::time::Instant>,
 }
 
+#[derive(Default)]
+struct StickyWait {
+    newest_message: u64,
+    waiting: Option<tokio::task::AbortHandle>,
+    retry: Option<StickyRetry>,
+    running_reposts: usize,
+}
+
+#[derive(Clone)]
+struct PostedSticky {
+    message_id: String,
+    posted_at: i64,
+    claim_token: String,
+}
+
+struct StickyRetry {
+    attempt: u64,
+    rate_limited: bool,
+}
+
+impl StickyWait {
+    fn cancel_wait(&mut self) {
+        if let Some(wait) = self.waiting.take() {
+            wait.abort();
+        }
+    }
+
+    fn cancel_rate_limit(&mut self) {
+        if self.retry.as_ref().is_some_and(|retry| retry.rate_limited) {
+            self.cancel_wait();
+            self.retry = None;
+        }
+    }
+
+    fn start_repost<'a>(
+        &mut self,
+        tasks: &'a Mutex<DispatchTasks>,
+        channel: u64,
+    ) -> RunningRepost<'a> {
+        self.running_reposts += 1;
+        RunningRepost { tasks, channel }
+    }
+}
+
+struct RunningRepost<'a> {
+    tasks: &'a Mutex<DispatchTasks>,
+    channel: u64,
+}
+
+impl Drop for RunningRepost<'_> {
+    fn drop(&mut self) {
+        let Ok(mut tasks) = self.tasks.lock() else {
+            return;
+        };
+        let Some(state) = tasks.sticky_waits.get_mut(&self.channel) else {
+            return;
+        };
+        state.running_reposts -= 1;
+        if state.running_reposts == 0 && state.waiting.is_none() {
+            tasks.sticky_waits.remove(&self.channel);
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestServices {
+    self_roles: Option<Arc<SelfRoleService>>,
+    tickets: Option<Arc<crate::ticket_runtime::TicketRuntime>>,
+    member: Option<Arc<MemberRuntime>>,
+}
+
+#[derive(Clone, Copy)]
+enum SettlementHandoff {
+    Waiting,
+    CallerGone,
+    Settled(bool),
+}
+
+struct SettlementGuard {
+    handoff: Arc<Mutex<SettlementHandoff>>,
+    runtime: Arc<CommandRuntime>,
+    channel_id: String,
+    message_id: String,
+    armed: bool,
+}
+
+impl Drop for SettlementGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self
+            .handoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *state {
+            SettlementHandoff::Settled(true) => {
+                *state = SettlementHandoff::CallerGone;
+                drop(state);
+                self.runtime
+                    .repost_sticky_below(&self.channel_id, &self.message_id);
+            }
+            SettlementHandoff::Waiting => {
+                *state = SettlementHandoff::CallerGone;
+            }
+            SettlementHandoff::Settled(false) | SettlementHandoff::CallerGone => {}
+        }
+    }
+}
+
+enum StickyLook<'a> {
+    First,
+    AfterWait,
+    AfterRefusal(&'a mut Instant),
+}
+
 impl DispatchTasks {
+    /// Box only admitted work so all lanes share one Tokio task implementation.
+    fn start_worker(&mut self, lane: usize, work: BoxFuture<'static, ()>) {
+        let task = tokio::spawn(work);
+        self.lanes[lane].push(task.abort_handle());
+        #[cfg(test)]
+        crate::command_runtime_tests::capture_dispatch_worker(task);
+    }
+
     /// Record a refused event on `lanes`: increment each lane's drop counter
     /// (test-visible mirror of the global `two_bot_dispatch_drops_total{lane}`
     /// counter, incremented alongside) and emit at most one `warn!` per 60 s
@@ -227,8 +442,13 @@ impl DispatchTasks {
     fn record_drop(&mut self, lanes: &[usize], reason: &'static str, message: &'static str) {
         for &lane in lanes {
             self.drops[lane] = self.drops[lane].saturating_add(1);
+            let label = if lane == LANE_TEXT_COMMANDS || lane == LANE_LFG_DELETES {
+                LANE_MESSAGES
+            } else {
+                lane
+            };
             two_bot_core::metrics::global()
-                .dispatch_drop(two_bot_core::metrics::DISPATCH_LANES[lane]);
+                .dispatch_drop(two_bot_core::metrics::DISPATCH_LANES[label]);
         }
         let now = std::time::Instant::now();
         let due = self
@@ -241,7 +461,12 @@ impl DispatchTasks {
     }
 }
 
-const _: () = assert!(two_bot_core::metrics::DISPATCH_LANES.len() == DISPATCH_LIMITS.len());
+/// Every lane has its own drop label, except that a refused text command counts
+/// as a refused message.
+const _: () = assert!(
+    two_bot_core::metrics::DISPATCH_LANES.len() == LANE_TEXT_COMMANDS
+        && DISPATCH_LIMITS.len() == LANE_LFG_DELETES + 1
+);
 
 /// Cancels admitted work on gateway exit, including supervisor cancellation.
 /// Interrupted channel effects retain their durable claims for reconciliation.
@@ -255,10 +480,43 @@ impl Drop for CommandDispatchGuard {
         );
         tasks.stopped = true;
         tasks.help.abort();
-        for lane in &mut tasks.lanes {
+        for handle in tasks.sticky_tasks.drain(..) {
+            handle.abort();
+        }
+        tasks.sticky_waits.clear();
+        let stickies = [tasks.sticky_start.take(), tasks.sticky_cleanup.take()];
+        for handle in stickies.into_iter().flatten() {
+            handle.abort();
+        }
+        for handle in tasks.other_guild_replies.drain(..) {
+            handle.abort();
+        }
+        // Admitted deletes only settle database state. Let the bounded queue
+        // drain across a gateway reconnect after closing admission above.
+        for (index, lane) in tasks.lanes.iter_mut().enumerate() {
+            if index == LANE_LFG_DELETES {
+                continue;
+            }
             for handle in lane.drain(..) {
                 handle.abort();
             }
+        }
+    }
+}
+
+struct LfgDeleteWorkerGuard {
+    runtime: Arc<CommandRuntime>,
+    generation: u64,
+}
+
+impl Drop for LfgDeleteWorkerGuard {
+    fn drop(&mut self) {
+        let mut tasks = two_bot_core::metrics::recover_drop_poison(
+            self.runtime.tasks.lock(),
+            "command_dispatch_guard",
+        );
+        if tasks.lfg_deletes.generation == self.generation {
+            tasks.lfg_deletes.active = false;
         }
     }
 }
@@ -281,6 +539,8 @@ enum BusyCallback {
 /// twilight free to poll heartbeats, and is cancelled when its shard exits.
 /// LFG caps its own pool use (`LFG_MAX_IN_FLIGHT`).
 pub struct CommandRuntime {
+    weak_self: Weak<Self>,
+    refused_stickies: tokio::sync::Mutex<Instant>,
     pool: Pool<Postgres>,
     executor: ActionExecutor,
     interactions: two_bot_discord::interactions::InteractionRuntime,
@@ -304,8 +564,12 @@ pub struct CommandRuntime {
     pub(crate) preview_deployment: OnceLock<std::collections::HashMap<String, String>>,
     tasks: Mutex<DispatchTasks>,
     giveaways: crate::giveaway_runtime::GiveawayRuntime,
+    sticky_cleanup: Arc<StickyCleanup>,
     /// Interactions admitted per member; see [`crate::interaction_admission`].
     user_slots: UserSlots,
+    /// Role-menu reactions waiting for a member slot, a lane slot or an earlier
+    /// action on the same role. Locked before `tasks`, never after.
+    reactions: tokio::sync::Mutex<ReactionQueue>,
     /// Shared self-role surface; production boot stays parked pending acceptance.
     self_roles: Option<Arc<SelfRoleService>>,
     leveling: LevelingRuntime,
@@ -332,7 +596,10 @@ pub struct CommandRuntime {
     /// occupants the moderation path refused.
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
     voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
+    member_milestones: Mutex<Option<Arc<ForgetMemberMilestones>>>,
     game_price: OnceLock<two_bot::game_price::PriceLookup>,
+    /// When the opt-out policy starts; read from the environment on first use.
+    pub(crate) opt_out_policy: OnceLock<crate::privacy_opt_out_question::OptOutPolicy>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -343,6 +610,10 @@ pub struct CommandRuntime {
     /// writer, and autocomplete keystrokes count, so the window is generous.
     music_yielded: Mutex<VecDeque<u64>>,
 }
+
+const POST_TIMEOUT: Duration = Duration::from_millis(MODERATION_TIMEOUT_MS);
+
+const LANE_GAP_BETWEEN_REPOSTS: Duration = Duration::from_millis(BLOCKED_RETRY_SLEEP_MS + 5);
 
 /// Recent `/music` yields kept for the observer; far above any ingress backlog.
 const MUSIC_YIELD_WINDOW: usize = 4096;
@@ -405,8 +676,13 @@ impl CommandRuntime {
         );
         let giveaways =
             crate::giveaway_runtime::GiveawayRuntime::new(pool.clone(), executor.clone());
-        Arc::new(Self {
+        let sticky_cleanup =
+            StickyCleanup::new(pool.clone(), executor.clone(), guild_id.to_string());
+        Arc::new_cyclic(|weak_self| Self {
+            weak_self: Weak::clone(weak_self),
+            refused_stickies: tokio::sync::Mutex::new(Instant::now()),
             giveaways,
+            sticky_cleanup: Arc::new(sticky_cleanup),
             pool,
             executor,
             interactions,
@@ -425,6 +701,7 @@ impl CommandRuntime {
             preview_deployment: OnceLock::new(),
             tasks: Mutex::new(DispatchTasks::default()),
             user_slots: UserSlots::default(),
+            reactions: tokio::sync::Mutex::default(),
             self_roles,
             leveling,
             guild_id,
@@ -435,7 +712,9 @@ impl CommandRuntime {
             attempts: AtomicU64::new(now_millis_for_test().max(0) as u64),
             voice_kick_vote: Mutex::new(None),
             voice_beacons: Mutex::new(None),
+            member_milestones: Mutex::new(None),
             game_price: OnceLock::new(),
+            opt_out_policy: OnceLock::new(),
             live_override: Mutex::new(None),
             music_yielded: Mutex::new(VecDeque::new()),
         })
@@ -475,16 +754,40 @@ impl CommandRuntime {
     /// No process-global installation; production instances never set it.
     #[cfg(test)]
     pub(crate) fn set_live_settings(&self, live: LiveSettings) {
-        *self.live_override.lock().expect("command live override") = Some(live);
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical section only replaces Option<LiveSettings>"
+        )]
+        let mut slot = self.live_override.lock().expect("command live override");
+        *slot = Some(live);
     }
 
     /// Effective live source: the test override when set, else the poller.
     fn live_source(&self) -> Option<LiveSettings> {
-        self.live_override
-            .lock()
-            .expect("command live override")
-            .clone()
-            .or_else(crate::settings_jobs::live)
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical section only clones Option<LiveSettings>"
+        )]
+        let slot = self.live_override.lock().expect("command live override");
+        slot.clone().or_else(crate::settings_jobs::live)
+    }
+
+    fn opt_out_policy(&self) -> crate::privacy_opt_out_question::OptOutPolicy {
+        *self
+            .opt_out_policy
+            .get_or_init(crate::privacy_opt_out_question::OptOutPolicy::from_env)
+    }
+
+    /// The staff alert channel: a stored setting wins over the deployment's.
+    fn staff_alert_channel(&self, live: Option<&LiveSettings>) -> Option<String> {
+        use crate::raid_runtime::{is_snowflake, CHANNEL_KEY};
+        live.and_then(|live| {
+            live.env_snapshot(Some(&self.guild_id.to_string()))
+                .remove(CHANNEL_KEY)
+        })
+        .or_else(|| std::env::var(CHANNEL_KEY).ok())
+        .map(|channel| channel.trim().to_owned())
+        .filter(|channel| is_snowflake(channel))
     }
 
     pub(crate) fn published_commands(&self) -> Option<Arc<[two_bot_core::CommandDefinition]>> {
@@ -635,15 +938,31 @@ impl CommandRuntime {
         let gates = activation.constrain_router(gates);
         let self_roles = self_roles.filter(|_| gates.self_roles);
         let tickets = tickets.filter(|_| gates.tickets);
+        #[expect(
+            clippy::expect_used,
+            reason = "boot activation supplies configured_guild before constructing CommandRuntime"
+        )]
         let guild_id = gates
             .configured_guild
             .expect("boot supplies configured guild");
+        #[cfg(test)]
+        let website_origin = two_bot_testsupport::confirming_website();
+        #[cfg(not(test))]
+        let website_origin =
+            if std::env::var("TWO_DEPLOY_ENV").is_ok_and(|value| value == "staging") {
+                "https://next.togetherweown.com"
+            } else {
+                "https://togetherweown.com"
+            };
         let leveling = LevelingRuntime::new(
             pool.clone(),
             Arc::new(executor.clone()),
             guild_id,
             onboarding,
-        );
+        )
+        .with_website(two_bot_discord::website_hides::WebsiteHides::new(
+            website_origin,
+        ));
         let mut router = router_with_commands(gates);
         if let Some(application_id) = activation.application_id() {
             router.enable_mod_preflight(application_id);
@@ -716,7 +1035,8 @@ impl CommandRuntime {
         guild_id: u64,
         automations: bool,
     ) -> Arc<Self> {
-        Self::new_with_optional_member(pool, executor, router, guild_id, automations, None)
+        let services = TestServices::default();
+        Self::new_with_services(pool, executor, router, guild_id, automations, services)
     }
 
     /// Test constructor with the member-moderation consumer attached.
@@ -729,17 +1049,21 @@ impl CommandRuntime {
         automations: bool,
         member: Arc<MemberRuntime>,
     ) -> Arc<Self> {
-        Self::new_with_optional_member(pool, executor, router, guild_id, automations, Some(member))
+        let services = TestServices {
+            member: Some(member),
+            ..TestServices::default()
+        };
+        Self::new_with_services(pool, executor, router, guild_id, automations, services)
     }
 
     #[cfg(test)]
-    fn new_with_optional_member(
+    fn new_with_services(
         pool: Pool<Postgres>,
         executor: ActionExecutor,
         router: InteractionRouter,
         guild_id: u64,
         automations: bool,
-        member: Option<Arc<MemberRuntime>>,
+        services: TestServices,
     ) -> Arc<Self> {
         assert_eq!(automations, router.gates().automations);
         let leveling = LevelingRuntime::new(
@@ -750,17 +1074,20 @@ impl CommandRuntime {
                 mode: two_bot_core::OnboardingMode::Legacy,
                 dry_run: false,
             },
-        );
+        )
+        .with_website(two_bot_discord::website_hides::WebsiteHides::new(
+            two_bot_testsupport::confirming_website(),
+        ));
         let runtime = Self::build(
             pool,
             executor,
             router,
-            None,
+            services.self_roles,
             leveling,
             guild_id,
             Some(Vec::new()),
-            None,
-            member,
+            services.tickets,
+            services.member,
         );
         runtime.interactions.set_application_id(1111);
         runtime.application_id.store(1111, Ordering::Relaxed);
@@ -777,6 +1104,10 @@ impl CommandRuntime {
         received: Instant,
         observed_at: &str,
     ) -> bool {
+        if self.automations && matches!(event, Event::Ready(_) | Event::Resumed) {
+            self.start_stickies();
+            self.run_sticky_cleanup();
+        }
         if self.dispatch_help(event, received) {
             return true;
         }
@@ -813,6 +1144,16 @@ impl CommandRuntime {
                 });
                 return true;
             }
+            // The boot publication failed if the bot was not in the server.
+            Event::GuildCreate(created)
+                if created.id().get() == self.guild_id
+                    && matches!(created.as_ref(), GuildCreate::Available(_)) =>
+            {
+                let runtime = Arc::clone(self);
+                self.spawn(LANE_REGISTRY, async move {
+                    runtime.publish_registry(None).await;
+                });
+            }
             Event::InteractionCreate(interaction)
                 if self
                     .executor
@@ -829,12 +1170,81 @@ impl CommandRuntime {
         self.dispatch_event(event, None, Some((received, observed_at)))
     }
 
+    /// Answer a moderation command invoked in a guild this bot does not serve
+    /// with the router's restriction reply, without a member slot, a lane, a
+    /// handler or a stored row. Every other event is ignored, and so is a
+    /// command that arrives while all reply slots are in use.
+    pub(crate) fn refuse_in_another_guild(self: &Arc<Self>, event: &Event, received: Instant) {
+        let Event::InteractionCreate(event) = event else {
+            return;
+        };
+        let interaction = &event.0;
+        let elsewhere = interaction
+            .guild_id
+            .is_some_and(|guild| guild.get() != self.guild_id);
+        let application = self.application_id.load(Ordering::Relaxed);
+        if !elsewhere || interaction.application_id.get() != application {
+            return;
+        }
+        let identities = self.executor.command_identities();
+        let Some(command) = identities.resolve_interaction(interaction) else {
+            return;
+        };
+        let RoutedInteraction::Slash { outcome, .. } =
+            route_interaction(&self.interactions.router, &command, None)
+        else {
+            return;
+        };
+        let restricted = SlashOutcome::Refuse {
+            refusal: RouterRefusal::GuildRestricted,
+        };
+        if outcome != restricted {
+            return;
+        }
+        let Some(response) = response_for_slash(&outcome) else {
+            return;
+        };
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        let replies = &mut tasks.other_guild_replies;
+        replies.retain(|reply| !reply.is_finished());
+        if replies.len() >= OTHER_GUILD_REPLIES || tasks.stopped {
+            return;
+        }
+        let executor = self.executor.clone();
+        let (id, token) = (interaction.id.get(), interaction.token.clone());
+        let reply = tokio::spawn(async move {
+            let sent = executor
+                .answer_interaction(
+                    id,
+                    &token,
+                    &response,
+                    two_bot_discord::LanePolicy::InteractionCallbackSince(received),
+                )
+                .await;
+            if let Err(error) = sent {
+                warn!(
+                    reason = discord_class(&error),
+                    "restriction reply to another guild failed"
+                );
+            }
+        });
+        tasks.other_guild_replies.push(reply.abort_handle());
+    }
+
     #[cfg(test)]
     pub(crate) fn dispatch_remaining(self: &Arc<Self>, event: &Event) {
         self.dispatch_received(event, true, Instant::now(), &two_bot_core::now_iso());
     }
 
     pub(crate) fn dispatch_guard(self: &Arc<Self>) -> CommandDispatchGuard {
+        // The scheduled ticker can post before the first READY or RESUMED.
+        if self.automations {
+            self.run_sticky_cleanup();
+        }
         CommandDispatchGuard(Arc::clone(self))
     }
 
@@ -844,6 +1254,41 @@ impl CommandRuntime {
     /// pacing lane, one governed admission for both surfaces.
     pub fn executor(&self) -> ActionExecutor {
         self.executor.clone()
+    }
+
+    /// Discord can replay messages before it confirms the connection. So the clean-up may run
+    /// already, and that says nothing about this work.
+    fn start_stickies(&self) {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped || tasks.sticky_start.is_some() {
+            return;
+        }
+        let cleanup = Arc::clone(&self.sticky_cleanup);
+        let task = tokio::spawn(cleanup.start(self.weak_self.clone()));
+        tasks.sticky_start = Some(task.abort_handle());
+    }
+
+    fn run_sticky_cleanup(&self) {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped {
+            return;
+        }
+        let running = tasks.sticky_cleanup.as_ref();
+        if running.is_some_and(|task| !task.is_finished()) {
+            self.sticky_cleanup.wake();
+        } else {
+            let cleanup = Arc::clone(&self.sticky_cleanup);
+            let task = tokio::spawn(cleanup.run(self.weak_self.clone()));
+            tasks.sticky_cleanup = Some(task.abort_handle());
+        }
     }
 
     fn spawn(
@@ -863,6 +1308,10 @@ impl CommandRuntime {
         lanes: &[usize],
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> bool {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped {
             return false;
@@ -871,10 +1320,7 @@ impl CommandRuntime {
             let handles = &mut tasks.lanes[lane];
             handles.retain(|handle| !handle.is_finished());
             if handles.len() < DISPATCH_LIMITS[lane] {
-                let task = tokio::spawn(work);
-                handles.push(task.abort_handle());
-                #[cfg(test)]
-                crate::command_runtime_tests::capture_dispatch_worker(task);
+                tasks.start_worker(lane, Box::pin(work));
                 return true;
             }
         }
@@ -1005,13 +1451,23 @@ impl CommandRuntime {
                 BusyCallback::SharedDeferSlash(received) => {
                     runtime
                         .executor
-                        .answer_interaction_since_receipt(id, token, &response, received)
+                        .answer_interaction(
+                            id,
+                            token,
+                            &response,
+                            two_bot_discord::LanePolicy::InteractionCallbackSince(received),
+                        )
                         .await
                 }
                 BusyCallback::Standard => {
                     runtime
                         .executor
-                        .answer_interaction(id, token, &response)
+                        .answer_interaction(
+                            id,
+                            token,
+                            &response,
+                            two_bot_discord::LanePolicy::FailFast,
+                        )
                         .await
                 }
             };
@@ -1027,8 +1483,12 @@ impl CommandRuntime {
             LANE_BUSY,
             two_bot_discord::flow::in_flow(flow.clone(), InteractionAck::track(ack, work)),
         ) {
-            if let (Some(ack), Some(flow)) = (ack, flow) {
-                ack.record_unanswered(&flow);
+            match (ack, flow) {
+                (ack, Some(flow)) if flow.command_static == Some("help") => {
+                    help_ingress::finish_dropped(ack, Some(flow));
+                }
+                (Some(ack), Some(flow)) => ack.record_unanswered(&flow),
+                _ => {}
             }
         }
     }
@@ -1042,11 +1502,33 @@ impl CommandRuntime {
     /// Wire the voice vote-kick delegate after boot composes both runtimes.
     /// Called once from `main`; the `None` default keeps router behavior.
     pub fn set_voice_kick_vote(&self, vote: VoiceKickVote) {
-        *self.voice_kick_vote.lock().expect("voice vote lock") = Some(vote);
+        #[expect(
+            clippy::expect_used,
+            reason = "voice vote critical section only replaces Option<VoiceKickVote>"
+        )]
+        let mut slot = self.voice_kick_vote.lock().expect("voice vote lock");
+        *slot = Some(vote);
     }
 
     pub fn set_voice_beacon_dismissal(&self, dismiss: Arc<DismissMemberBeacon>) {
-        *self.voice_beacons.lock().expect("voice beacon lock") = Some(dismiss);
+        #[expect(
+            clippy::expect_used,
+            reason = "voice beacon critical section only replaces Option<Arc<DismissMemberBeacon>>"
+        )]
+        let mut slot = self.voice_beacons.lock().expect("voice beacon lock");
+        *slot = Some(dismiss);
+    }
+
+    pub fn set_member_milestone_reset(&self, forget: Arc<ForgetMemberMilestones>) {
+        #[expect(
+            clippy::expect_used,
+            reason = "member milestones critical section only replaces Option"
+        )]
+        let mut slot = self
+            .member_milestones
+            .lock()
+            .expect("member milestones lock");
+        *slot = Some(forget);
     }
 
     #[cfg(test)]
@@ -1058,11 +1540,11 @@ impl CommandRuntime {
         automations: bool,
         service: Arc<SelfRoleService>,
     ) -> Arc<Self> {
-        let mut runtime = Self::new(pool, executor, router, guild_id, automations);
-        Arc::get_mut(&mut runtime)
-            .expect("new runtime is unshared")
-            .self_roles = Some(service);
-        runtime
+        let services = TestServices {
+            self_roles: Some(service),
+            ..TestServices::default()
+        };
+        Self::new_with_services(pool, executor, router, guild_id, automations, services)
     }
 
     /// Test-only lane depth: prunes finished tasks, then reports the live
@@ -1070,9 +1552,60 @@ impl CommandRuntime {
     /// asserts this never exceeds `DISPATCH_LIMITS[LANE_REACTIONS]`.
     #[cfg(test)]
     pub(crate) fn lane_in_flight(&self, lane: usize) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         tasks.lanes[lane].retain(|handle| !handle.is_finished());
         tasks.lanes[lane].len()
+    }
+
+    /// Test-only count of unfinished commands and replies.
+    #[cfg(test)]
+    pub(crate) fn work_in_flight(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let tasks = self.tasks.lock().expect("command task scope");
+        let running = tasks.lanes.iter().flatten();
+        let running = running.chain(&tasks.other_guild_replies);
+        running.filter(|handle| !handle.is_finished()).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sticky_channels(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let tasks = self.tasks.lock().expect("command task scope");
+        tasks.sticky_waits.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sticky_wait_handle(&self, channel: u64) -> tokio::task::AbortHandle {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let tasks = self.tasks.lock().expect("command task scope");
+        tasks
+            .sticky_waits
+            .get(&channel)
+            .and_then(|state| state.waiting.clone())
+            .expect("scheduled sticky wait")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sticky_cleanup_task(&self) -> Option<tokio::task::Id> {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let tasks = self.tasks.lock().expect("command task scope");
+        tasks.sticky_cleanup.as_ref().map(|task| task.id())
     }
 
     /// Test-only lane occupant: holds one slot for `duration` so the bound
@@ -1100,7 +1633,12 @@ impl CommandRuntime {
     /// deterministic under parallel suites that share the global registry.
     #[cfg(test)]
     pub(crate) fn dispatch_drops_total(&self, lane: usize) -> u64 {
-        self.tasks.lock().expect("command task scope").drops[lane]
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section only reads a drop counter"
+        )]
+        let tasks = self.tasks.lock().expect("command task scope");
+        tasks.drops[lane]
     }
 
     #[cfg(test)]
@@ -1122,12 +1660,12 @@ impl CommandRuntime {
             onboarding_picker: false,
             session_picker: false,
         });
-        let mut runtime = Self::new(pool, executor, router, 100, false);
-        {
-            let unshared = Arc::get_mut(&mut runtime).expect("unshared test runtime");
-            unshared.tickets = Some(tickets);
-            unshared.application_id.store(0, Ordering::Relaxed);
-        }
+        let services = TestServices {
+            tickets: Some(tickets),
+            ..TestServices::default()
+        };
+        let runtime = Self::new_with_services(pool, executor, router, 100, false, services);
+        runtime.application_id.store(0, Ordering::Relaxed);
         runtime
     }
 
@@ -1135,15 +1673,46 @@ impl CommandRuntime {
         self.tickets.as_ref().and_then(|tickets| tickets.start())
     }
 
-    fn voice_command_owned(&self, interaction: &Interaction) -> bool {
+    fn is_foreign_application(&self, interaction: &Interaction) -> bool {
         let application_id = self.application_id.load(Ordering::Relaxed);
-        if application_id != 0 && interaction.application_id.get() != application_id {
+        application_id != 0 && interaction.application_id.get() != application_id
+    }
+
+    fn voice_command_owned(&self, interaction: &Interaction) -> bool {
+        if self.is_foreign_application(interaction) {
             return false;
         }
         self.executor
             .command_identities()
             .slash_name(interaction)
             .is_some_and(|name| self.interactions.router.voice_owns_command(&name))
+    }
+
+    /// Room buttons and modals the voice sink answers, exactly once.
+    fn voice_control_owned(interaction: &Interaction) -> bool {
+        use twilight_model::application::interaction::InteractionData;
+
+        match interaction.data.as_ref() {
+            Some(InteractionData::MessageComponent(data)) => {
+                voice_claims_custom_id(&data.custom_id)
+            }
+            Some(InteractionData::ModalSubmit(data)) => voice_claims_custom_id(&data.custom_id),
+            _ => false,
+        }
+    }
+
+    /// `/quiet`, `/lobby-note` and lobby card controls: only the running lobby
+    /// service answers them, and only for this bot in this server.
+    fn lobby_control_owned(&self, interaction: &Interaction) -> bool {
+        self.interactions.router.lobby_beacon_enabled()
+            && !self.is_foreign_application(interaction)
+            && interaction.guild_id.map(|id| id.get()) == Some(self.guild_id)
+            && self.is_lobby_control(interaction)
+    }
+
+    fn is_lobby_control(&self, interaction: &Interaction) -> bool {
+        two_bot_discord::lobby_beacon::decode(interaction, &self.executor.command_identities())
+            .is_some()
     }
 
     /// Yields `/music` only by an ID confirmed in this guild's receipt, never a name.
@@ -1232,12 +1801,24 @@ impl CommandRuntime {
                 }
                 let runtime = Arc::clone(self);
                 let message = Message::clone(Deref::deref(message.as_ref()));
-                self.spawn(LANE_MESSAGES, async move {
+                let lane = match two_bot_core::trigger_word(&message.content) {
+                    Some(_) => LANE_TEXT_COMMANDS,
+                    None => LANE_MESSAGES,
+                };
+                self.spawn(lane, async move {
                     two_bot_discord::flow::in_message_flow(&message, async {
-                        if let Some(custom) = runtime.gateway_commands.get() {
-                            custom.handle_message(&message, verdict).await;
+                        let answer = match runtime.gateway_commands.get() {
+                            Some(custom) => custom.handle_message(&message, verdict).await,
+                            None => None,
+                        };
+                        if let Some(answer) = answer {
+                            let channel = message.channel_id.get();
+                            runtime
+                                .repost_sticky(channel, answer, StickyLook::First)
+                                .await;
+                        } else {
+                            runtime.on_message(&message).await;
                         }
-                        runtime.on_message(&message).await;
                     })
                     .await;
                 })
@@ -1252,6 +1833,8 @@ impl CommandRuntime {
                 };
                 if self.yield_to_music(&interaction)
                     || self.voice_command_owned(&interaction)
+                    || Self::voice_control_owned(&interaction)
+                    || self.lobby_control_owned(&interaction)
                     || crate::onboarding::owns_welcome_preview(&interaction)
                     || crate::onboarding::is_preview_control(&interaction)
                     || crate::onboarding::is_start_control(&interaction)
@@ -1311,8 +1894,22 @@ impl CommandRuntime {
                     self.admit_interaction(interaction, receipt, ack)
                 }
             }
-            Event::ReactionAdd(reaction) => self.dispatch_self_role_reaction(&reaction.0, false),
-            Event::ReactionRemove(reaction) => self.dispatch_self_role_reaction(&reaction.0, true),
+            Event::MessageDelete(deleted) => {
+                self.close_deleted_lfg_posts(deleted.guild_id, deleted.channel_id, &[deleted.id])
+            }
+            Event::MessageDeleteBulk(deleted) => {
+                self.close_deleted_lfg_posts(deleted.guild_id, deleted.channel_id, &deleted.ids)
+            }
+            Event::BanRemove(ban) if ban.guild_id.get() == self.guild_id => {
+                let Some(member) = self.member.clone() else {
+                    return false;
+                };
+                let executor = self.executor.clone();
+                let user_id = ban.user.id.to_string();
+                self.spawn(LANE_PRIVILEGED, async move {
+                    member.ban_removed(&executor, &user_id).await;
+                })
+            }
             Event::Ready(ready) => {
                 let ready_application = ready.application.id.get();
                 let pinned = self.application_id.load(Ordering::Relaxed);
@@ -1344,6 +1941,90 @@ impl CommandRuntime {
         }
     }
 
+    /// Nobody can join or leave an LFG post without its message. Left open, the
+    /// post stays in `/lfg-list` and counts against the server's limit.
+    fn close_deleted_lfg_posts(
+        self: &Arc<Self>,
+        guild: Option<Id<GuildMarker>>,
+        channel: Id<ChannelMarker>,
+        messages: &[Id<MessageMarker>],
+    ) -> bool {
+        if !self.interactions.router.serves_lfg()
+            || guild.map(Id::get) != Some(self.guild_id)
+            || messages.is_empty()
+        {
+            return false;
+        }
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped {
+            return false;
+        }
+        if !tasks.lfg_deletes.push(channel.get(), messages) {
+            tasks.record_drop(
+                &[LANE_LFG_DELETES],
+                "lfg delete queue full",
+                "command dispatch saturated; LFG deletion not admitted (sampled; see two_bot_dispatch_drops_total)",
+            );
+            return false;
+        }
+        if !tasks.lfg_deletes.active {
+            tasks.lfg_deletes.active = true;
+            tasks.lfg_deletes.generation = tasks.lfg_deletes.generation.wrapping_add(1);
+            let generation = tasks.lfg_deletes.generation;
+            tasks.lanes[LANE_LFG_DELETES].retain(|handle| !handle.is_finished());
+            let runtime = Arc::clone(self);
+            tasks.start_worker(
+                LANE_LFG_DELETES,
+                Box::pin(runtime.drain_deleted_lfg_posts(generation)),
+            );
+        }
+        true
+    }
+
+    async fn drain_deleted_lfg_posts(self: Arc<Self>, generation: u64) {
+        let _guard = LfgDeleteWorkerGuard {
+            runtime: Arc::clone(&self),
+            generation,
+        };
+        let guild = self.guild_id.to_string();
+        loop {
+            let batch = {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "command task scope critical section performs only infallible task-state updates"
+                )]
+                let mut tasks = self.tasks.lock().expect("command task scope");
+                match tasks.lfg_deletes.pop_batch(LFG_DELETE_BATCH_LIMIT) {
+                    Some(batch) => batch,
+                    None => {
+                        if tasks.lfg_deletes.generation == generation {
+                            tasks.lfg_deletes.active = false;
+                        }
+                        return;
+                    }
+                }
+            };
+            let (channel, ids) = batch;
+            let channel = channel.to_string();
+            let messages: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+            let at = two_bot_core::now_iso();
+            match lfg_store::close_deleted_lfg_posts(&self.pool, &guild, &channel, &messages, &at)
+                .await
+            {
+                Ok(0) => {}
+                Ok(closed) => info!(closed, "closed LFG posts whose message was deleted"),
+                Err(err) => warn!(
+                    reason = db_class(&err),
+                    "LFG post stays open although its message was deleted"
+                ),
+            }
+        }
+    }
+
     /// Ticket identity is independent of which runtime owns registry publication.
     fn dispatch_ticket_connection(self: &Arc<Self>, event: &Event) {
         let Some(tickets) = &self.tickets else {
@@ -1363,34 +2044,111 @@ impl CommandRuntime {
 
     /// Reactions run on their own lane: a reaction burst must consume neither
     /// message automation capacity nor interaction acknowledgement capacity.
-    /// Per-member fairness mirrors the interaction lane: one member holds at
-    /// most [`PER_USER_IN_FLIGHT`] reaction slots, so a single-member burst
-    /// cannot fill `LANE_REACTIONS` and starve other members. Excess reactions
-    /// drop (`false`) through the same counted, log-sampled path as saturated
-    /// lanes; no busy reply exists on the reaction path, which carries no
-    /// interaction token.
-    fn dispatch_self_role_reaction(&self, reaction: &GatewayReaction, remove: bool) -> bool {
+    /// One member runs at most
+    /// [`RUNNING_PER_MEMBER`](crate::reaction_queue::RUNNING_PER_MEMBER)
+    /// reactions, counted against the same slots as their interactions, so a
+    /// single-member burst cannot fill `LANE_REACTIONS` and starve other members.
+    /// A reaction that cannot start yet waits in the [`ReactionQueue`], because
+    /// no busy reply exists on this path. One refused at the queue's limits is counted and log-sampled like a
+    /// saturated lane.
+    pub(crate) async fn dispatch_self_role_reaction(
+        self: &Arc<Self>,
+        event: &Event,
+        session: &str,
+        sequence: u64,
+    ) -> Result<bool, sqlx::Error> {
+        let (reaction, remove) = match event {
+            Event::ReactionAdd(reaction) => (&reaction.0, false),
+            Event::ReactionRemove(reaction) => (&reaction.0, true),
+            _ => return Ok(false),
+        };
         if !self.interactions.router.gates().self_roles {
-            return true;
+            return Ok(true);
         }
-        let Some(service) = self.self_roles.as_ref().cloned() else {
-            return true;
+        let Some(service) = &self.self_roles else {
+            return Ok(true);
         };
-        let Some(input) = service.reaction_input(reaction, remove) else {
-            return true;
+        let Some(input) = service.reaction_input(reaction, remove, session, sequence) else {
+            return Ok(true);
         };
-        let Some(slot) = self.user_slots.acquire(reaction.user_id.get()) else {
-            self.tasks.lock().expect("command task scope").record_drop(
+        let user = reaction.user_id.get();
+        let mut reaction = Reaction { user, input };
+        let mut queue = self.reactions.lock().await;
+        let dropped = match queue.replacement(&reaction) {
+            Err(()) => Some(reaction),
+            Ok(replaced) => {
+                if !service
+                    .enqueue_reaction(&mut reaction.input, replaced)
+                    .await
+                    .map_err(|_| sqlx::Error::Protocol("role reaction admission failed".into()))?
+                {
+                    return Ok(true);
+                }
+                queue.push(reaction)
+            }
+        };
+        if dropped.is_some() {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section only increments drop counters"
+            )]
+            let mut tasks = self.tasks.lock().expect("command task scope");
+            tasks.record_drop(
                 &[LANE_REACTIONS],
-                "reaction per-member cap reached",
+                "too many reactions waiting",
                 "command dispatch fairness drop; event not admitted (sampled; see two_bot_dispatch_drops_total)",
             );
-            return false;
+        }
+        self.start_reactions(&mut queue);
+        if !queue.is_empty() && !queue.retrying {
+            queue.retrying = true;
+            tokio::spawn(Arc::clone(self).retry_reactions());
+        }
+        Ok(dropped.is_none())
+    }
+
+    /// Start every waiting reaction that may run now. A stopped runtime starts
+    /// nothing more and forgets the rest.
+    fn start_reactions(&self, queue: &mut ReactionQueue) {
+        let Some(service) = &self.self_roles else {
+            return;
         };
-        self.spawn(LANE_REACTIONS, async move {
-            let _slot = slot;
-            let _ = service.handle(&input).await;
-        })
+        loop {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
+            let mut tasks = self.tasks.lock().expect("command task scope");
+            if tasks.stopped {
+                return queue.clear();
+            }
+            let running = &mut tasks.lanes[LANE_REACTIONS];
+            running.retain(|handle| !handle.is_finished());
+            if running.len() >= DISPATCH_LIMITS[LANE_REACTIONS] {
+                return;
+            }
+            drop(tasks);
+            let Some(turn) = queue.start_next(&self.user_slots) else {
+                return;
+            };
+            let service = Arc::clone(service);
+            self.spawn(LANE_REACTIONS, async move {
+                let _ = service.handle(&turn.reaction.input).await;
+            });
+        }
+    }
+
+    /// Runs while reactions wait, at most once per runtime.
+    async fn retry_reactions(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(RETRY_EVERY).await;
+            let mut queue = self.reactions.lock().await;
+            self.start_reactions(&mut queue);
+            if queue.is_empty() {
+                queue.retrying = false;
+                return;
+            }
+        }
     }
 
     async fn self_role_component(&self, interaction: &Interaction) {
@@ -1423,27 +2181,19 @@ impl CommandRuntime {
     /// not merely unserved. Voice-owned controls belong to the voice sink,
     /// which answers each exactly once; bot authors stay silent.
     async fn answer_stale_control(&self, interaction: &Interaction, routed: &RoutedInteraction) {
-        use two_bot_discord::lobby_beacon::decode;
-
-        let custom_id = match routed {
+        let unowned = matches!(
+            routed,
             RoutedInteraction::Component {
-                custom_id,
+                outcome: ComponentOutcome::Unknown,
+                ..
+            } | RoutedInteraction::Modal {
                 outcome: ComponentOutcome::Unknown,
                 ..
             }
-            | RoutedInteraction::Modal {
-                custom_id,
-                outcome: ComponentOutcome::Unknown,
-            } => custom_id,
-            _ => return,
-        };
-        if voice_claims_custom_id(custom_id)
-            || (self.interactions.router.gates().voice
-                && decode(interaction, &self.executor.command_identities()).is_some())
-        {
-            return;
-        }
-        if author_is_bot(interaction) {
+        );
+        let voice_owned = Self::voice_control_owned(interaction)
+            || (self.interactions.router.gates().voice && self.is_lobby_control(interaction));
+        if !unowned || voice_owned || author_is_bot(interaction) {
             return;
         }
         self.answer(
@@ -1724,6 +2474,16 @@ impl CommandRuntime {
                             .await;
                     }
                 }
+                ComponentHandler::PrivacyOptOut => {
+                    crate::privacy_opt_out_question::answer(
+                        &self.pool,
+                        &self.executor,
+                        interaction,
+                        self.opt_out_policy(),
+                        self.staff_alert_channel(live).as_deref(),
+                    )
+                    .await;
+                }
                 _ => {}
             }
             return;
@@ -1746,6 +2506,10 @@ impl CommandRuntime {
                 }
             )
         {
+            #[expect(
+                clippy::expect_used,
+                reason = "voice vote critical section only clones Option<VoiceKickVote>"
+            )]
             let vote = self
                 .voice_kick_vote
                 .lock()
@@ -1868,7 +2632,9 @@ impl CommandRuntime {
                     ephemeral("The command list is still refreshing. Try /help again shortly.")
                 }
             };
-            self.answer(interaction, response, None).await;
+            if let Err(error) = self.send_callback(interaction, &response, None).await {
+                help_ingress::record_undelivered(interaction.id.get(), &error);
+            }
             return;
         }
         if owner != Some(handler) {
@@ -1876,7 +2642,19 @@ impl CommandRuntime {
                 .await;
             return;
         }
-        if !self.defer(interaction, &name, callback_receipt).await {
+        let change = StickyChange::default();
+        let executor = match interaction_channel(interaction) {
+            Some(channel) if changes_sticky(&name, interaction) => {
+                let guild = self.guild_id.to_string();
+                self.executor
+                    .for_sticky_change(&self.pool, &guild, &channel, &change)
+            }
+            _ => self.executor.clone(),
+        };
+        if !self
+            .defer_with(&executor, interaction, &name, callback_receipt)
+            .await
+        {
             return;
         }
         match name.as_str() {
@@ -1897,17 +2675,34 @@ impl CommandRuntime {
                     crate::next_event_command::reply(&self.pool, &self.executor, interaction).await;
                 self.finish(interaction, reply).await;
             }
+            "privacy" if self.opt_out_policy().asks(interaction) => {
+                crate::privacy_opt_out_question::ask(&self.pool, &self.executor, interaction).await;
+            }
             "privacy" => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice beacon critical section only clones Option<Arc<DismissMemberBeacon>>"
+                )]
                 let voice = self
                     .voice_beacons
                     .lock()
                     .expect("voice beacon lock")
+                    .clone();
+                #[expect(
+                    clippy::expect_used,
+                    reason = "member milestones critical section only clones Option"
+                )]
+                let forget_milestones = self
+                    .member_milestones
+                    .lock()
+                    .expect("member milestones lock")
                     .clone();
                 crate::privacy_command::privacy_command(
                     &self.pool,
                     &self.executor,
                     interaction,
                     voice.as_deref(),
+                    forget_milestones.as_deref(),
                 )
                 .await;
             }
@@ -1973,8 +2768,8 @@ impl CommandRuntime {
                 }
             }
             "giveaway" => self.giveaways.command(interaction).await,
-            "sticky" => self.sticky_set(interaction).await,
-            "sticky-remove" => self.sticky_remove(interaction).await,
+            "sticky" => self.sticky_set(interaction, &change).await,
+            "sticky-remove" => self.sticky_remove(interaction, &change).await,
             "feed-add" => self.feed_add(interaction).await,
             "feed-remove" => self.feed_remove(interaction).await,
             "feed-pause" => self.feed_pause(interaction).await,
@@ -2123,7 +2918,7 @@ impl CommandRuntime {
         }
         if self
             .executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &InteractionResponse {
@@ -2133,6 +2928,7 @@ impl CommandRuntime {
                         ..Default::default()
                     }),
                 },
+                two_bot_discord::LanePolicy::InteractionCallback,
             )
             .await
             .is_err()
@@ -2179,10 +2975,11 @@ impl CommandRuntime {
         };
         if self
             .executor
-            .edit_interaction_response_with_blocked_retry(
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 &reply,
+                two_bot_discord::LanePolicy::Receipt,
             )
             .await
             .is_err()
@@ -2199,11 +2996,110 @@ impl CommandRuntime {
         if !self.automations || !activity_eligible(message.author.bot, guild_matches, true) {
             return ActivityOutcome::None;
         }
+        self.repost_sticky(
+            message.channel_id.get(),
+            message.id.get(),
+            StickyLook::First,
+        )
+        .await
+    }
+
+    fn sticky_retrying(&self, channel: u64) -> bool {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let tasks = self.tasks.lock().expect("command task scope");
+        let state = tasks.sticky_waits.get(&channel);
+        state.is_some_and(|state| state.retry.is_some())
+    }
+
+    /// Post the sticky again soon, unless it is below `message_id` by then.
+    pub(crate) fn repost_sticky_below(&self, channel_id: &str, message_id: &str) {
+        if let (true, Ok(channel), Ok(message)) =
+            (self.automations, channel_id.parse(), message_id.parse())
+        {
+            self.repost_sticky_later(channel, message, POST_TIMEOUT);
+        }
+    }
+
+    pub(crate) fn repost_sticky_later(&self, channel: u64, message: u64, wait: Duration) {
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        self.repost_sticky_later_locked(&mut tasks, channel, message, wait);
+    }
+
+    fn repost_sticky_later_locked(
+        &self,
+        tasks: &mut DispatchTasks,
+        channel: u64,
+        message: u64,
+        wait: Duration,
+    ) {
+        let Some(runtime) = self.weak_self.upgrade() else {
+            return;
+        };
+        if tasks.stopped {
+            return;
+        }
+        let state = tasks.sticky_waits.entry(channel).or_default();
+        state.newest_message = message.max(state.newest_message);
+        if state.waiting.is_some() {
+            return;
+        }
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let mut turn = None;
+            if runtime.sticky_retrying(channel) {
+                let next_try = runtime.refused_stickies.lock().await;
+                tokio::time::sleep_until(*next_try).await;
+                turn = Some(next_try);
+            }
+            let (message, _running) = {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "command task scope critical section performs only infallible task-state updates"
+                )]
+                let mut tasks = runtime.tasks.lock().expect("command task scope");
+                let Some(state) = tasks.sticky_waits.get_mut(&channel) else {
+                    return;
+                };
+                // Cancellation can race with waking up. Only the current wait may take the turn.
+                if state.waiting.as_ref().map(|wait| wait.id()) != Some(tokio::task::id()) {
+                    return;
+                }
+                state.waiting = None;
+                (
+                    state.newest_message,
+                    state.start_repost(&runtime.tasks, channel),
+                )
+            };
+            let look = match &mut turn {
+                Some(next_try) => StickyLook::AfterRefusal(next_try),
+                None => StickyLook::AfterWait,
+            };
+            runtime.repost_sticky(channel, message, look).await;
+        });
+        state.waiting = Some(task.abort_handle());
+        tasks.sticky_tasks.retain(|task| !task.is_finished());
+        tasks.sticky_tasks.push(task.abort_handle());
+    }
+
+    async fn repost_sticky(
+        &self,
+        channel: u64,
+        message: u64,
+        look: StickyLook<'_>,
+    ) -> ActivityOutcome {
         let guild_id = self.guild_id.to_string();
-        let channel_id = message.channel_id.get().to_string();
+        let channel_id = channel.to_string();
         let now = now_millis_for_test();
         let state = match store::get_sticky(&self.pool, &guild_id, &channel_id).await {
-            Ok(state) => state,
+            Ok(Some(state)) => state,
+            Ok(None) => return ActivityOutcome::None,
             Err(err) => {
                 warn!(
                     reason = db_class(&err),
@@ -2212,164 +3108,348 @@ impl CommandRuntime {
                 return ActivityOutcome::None;
             }
         };
-        match decide_activity(state.as_ref(), message.author.bot, guild_matches, true, now) {
-            ActivityDecision::Repost { .. } => {}
-            ActivityDecision::Hold => return ActivityOutcome::Held,
-            ActivityDecision::Ignore | ActivityDecision::NoSticky => {
-                return ActivityOutcome::None;
-            }
+        let decision = decide_activity(Some(&state), false, true, true, now);
+        if matches!(
+            decision,
+            ActivityDecision::Ignore | ActivityDecision::NoSticky
+        ) {
+            return ActivityOutcome::None;
+        }
+        // Discord orders a channel by message id.
+        let sticky = state.last_message_id.as_deref().map(str::parse::<u64>);
+        if matches!(sticky, Some(Ok(sticky)) if message < sticky) {
+            return ActivityOutcome::Held;
+        }
+        let debounce = Duration::from_secs(state.debounce_seconds);
+        if decision == ActivityDecision::Hold {
+            let since_ms = now.saturating_sub(state.last_posted_at_ms.unwrap_or(now));
+            let since = Duration::from_millis(since_ms.max(0) as u64);
+            self.repost_sticky_later(channel, message, debounce.saturating_sub(since));
+            return ActivityOutcome::Held;
         }
 
+        let next_look = debounce.max(POST_TIMEOUT);
+        let _running = {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
+            let mut tasks = self.tasks.lock().expect("command task scope");
+            let state = tasks.sticky_waits.entry(channel).or_default();
+            state.start_repost(&self.tasks, channel)
+        };
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
         let claim_token = format!("s{attempt:x}");
         let Some(grant) =
-            (match store::claim_sticky_post(&self.pool, &guild_id, &channel_id, &claim_token, now)
-                .await
-            {
+            (match claim_sticky(&self.pool, &guild_id, &channel_id, &claim_token, now).await {
                 Ok(grant) => grant,
-                Err(err) => {
+                Err(UnclearClaim { error, not_posted }) => {
                     warn!(
-                        reason = db_class(&err),
-                        "sticky claim failed; skipping activity"
+                        reason = db_class(&error),
+                        "sticky claim failed; giving it back before another try"
                     );
+                    self.give_back_claim(channel, not_posted, Some(message));
                     return ActivityOutcome::None;
                 }
             })
         else {
+            // The process of a claim that waits for the send lane may have stopped. Then only
+            // this one still knows about the message.
+            let waits = store::has_waiting_claim(&self.pool, &guild_id, &channel_id).await;
+            if waits.unwrap_or(true) {
+                self.repost_sticky_later(channel, message, POST_TIMEOUT);
+            } else if matches!(look, StickyLook::First) {
+                self.repost_sticky_later(channel, message, next_look);
+            }
             return ActivityOutcome::Held;
         };
 
-        match self
-            .executor
-            .post_message(&channel_id, &grant.body, Some(attempt))
-            .await
-        {
+        let executor =
+            self.executor
+                .for_sticky_post(&self.pool, &guild_id, &channel_id, &claim_token);
+        let posted = if matches!(look, StickyLook::AfterRefusal(_)) {
+            executor
+                .post_refused_sticky(&channel_id, &grant.body, attempt, &claim_token)
+                .await
+        } else {
+            executor
+                .post_sticky(&channel_id, &grant.body, attempt, &claim_token)
+                .await
+        };
+        let rate_limited =
+            matches!(&posted, Err(failed) if matches!(failed.error, DiscordError::RateLimited));
+        let retry = rate_limited || matches!(&posted, Err(failed) if failed.had_no_turn());
+        let unwanted = matches!(&posted, Err(failed) if failed.was_unwanted());
+        let already_audited = {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
+            let mut tasks = self.tasks.lock().expect("command task scope");
+            let state = tasks.sticky_waits.get_mut(&channel);
+            state.is_some_and(|state| {
+                let was_retrying = state.retry.is_some();
+                // A new Discord answer supersedes the last 429. A busy lane got no answer.
+                if retry {
+                    if rate_limited {
+                        state.cancel_wait();
+                    }
+                    let prior_limit = state.retry.as_ref().is_some_and(|retry| retry.rate_limited);
+                    state.retry = Some(StickyRetry {
+                        attempt,
+                        rate_limited: rate_limited || prior_limit,
+                    });
+                } else {
+                    state.cancel_rate_limit();
+                    state.retry = None;
+                }
+                was_retrying && retry
+            })
+        };
+        let mut lost_its_claim = unwanted;
+        let outcome = match posted {
             Ok(message_id)
                 if message_id.parse::<u64>().is_ok_and(|id| id != 0)
                     && message_id.bytes().all(|b| b.is_ascii_digit()) =>
             {
-                match store::record_sticky_post(
-                    &self.pool,
-                    &guild_id,
-                    &channel_id,
-                    &message_id,
-                    now_millis_for_test(),
-                    &claim_token,
-                )
-                .await
-                {
-                    Ok(true) => {
-                        if let Some(previous) = grant.previous_message_id {
-                            self.delete_quiet(&channel_id, &previous, RETIRE_REASON)
-                                .await;
-                        }
-                        self.audit(
-                            &guild_id,
-                            None,
-                            StickyAuditAction::Run,
-                            Some(&channel_id),
-                            StickyAuditOutcome::Ok,
-                            None,
-                        )
-                        .await;
-                        ActivityOutcome::Reposted
+                let Some(runtime) = self.weak_self.upgrade() else {
+                    return ActivityOutcome::Held;
+                };
+                let post = PostedSticky {
+                    message_id: message_id.clone(),
+                    posted_at: now_millis_for_test(),
+                    claim_token: claim_token.clone(),
+                };
+                let handoff = Arc::new(Mutex::new(SettlementHandoff::Waiting));
+                let mut guard = SettlementGuard {
+                    handoff: Arc::clone(&handoff),
+                    runtime: Arc::clone(&runtime),
+                    channel_id: channel_id.clone(),
+                    message_id: message_id.clone(),
+                    armed: true,
+                };
+                let settlement = {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "command task scope critical section performs only infallible task-state updates"
+                    )]
+                    let mut tasks = self.tasks.lock().expect("command task scope");
+                    if tasks.stopped {
+                        guard.armed = false;
+                        return ActivityOutcome::Held;
                     }
-                    Ok(false) => {
-                        // The claim moved on between post and record: the
-                        // replacement we just posted is an orphan (legacy
-                        // deletes exactly this, then reports held). Proven
-                        // absence keeps that shape; an unconfirmed cleanup
-                        // re-arms the fence instead of authorizing a
-                        // duplicate, and a removed row stays absent.
-                        match self.delete_orphan(&channel_id, &message_id).await {
-                            Ok(_) => ActivityOutcome::Held,
-                            Err(err) => {
-                                let cause = discord_class(&err);
-                                self.fence_uncertain(&guild_id, &channel_id).await;
-                                self.diagnose_uncertain(&guild_id, &channel_id, cause).await;
-                                ActivityOutcome::Held
+                    tasks.sticky_last_posts.insert(channel, post.clone());
+                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                    let task_handoff = Arc::clone(&handoff);
+                    let task = tokio::spawn(async move {
+                        let (outcome, lost) = runtime
+                            .finish_sticky_post(&channel_id, &post, grant.previous_message_id)
+                            .await;
+                        {
+                            #[expect(
+                                clippy::expect_used,
+                                reason = "command task scope critical section performs only infallible task-state updates"
+                            )]
+                            let mut tasks = runtime.tasks.lock().expect("command task scope");
+                            if tasks
+                                .sticky_last_posts
+                                .get(&channel)
+                                .is_some_and(|cur| cur.claim_token == post.claim_token)
+                            {
+                                tasks.sticky_last_posts.remove(&channel);
                             }
                         }
-                    }
-                    Err(err) => {
-                        // Record failed — the post may be live but unrecorded.
-                        // Only proven orphan absence reopens the window;
-                        // anything else re-arms the fence claim-blind: an
-                        // administrator reconfigure during the POST may have
-                        // disarmed the fence the claim armed.
-                        warn!(
-                            reason = db_class(&err),
-                            "sticky record failed; confirming orphan absence"
-                        );
-                        match self.delete_orphan(&channel_id, &message_id).await {
-                            Ok(_) => {
-                                self.release(&guild_id, &channel_id, &claim_token).await;
-                                self.audit(
-                                    &guild_id,
-                                    None,
-                                    StickyAuditAction::Run,
-                                    Some(&channel_id),
-                                    StickyAuditOutcome::PostFailed,
-                                    Some("record failed"),
-                                )
-                                .await;
-                                ActivityOutcome::Held
+                        let caller_gone = {
+                            let mut state = task_handoff
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            match *state {
+                                SettlementHandoff::CallerGone => true,
+                                _ => {
+                                    *state = SettlementHandoff::Settled(lost);
+                                    false
+                                }
                             }
-                            Err(cleanup_err) => {
-                                self.fence_uncertain(&guild_id, &channel_id).await;
-                                self.diagnose_uncertain(
-                                    &guild_id,
-                                    &channel_id,
-                                    discord_class(&cleanup_err),
-                                )
-                                .await;
-                                ActivityOutcome::Held
-                            }
+                        };
+                        if caller_gone && lost {
+                            runtime.repost_sticky_below(&channel_id, &message_id);
+                        } else {
+                            let _ = done_tx.send(outcome);
                         }
+                    });
+                    tasks.sticky_tasks.retain(|task| !task.is_finished());
+                    tasks.sticky_tasks.push(task.abort_handle());
+                    done_rx
+                };
+                // Dropping the receiver leaves the receipt with the task until gateway shutdown.
+                let waited = tokio::time::timeout(Duration::from_secs(15), settlement).await;
+                guard.armed = false;
+                let settled = {
+                    let mut state = handoff
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match *state {
+                        SettlementHandoff::Settled(lost) => Some(lost),
+                        SettlementHandoff::Waiting => {
+                            *state = SettlementHandoff::CallerGone;
+                            None
+                        }
+                        SettlementHandoff::CallerGone => None,
                     }
+                };
+                if let Some(lost) = settled {
+                    lost_its_claim = lost;
+                }
+                match waited {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(_)) => {
+                        warn!("sticky settlement stopped");
+                        ActivityOutcome::Held
+                    }
+                    Err(_) => ActivityOutcome::Held,
                 }
             }
             Ok(_) => {
-                self.fence_uncertain(&guild_id, &channel_id).await;
+                self.fence_uncertain(&guild_id, &channel_id, &claim_token)
+                    .await;
                 self.diagnose_uncertain(&guild_id, &channel_id, "receipt_id_unusable")
                     .await;
                 ActivityOutcome::Held
             }
-            Err(err) => {
+            Err(failed) => {
+                let no_turn =
+                    failed.had_no_turn() || matches!(failed.error, DiscordError::RateLimited);
+                let FailedPost {
+                    error: err,
+                    not_posted,
+                } = failed;
                 // Only a proven no-send reopens the window (explicit
                 // rejection, rate limit, local guard, or a pre-wire
                 // admission refusal — none of them reached Discord as a
                 // mutation). Timeouts, transport losses and ambiguous
                 // statuses re-arm the fence: the post may be live.
-                let admission_refused = err.is_admission_blocked()
-                    || matches!(
-                        discord_class(&err),
-                        "admission_storage_unavailable"
-                            | "admission_configuration_invalid"
-                            | "admission_stale_claim"
-                    );
-                if admission_refused || err.proves_no_effect() {
-                    self.release(&guild_id, &channel_id, &claim_token).await;
-                    self.audit(
-                        &guild_id,
-                        None,
-                        StickyAuditAction::Run,
-                        Some(&channel_id),
-                        StickyAuditOutcome::PostFailed,
-                        Some(&err.to_string()),
-                    )
-                    .await;
+                if let Some(not_posted) = not_posted {
+                    let waits = no_turn.then_some(message);
+                    self.release(channel, not_posted, waits).await;
+                    if !already_audited && !unwanted {
+                        self.audit(
+                            &guild_id,
+                            None,
+                            StickyAuditAction::Run,
+                            Some(&channel_id),
+                            StickyAuditOutcome::PostFailed,
+                            Some(&err.to_string()),
+                        )
+                        .await;
+                    }
                 } else {
-                    self.fence_uncertain(&guild_id, &channel_id).await;
+                    self.fence_uncertain(&guild_id, &channel_id, &claim_token)
+                        .await;
                     self.diagnose_uncertain(&guild_id, &channel_id, discord_class(&err))
                         .await;
                 }
                 ActivityOutcome::Held
             }
+        };
+        {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
+            let mut tasks = self.tasks.lock().expect("command task scope");
+            let state = tasks.sticky_waits.get(&channel);
+            // The claim is released before the audit completes. A later answer or
+            // removal can replace or cancel this retry while the write is in flight.
+            let book_retry = state
+                .and_then(|state| state.retry.as_ref())
+                .is_some_and(|pending| pending.attempt == attempt);
+            let newest = state.map_or(message, |state| state.newest_message.max(message));
+            if book_retry {
+                self.repost_sticky_later_locked(&mut tasks, channel, message, POST_TIMEOUT);
+            } else if !retry && (lost_its_claim || newest > message) {
+                self.repost_sticky_later_locked(&mut tasks, channel, newest, next_look);
+            }
+        }
+        if let StickyLook::AfterRefusal(next_try) = look {
+            let pause = if retry {
+                POST_TIMEOUT
+            } else {
+                LANE_GAP_BETWEEN_REPOSTS
+            };
+            *next_try = Instant::now() + pause;
+        }
+        outcome
+    }
+
+    async fn finish_sticky_post(
+        &self,
+        channel_id: &str,
+        post: &PostedSticky,
+        previous_message_id: Option<String>,
+    ) -> (ActivityOutcome, bool) {
+        let guild_id = self.guild_id.to_string();
+        let message_id = &post.message_id;
+        let claim_token = &post.claim_token;
+        let posted_at = post.posted_at;
+        match self
+            .sticky_cleanup
+            .save_post(channel_id, message_id, claim_token, posted_at)
+            .await
+        {
+            Ok(true) => {
+                if let Some(previous) = previous_message_id {
+                    let _ = self
+                        .delete_old_sticky(channel_id, &previous, RETIRE_REASON)
+                        .await;
+                }
+                self.audit(
+                    &guild_id,
+                    None,
+                    StickyAuditAction::Run,
+                    Some(channel_id),
+                    StickyAuditOutcome::Ok,
+                    None,
+                )
+                .await;
+                (ActivityOutcome::Reposted, false)
+            }
+            not_saved => {
+                // The post is a proven orphan (legacy deletes exactly
+                // this, then reports held). The store keeps it for
+                // cleanup and locks the sticky until it is gone, also
+                // after an administrator reconfigure during the POST.
+                // A removed row stays absent.
+                let mut lost_its_claim = false;
+                match self
+                    .delete_old_sticky(channel_id, message_id, ORPHAN_REASON)
+                    .await
+                {
+                    Ok(_) => {
+                        lost_its_claim = not_saved.is_ok();
+                        if not_saved.is_err() {
+                            self.audit(
+                                &guild_id,
+                                None,
+                                StickyAuditAction::Run,
+                                Some(channel_id),
+                                StickyAuditOutcome::PostFailed,
+                                Some("record failed"),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        let cause = discord_class(&err);
+                        self.diagnose_uncertain(&guild_id, channel_id, cause).await;
+                    }
+                }
+                (ActivityOutcome::Held, lost_its_claim)
+            }
         }
     }
 
-    /// `/sticky`: validate → upsert → audit → ephemeral confirmation.
+    /// `/sticky`: validate → upsert → audit → ephemeral confirmation. A sticky that is in the
+    /// channel already is posted again soon, so that the new text shows without new activity.
     /// Rejected input still audits (`rejected`, Create vs Update by whether a
     /// row already exists — the read only names the audit action). A store
     /// failure audits that same refusal shape with the `db_class` token.
@@ -2377,7 +3457,7 @@ impl CommandRuntime {
     /// [`sticky_preview_option`] and [`sticky_options_strict`]: no row, no audit,
     /// one private correction. Preview validates and renders before all store
     /// access, including rejected-input auditing; it never enters delivery.
-    async fn sticky_set(&self, interaction: &Interaction) {
+    async fn sticky_set(&self, interaction: &Interaction, change: &StickyChange) {
         let guild_id = self.guild_id.to_string();
         let Some(channel_id) = interaction_channel(interaction) else {
             self.finish(interaction, NO_CHANNEL_REPLY).await;
@@ -2434,21 +3514,30 @@ impl CommandRuntime {
             }
         };
 
-        match store::put_sticky(
-            &self.pool,
-            &PutSticky {
-                guild_id: &guild_id,
-                channel_id: &channel_id,
-                body: setup.body,
-                debounce_seconds: setup.debounce_seconds,
-                enabled: true,
-                actor_id: &actor_id,
-                now_ms: now_millis_for_test(),
-            },
-        )
-        .await
-        {
-            Ok(created) => {
+        let input = PutSticky {
+            guild_id: &guild_id,
+            channel_id: &channel_id,
+            body: setup.body,
+            debounce_seconds: setup.debounce_seconds,
+            enabled: true,
+            actor_id: &actor_id,
+            now_ms: now_millis_for_test(),
+        };
+        let written = async {
+            let mut change = change.transaction()?;
+            self.save_last_post(&mut change, &guild_id, &channel_id)
+                .await?;
+            let created = store::put_sticky(&mut *change, &input).await?;
+            // The write has the row, so no other post becomes the sticky before the commit.
+            let sticky = store::get_sticky(&mut *change, &guild_id, &channel_id).await?;
+            change.commit().await?;
+            Ok((created, sticky.and_then(|sticky| sticky.last_message_id)))
+        };
+        match written.await {
+            Ok((created, old_message)) => {
+                if let Some(old_message) = old_message {
+                    self.repost_sticky_below(&channel_id, &old_message);
+                }
                 self.audit(
                     &guild_id,
                     Some(&actor_id),
@@ -2492,10 +3581,10 @@ impl CommandRuntime {
         }
     }
 
-    /// `/sticky-remove`: delete the row → best-effort delete the previous
-    /// Discord message → audit → ephemeral confirmation. A store failure
+    /// `/sticky-remove`: delete the row → delete the previous Discord
+    /// message → audit → ephemeral confirmation. A store failure
     /// audits a `rejected` row with the `db_class` token instead.
-    async fn sticky_remove(&self, interaction: &Interaction) {
+    async fn sticky_remove(&self, interaction: &Interaction, change: &StickyChange) {
         let guild_id = self.guild_id.to_string();
         let Some(channel_id) = interaction_channel(interaction) else {
             self.finish(interaction, NO_CHANNEL_REPLY).await;
@@ -2503,12 +3592,39 @@ impl CommandRuntime {
         };
         let actor_id = actor_id(interaction);
 
-        match store::delete_sticky(&self.pool, &guild_id, &channel_id).await {
+        let removed = async {
+            let mut change = change.transaction()?;
+            self.save_last_post(&mut change, &guild_id, &channel_id)
+                .await?;
+            let removed = store::delete_sticky(&mut *change, &guild_id, &channel_id).await?;
+            change.commit().await?;
+            Ok(removed)
+        };
+        match removed.await {
             Ok(RemoveOutcome::Removed {
                 previous_message_id,
             }) => {
+                {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "interaction channel_id was validated as a numeric snowflake"
+                    )]
+                    let channel = channel_id.parse::<u64>().expect("interaction channel id");
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "command task scope critical section performs only infallible task-state updates"
+                    )]
+                    let mut tasks = self.tasks.lock().expect("command task scope");
+                    if let Some(state) = tasks.sticky_waits.get_mut(&channel) {
+                        state.cancel_rate_limit();
+                        if state.running_reposts == 0 && state.waiting.is_none() {
+                            tasks.sticky_waits.remove(&channel);
+                        }
+                    }
+                }
                 if let Some(previous) = previous_message_id {
-                    self.delete_quiet(&channel_id, &previous, REMOVE_REASON)
+                    let _ = self
+                        .delete_old_sticky(&channel_id, &previous, REMOVE_REASON)
                         .await;
                 }
                 self.audit(
@@ -2537,6 +3653,8 @@ impl CommandRuntime {
             Err(err) => {
                 two_bot_core::interaction_scope::record_failure("sticky_store");
                 warn!(reason = db_class(&err), "sticky delete failed");
+                // If only the answer was lost, the store keeps a message to delete.
+                self.run_sticky_cleanup();
                 self.audit(
                     &guild_id,
                     Some(&actor_id),
@@ -2949,8 +4067,19 @@ impl CommandRuntime {
         command: &str,
         received: Option<Instant>,
     ) -> bool {
+        self.defer_with(&self.executor, interaction, command, received)
+            .await
+    }
+
+    async fn defer_with(
+        &self,
+        executor: &ActionExecutor,
+        interaction: &Interaction,
+        command: &str,
+        received: Option<Instant>,
+    ) -> bool {
         let response = two_bot_discord::interactions::deferred_response(true);
-        match self.send_callback(interaction, &response, received).await {
+        match send_callback_with(executor, interaction, &response, received).await {
             Ok(()) => true,
             Err(err) => {
                 warn!(interaction_id = %interaction.id.get(), command, reason = discord_class(&err), "command defer failed");
@@ -2976,17 +4105,7 @@ impl CommandRuntime {
         response: &InteractionResponse,
         received: Option<Instant>,
     ) -> Result<(), two_bot_discord::DiscordError> {
-        let id = interaction.id.get();
-        let token = &interaction.token;
-        if let Some(received) = received {
-            self.executor
-                .answer_interaction_since_receipt(id, token, response, received)
-                .await
-        } else {
-            self.executor
-                .answer_interaction_with_blocked_retry(id, token, response)
-                .await
-        }
+        send_callback_with(&self.executor, interaction, response, received).await
     }
 
     fn preview_metrics(&self) -> &two_bot_core::metrics::Metrics {
@@ -3006,7 +4125,12 @@ impl CommandRuntime {
     ) {
         if let Err(err) = self
             .executor
-            .answer_interaction_with_blocked_retry_before(id, token, &response, deadline)
+            .answer_interaction(
+                id,
+                token,
+                &response,
+                two_bot_discord::LanePolicy::InteractionCallbackBefore(deadline),
+            )
             .await
         {
             warn!(
@@ -3021,10 +4145,11 @@ impl CommandRuntime {
     async fn finish(&self, interaction: &Interaction, content: impl AsRef<str>) {
         if let Err(err) = self
             .executor
-            .edit_interaction_response_with_blocked_retry(
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 content.as_ref(),
+                two_bot_discord::LanePolicy::Receipt,
             )
             .await
         {
@@ -3032,55 +4157,116 @@ impl CommandRuntime {
         }
     }
 
-    /// Best-effort message delete: cleanup failures are logged, never fatal
-    /// (legacy swallows them the same way).
-    async fn delete_quiet(&self, channel_id: &str, message_id: &str, reason: &str) {
-        if let Err(err) = self
-            .executor
-            .delete_message(channel_id, message_id, reason)
-            .await
-        {
-            warn!(
-                reason = discord_class(&err),
-                "sticky cleanup delete failed; continuing"
-            );
-        }
+    /// [`StickyCleanup::delete`]. What Discord does not confirm, the cleanup task goes on with.
+    async fn delete_old_sticky(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        reason: &str,
+    ) -> Result<GoneSticky, DiscordError> {
+        let tried = self
+            .sticky_cleanup
+            .delete(channel_id, message_id, reason)
+            .await;
+        self.run_sticky_cleanup();
+        tried
     }
 
-    /// Release this attempt's claim after a definitive outcome; failure
-    /// leaves the delivery fence armed for an administrator reset (the claim
-    /// itself still expires in 60s, but expiry no longer authorizes a post).
-    async fn release(&self, guild_id: &str, channel_id: &str, claim_token: &str) {
-        if let Err(err) =
-            store::release_sticky_post(&self.pool, guild_id, channel_id, claim_token).await
-        {
+    /// Release this attempt's claim after a definitive outcome. A delivery fence that is armed
+    /// stays so until the database has taken that.
+    async fn release(&self, channel: u64, not_posted: NotPosted, waits: Option<u64>) {
+        let (guild_id, channel_id) = (self.guild_id.to_string(), channel.to_string());
+        let released =
+            release_sticky_post(&self.pool, &guild_id, &channel_id, not_posted.clone()).await;
+        if let Err(err) = released {
             warn!(
                 reason = db_class(&err),
                 "sticky claim release failed; uncertainty fence retained"
             );
+            self.give_back_claim(channel, not_posted, waits);
         }
     }
 
-    /// Confirming orphan delete: `Ok(true)` deleted, `Ok(false)` already
-    /// absent (both proven — a retry is safe), `Err` the orphan may still be
-    /// live. An unconfirmed cleanup is never reported as success; the caller
-    /// keeps or re-arms the delivery fence.
-    async fn delete_orphan(
+    /// Give back the claim of an attempt that posted nothing, however long the database is
+    /// away. After that, look at the sticky again for the message that `waits`.
+    fn give_back_claim(&self, channel: u64, not_posted: NotPosted, waits: Option<u64>) {
+        self.give_back_claim_with_late(channel, not_posted, waits, LATE_CLAIM);
+    }
+
+    pub(crate) fn give_back_claim_with_late(
         &self,
-        channel_id: &str,
-        message_id: &str,
-    ) -> Result<bool, DiscordError> {
-        let outcome = self
-            .executor
-            .delete_message_with_absence_receipt(channel_id, message_id, ORPHAN_REASON)
-            .await;
-        if let Err(err) = &outcome {
-            warn!(
-                reason = discord_class(err),
-                "sticky orphan cleanup unconfirmed; fencing delivery"
-            );
+        channel: u64,
+        not_posted: NotPosted,
+        waits: Option<u64>,
+        late_claim: Duration,
+    ) {
+        let Some(runtime) = self.weak_self.upgrade() else {
+            return;
+        };
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped {
+            return;
         }
-        outcome
+        let task = tokio::spawn(async move {
+            let (guild_id, channel_id) = (runtime.guild_id.to_string(), channel.to_string());
+            // The claim can still be on its way when its connection breaks.
+            for wait in [SAVE_PAUSE.0, late_claim] {
+                tokio::time::sleep(wait).await;
+                let mut pause = SAVE_PAUSE.0;
+                let mut release_errored = false;
+                let was_claimed = loop {
+                    let proof = not_posted.clone();
+                    match release_sticky_post(&runtime.pool, &guild_id, &channel_id, proof).await {
+                        Ok(was_claimed) => break was_claimed,
+                        Err(err) => {
+                            release_errored = true;
+                            warn!(
+                                reason = db_class(&err),
+                                "sticky claim not given back; asking the database again"
+                            );
+                        }
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause = SAVE_PAUSE.1.min(pause * 2);
+                };
+                if let Some(message) =
+                    waits.filter(|_| was_claimed || release_errored || wait < late_claim)
+                {
+                    runtime.repost_sticky_later(channel, message, POST_TIMEOUT);
+                }
+            }
+        });
+        tasks.sticky_tasks.retain(|task| !task.is_finished());
+        tasks.sticky_tasks.push(task.abort_handle());
+    }
+
+    /// A change ends the claim of a post whose save still waits for the database. If the bot
+    /// stopped before that save, nobody would know the post. So the change saves it first.
+    async fn save_last_post(
+        &self,
+        change: &mut PgConnection,
+        guild_id: &str,
+        channel_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        let post = channel_id.parse::<u64>().ok().and_then(|channel| {
+            #[expect(
+                clippy::expect_used,
+                reason = "command task scope critical section performs only infallible task-state updates"
+            )]
+            let tasks = self.tasks.lock().expect("command task scope");
+            tasks.sticky_last_posts.get(&channel).cloned()
+        });
+        if let Some(post) = post {
+            // This changes nothing if the post has lost its claim or is saved already.
+            let (id, token) = (&post.message_id, &post.claim_token);
+            store::record_sticky_post(change, guild_id, channel_id, id, post.posted_at, token)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Re-arm the delivery fence on any uncertain outcome — the claim's
@@ -3089,9 +4275,10 @@ impl CommandRuntime {
     /// failed write is logged — without a claim no further post is
     /// possible until the store recovers, and the next attempt re-fences
     /// if needed.
-    async fn fence_uncertain(&self, guild_id: &str, channel_id: &str) {
+    async fn fence_uncertain(&self, guild_id: &str, channel_id: &str, claim_token: &str) {
         if let Err(err) =
-            store::mark_sticky_delivery_uncertain(&self.pool, guild_id, channel_id).await
+            store::mark_sticky_delivery_uncertain(&self.pool, guild_id, channel_id, claim_token)
+                .await
         {
             warn!(
                 reason = db_class(&err),
@@ -3778,6 +4965,36 @@ const STICKY_INVALID_DEBOUNCE: &str =
     "Invalid debounce. Use /sticky body:<text> debounce:<seconds>.";
 const STICKY_DUPLICATE_DEBOUNCE: &str =
     "Duplicate debounce. Use /sticky body:<text> debounce:<seconds>.";
+
+async fn send_callback_with(
+    executor: &ActionExecutor,
+    interaction: &Interaction,
+    response: &InteractionResponse,
+    received: Option<Instant>,
+) -> Result<(), DiscordError> {
+    let id = interaction.id.get();
+    let token = &interaction.token;
+    let policy = match received {
+        Some(received) => two_bot_discord::LanePolicy::InteractionCallbackSince(received),
+        None => two_bot_discord::LanePolicy::InteractionCallback,
+    };
+    executor
+        .answer_interaction(id, token, response, policy)
+        .await
+}
+
+/// Whether the command will write the sticky. Previews and refused options write nothing.
+fn changes_sticky(name: &str, interaction: &Interaction) -> bool {
+    let is_valid = || {
+        let options = sticky_options_strict(interaction);
+        options.is_ok_and(|(body, debounce)| StickySetup::validate(&body, debounce).is_ok())
+    };
+    match name {
+        "sticky-remove" => true,
+        "sticky" => sticky_preview_option(interaction) == Ok(false) && is_valid(),
+        _ => false,
+    }
+}
 
 /// Guard the complete setup option namespace before decoding body/debounce.
 /// Unknown names (including misspelled preview flags) must never silently save.

@@ -279,14 +279,12 @@ fn assert_walk(observation: &Observation, count: usize) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_pages_gateway_capacity_preserves_sources_and_reachable_ids() {
     let observation = exercise(25, vec![None, Some(page_option(1))], true, false).await;
     assert_walk(&observation, 25);
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_pages_gateway_invalid_pages_refuse_without_writes() {
     let observation = exercise(
         3,

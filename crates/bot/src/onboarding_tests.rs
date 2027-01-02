@@ -82,6 +82,7 @@ impl TestSchema {
             include_str!("../../cutover/migrations/0333_guild_settings_revision.sql"),
             include_str!("../../cutover/migrations/0334_guild_settings_cas.sql"),
             include_str!("../../cutover/migrations/0433_privacy_opt_out.sql"),
+            include_str!("../../cutover/migrations/0496_steam_activity_join.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }
@@ -157,6 +158,14 @@ struct DiscordState {
     /// Role id whose grant/revoke answers 403 while every other role write
     /// succeeds, for partial-failure tests.
     fail_role: Option<String>,
+    /// Role id that the server no longer has.
+    deleted_role: Option<String>,
+    /// Role id deleted after the initial role-list read, right before its write.
+    delete_role_on_write: Option<String>,
+    /// Role id whose write observes the member leaving (404 Unknown Member).
+    depart_on_role_write: Option<String>,
+    /// Member 44 left the guild (404 Unknown Member on member reads).
+    member_gone: bool,
     member_reads: usize,
     reject_member_read: Option<usize>,
     reject_next_reply: bool,
@@ -175,11 +184,18 @@ async fn discord(state: Arc<Mutex<DiscordState>>) -> MockRest {
             ("GET", "/guilds/22/roles") => {
                 let mut roles = vec![json!({"id":"22","permissions":"1051648"}), json!({"id":"77","permissions":"0"})];
                 roles.extend(GAME_PICKS.iter().chain(PLATFORM_PICKS.iter()).map(|pick| json!({"id":pick.role_id,"permissions":"0"})));
+                roles.retain(|role| role["id"].as_str() != state.deleted_role.as_deref());
                 ScriptedResponse::json(200, Value::Array(roles))
             }
             ("GET", path) if path.starts_with("/guilds/22/members/") => {
                 let id = path.strip_prefix("/guilds/22/members/").unwrap();
                 if id == "44" {
+                    if state.member_gone {
+                        return ScriptedResponse::json(
+                            404,
+                            json!({"code":10007,"message":"Unknown Member"}),
+                        );
+                    }
                     state.member_reads += 1;
                     if state.reject_member_read == Some(state.member_reads) {
                         return ScriptedResponse::status(403);
@@ -210,6 +226,20 @@ async fn discord(state: Arc<Mutex<DiscordState>>) -> MockRest {
                 if state.reject_roles { return ScriptedResponse::status(403); }
                 let role = path.rsplit('/').next().unwrap();
                 if state.fail_role.as_deref() == Some(role) { return ScriptedResponse::status(403); }
+                if state.depart_on_role_write.as_deref() == Some(role) {
+                    state.member_gone = true;
+                    return ScriptedResponse::json(
+                        404,
+                        json!({"code":10007,"message":"Unknown Member"}),
+                    );
+                }
+                if state.delete_role_on_write.as_deref() == Some(role) {
+                    state.deleted_role = Some(role.to_owned());
+                    state.roles.remove(role);
+                }
+                if state.deleted_role.as_deref() == Some(role) {
+                    return ScriptedResponse::json(404, json!({"code":10011,"message":"Unknown Role"}));
+                }
                 if request.method == "PUT" { state.roles.insert(role.to_owned()); } else { state.roles.remove(role); }
                 ScriptedResponse::status(204)
             }
@@ -348,7 +378,6 @@ fn start_interaction(custom_id: &str, component_type: u8, author: &str, flags: u
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn start_entry_opens_and_completes_the_private_picker() {
     use std::sync::atomic::AtomicBool;
     use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
@@ -427,7 +456,6 @@ fn posts(mock: &MockRest) -> Vec<RestRequest> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_modes_dry_run_anchor_and_redelivery() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -469,7 +497,6 @@ async fn onboarding_runtime_modes_dry_run_anchor_and_redelivery() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_failed_send_retry_and_concurrent_process_guards() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -524,7 +551,6 @@ async fn onboarding_runtime_failed_send_retry_and_concurrent_process_guards() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_game_role_match_post_grant_routing_clear_and_dry_run() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -611,7 +637,6 @@ async fn onboarding_runtime_game_role_match_post_grant_routing_clear_and_dry_run
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_forum_fallback_and_anchor_picker_without_landing() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -682,7 +707,6 @@ async fn onboarding_runtime_forum_fallback_and_anchor_picker_without_landing() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_forum_is_not_a_plain_welcome_surface() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -708,7 +732,6 @@ async fn onboarding_runtime_forum_is_not_a_plain_welcome_surface() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_failed_role_writes_record_nothing() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -745,7 +768,6 @@ async fn onboarding_runtime_failed_role_writes_record_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_roleless_session_reselection_stale_menu_and_goodbye_mentions() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -845,7 +867,6 @@ async fn onboarding_runtime_roleless_session_reselection_stale_menu_and_goodbye_
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_hot_settings_and_live_channel_fences() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -927,7 +948,6 @@ async fn onboarding_runtime_hot_settings_and_live_channel_fences() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_session_picks_route_in_catalog_order() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -965,7 +985,6 @@ async fn onboarding_runtime_session_picks_route_in_catalog_order() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_goodbye_hot_setting_reaches_live_handler() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1021,7 +1040,6 @@ async fn onboarding_runtime_goodbye_hot_setting_reaches_live_handler() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_game_picker_withholds_invisible_destinations_and_dedupes_keys() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1158,7 +1176,6 @@ async fn assert_error_edit(mock: &MockRest, reply_count: usize) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_anchor_route_insert_failure_rolls_back_prompt() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1198,7 +1215,6 @@ async fn onboarding_runtime_anchor_route_insert_failure_rolls_back_prompt() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_member_read_failures_finish_the_defer_without_success_rows() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1242,7 +1258,6 @@ async fn onboarding_runtime_member_read_failures_finish_the_defer_without_succes
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_picker_insert_and_commit_failures_are_atomic_and_terminal() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1283,7 +1298,6 @@ async fn onboarding_runtime_picker_insert_and_commit_failures_are_atomic_and_ter
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_picker_settings_and_lock_failures_finish_the_defer() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1335,7 +1349,6 @@ async fn onboarding_runtime_picker_settings_and_lock_failures_finish_the_defer()
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_reply_failures_roll_back_success_and_attempt_one_error_edit() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1371,7 +1384,6 @@ async fn onboarding_runtime_reply_failures_roll_back_success_and_attempt_one_err
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_uncertain_callback_edits_without_replaying_roles() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1516,7 +1528,6 @@ async fn selected_picks(db: &TestSchema) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_partial_game_failure_commits_only_applied_grants() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1568,7 +1579,363 @@ async fn onboarding_runtime_partial_game_failure_commits_only_applied_grants() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
+async fn onboarding_runtime_deleted_game_with_failed_grant() {
+    for (choices, failed, applied) in [
+        (
+            vec!["shooters", "survival", "horror"],
+            "horror",
+            Some("survival"),
+        ),
+        (
+            vec!["horror", "shooters", "survival"],
+            "survival",
+            Some("horror"),
+        ),
+        (vec!["shooters", "survival"], "survival", None),
+    ] {
+        let db = TestSchema::new().await;
+        let result = std::panic::AssertUnwindSafe(async {
+            let state = Arc::new(Mutex::new(DiscordState {
+                roles: HashSet::from([role_id_of("retro")]),
+                deleted_role: Some(role_id_of("shooters")),
+                fail_role: Some(role_id_of(failed)),
+                ..Default::default()
+            }));
+            let mock = discord(state.clone()).await;
+            runtime(&db.pool, &mock, &vars("legacy", false))
+                .handle(component(GAME_SELECT_ID, &choices), NOW)
+                .await
+                .unwrap();
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 0);
+            let mut roles = HashSet::from([role_id_of("retro")]);
+            if let Some(key) = applied {
+                roles.insert(role_id_of(key));
+                assert_eq!(
+                    selected_picks(&db).await,
+                    [json!({"picks": [key]}).to_string()]
+                );
+                let expected = format!(
+                    "Applied: {}. Still pending: {}, Retro (removed).",
+                    pick_by_key(key).unwrap().label,
+                    pick_by_key(failed).unwrap().label
+                );
+                let content = reply["content"].as_str().unwrap();
+                assert!(content.contains(&expected), "{content}");
+                assert!(
+                    content.contains("\nShooters is no longer available."),
+                    "{content}"
+                );
+            } else {
+                assert!(selected_picks(&db).await.is_empty());
+                assert_eq!(reply["content"], PICKER_ROLE_FAILURE_REPLY);
+            }
+            assert_eq!(state.lock().unwrap().roles, roles);
+        })
+        .catch_unwind()
+        .await;
+        db.close().await;
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+}
+
+/// An admin deleted the role of a game that the menu still offers.
+#[tokio::test]
+async fn onboarding_runtime_deleted_game_role_leaves_the_other_choices_alone() {
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            deleted_role: Some(role_id_of("shooters")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let wanted = HashSet::from([role_id_of("survival"), role_id_of("horror")]);
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        let choice = component(GAME_SELECT_ID, &["shooters", "survival", "horror"]);
+        runtime.handle(choice, NOW).await.unwrap();
+        assert_eq!(state.lock().unwrap().roles, wanted, "{}", said());
+        assert!(said().starts_with("Done."), "{}", said());
+        assert!(
+            said().contains("Shooters is no longer available"),
+            "{}",
+            said()
+        );
+        let recorded = [r#"{"picks":["survival","horror"]}"#];
+        assert_eq!(selected_picks(&db).await, recorded);
+
+        // On its own it is not an empty choice, which would clear every game.
+        let choice = component(GAME_SELECT_ID, &["shooters"]);
+        runtime.handle(choice, NOW + 1).await.unwrap();
+        assert_eq!(state.lock().unwrap().roles, wanted, "{}", said());
+        assert!(
+            said().contains("Shooters is no longer available"),
+            "{}",
+            said()
+        );
+        assert!(said().contains("Nothing was changed"), "{}", said());
+        assert_eq!(selected_picks(&db).await, recorded);
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+/// An admin deletes a game's role after the guild role list is read and before its write.
+#[tokio::test]
+async fn onboarding_runtime_role_deleted_after_lookup_keeps_applying_and_names_it() {
+    // 1. Deleted game alongside valid games: remaining games apply and reply names it.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            delete_role_on_write: Some(role_id_of("shooters")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let wanted = HashSet::from([role_id_of("survival"), role_id_of("horror")]);
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(
+                component(GAME_SELECT_ID, &["shooters", "survival", "horror"]),
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().roles, wanted, "{}", said());
+        assert!(said().starts_with("Done."), "{}", said());
+        assert!(
+            said().contains("\nShooters is no longer available."),
+            "{}",
+            said()
+        );
+        assert_eq!(
+            selected_picks(&db).await,
+            [r#"{"picks":["survival","horror"]}"#]
+        );
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 2. Only the deleted game is picked: existing roles stay and reply names it.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            delete_role_on_write: Some(role_id_of("shooters")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(component(GAME_SELECT_ID, &["shooters"]), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().roles,
+            HashSet::from([role_id_of("retro")]),
+            "{}",
+            said()
+        );
+        assert!(said().contains("Nothing was changed"), "{}", said());
+        assert!(
+            said().contains("\nShooters is no longer available."),
+            "{}",
+            said()
+        );
+        assert!(selected_picks(&db).await.is_empty());
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 3. Deleted role mid-choice AND another role returns 403: partial reply still names it.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            delete_role_on_write: Some(role_id_of("shooters")),
+            fail_role: Some(role_id_of("horror")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(
+                component(GAME_SELECT_ID, &["shooters", "survival", "horror"]),
+                NOW,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().roles,
+            HashSet::from([role_id_of("retro"), role_id_of("survival")]),
+            "{}",
+            said()
+        );
+        assert!(
+            said().contains("Applied: Survival. Still pending: Horror, Retro (removed)."),
+            "{}",
+            said()
+        );
+        assert!(
+            said().contains("\nShooters is no longer available."),
+            "{}",
+            said()
+        );
+        assert_eq!(selected_picks(&db).await, [r#"{"picks":["survival"]}"#]);
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 4. Member leaves mid-choice (404 Unknown Member): must not claim the role was deleted.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            depart_on_role_write: Some(role_id_of("shooters")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(component(GAME_SELECT_ID, &["shooters", "survival"]), NOW)
+            .await
+            .unwrap();
+        assert_eq!(said(), PICKER_ROLE_FAILURE_REPLY);
+        assert_eq!(
+            state.lock().unwrap().roles,
+            HashSet::from([role_id_of("retro")])
+        );
+        assert!(selected_picks(&db).await.is_empty());
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 5. Real 403 permission error keeps its existing reply.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            reject_roles: true,
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(component(GAME_SELECT_ID, &["shooters", "survival"]), NOW)
+            .await
+            .unwrap();
+        assert_eq!(said(), PICKER_ROLE_FAILURE_REPLY);
+        assert!(selected_picks(&db).await.is_empty());
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+
+    // 6. Removed role deleted after lookup: remaining game applies and reply names it.
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            delete_role_on_write: Some(role_id_of("retro")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        runtime
+            .handle(component(GAME_SELECT_ID, &["survival"]), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().roles,
+            HashSet::from([role_id_of("survival")]),
+            "{}",
+            said()
+        );
+        assert!(said().starts_with("Done."), "{}", said());
+        assert!(
+            said().contains("\nRetro is no longer available."),
+            "{}",
+            said()
+        );
+        assert_eq!(selected_picks(&db).await, [r#"{"picks":["survival"]}"#]);
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[tokio::test]
 async fn onboarding_runtime_goodbye_clear_failure_posts_nothing_and_retries() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1611,7 +1978,6 @@ async fn onboarding_runtime_goodbye_clear_failure_posts_nothing_and_retries() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_goodbye_releases_guard_even_when_goodbye_posting_is_gated_off() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

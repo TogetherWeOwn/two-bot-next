@@ -21,9 +21,20 @@
 //! share a single snapshot. Nothing here writes: migrations are never applied
 //! by this path (the binary opens the database with `migrations_off`).
 
+use std::collections::HashMap;
+use std::path::Path;
+
 use serde::Serialize;
+use sqlx::postgres::PgArguments;
+use sqlx::query::QueryScalar;
 use sqlx::{PgPool, Postgres, Transaction};
 use thiserror::Error;
+use two_bot_core::backup::dump::WAITING_FOR_ROW;
+use two_bot_core::backup::dump_file;
+
+use crate::rollback_erasures::{
+    is_always_exported, note_backup, receipt_row, rows_of_removed_members,
+};
 
 /// Report format version, bumped only for breaking JSON changes.
 pub const REPORT_VERSION: u32 = 1;
@@ -32,6 +43,14 @@ pub const REPORT_VERSION: u32 = 1;
 /// small by construction; an unbounded export would let a mis-set `--since`
 /// spill the whole database into a file.
 pub const MAX_EXPORT_ROWS_PER_TABLE: u64 = 50_000;
+
+/// The size limit of an export file, for the export and for the import. So the import takes
+/// every file that the export writes. Each export has all opt-outs with their receipts, and
+/// this has room for [`MAX_EXPORT_ROWS_PER_TABLE`] of both.
+pub const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+
+/// How that limit renders in refusals.
+pub const MAX_EXPORT_LABEL: &str = "64 MiB";
 
 /// Rollback disposition for an `unmeasurable` table, recorded in the delta
 /// report so a rollback decision never meets an unmeasurable table with no
@@ -114,9 +133,16 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         measure: TableMeasure::Unmeasurable("transient restart-recovery queue with no timestamp column (occurred_at_ms is a gateway event time); rows hold no durable member state", DISPOSITION_ACCEPT_WITH_REASON),
     },
     TableSpec { table: "gateway_sessions", measure: TableMeasure::Columns(&["updated_at"]) },
+    TableSpec {
+        table: "gateway_starts",
+        measure: TableMeasure::Unmeasurable("local gateway-start marker cleared on restore and import; holds no durable member state", DISPOSITION_ACCEPT_WITH_REASON),
+    },
     TableSpec { table: "giveaways", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "giveaway_entries", measure: TableMeasure::Columns(&["entered_at"]) },
-    TableSpec { table: "giveaway_draws", measure: TableMeasure::Columns(&["drawn_at"]) },
+    TableSpec {
+        table: "giveaway_draws",
+        measure: TableMeasure::Unmeasurable("drawn_at records the draw only. Reconcile all rounds and later winner erasures before reopening access", DISPOSITION_MANUAL_RECONCILE_REQUIRED),
+    },
     TableSpec { table: "guild_analytics_settings", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "guild_counters", measure: TableMeasure::Columns(&["human_member_count_at", "online_count_at"]) },
     TableSpec { table: "guild_settings", measure: TableMeasure::Columns(&["updated_at"]) },
@@ -155,7 +181,11 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "member_exclusions", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_badges", measure: TableMeasure::Columns(&["granted_at"]) },
     TableSpec { table: "member_beacon_opt_outs", measure: TableMeasure::Columns(&["opted_out_at"]) },
-    TableSpec { table: "member_leaderboard_opt_outs", measure: TableMeasure::Columns(&["opted_out_at"]) },
+    TableSpec {
+        table: "leaderboard_hide_revision",
+        measure: TableMeasure::Unmeasurable("monotonic revision counter with no timestamp column; changes are visible via leaderboard_hides, privacy_opt_outs, member_exclusions and web_contract_meta", DISPOSITION_ACCEPT_WITH_REASON),
+    },
+    TableSpec { table: "leaderboard_hides", measure: TableMeasure::Columns(&["opted_out_at"]) },
     TableSpec { table: "member_levels", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_ranks", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_voice_seeding_stats", measure: TableMeasure::Columns(&["updated_at"]) },
@@ -194,11 +224,16 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "rank_snapshots", measure: TableMeasure::Columns(&["snapshot_at"]) },
     TableSpec { table: "rollback_journal", measure: TableMeasure::Columns(&["recorded_at"]) },
     TableSpec { table: "rollback_watermarks", measure: TableMeasure::Columns(&["updated_at"]) },
+    TableSpec { table: "retention_alerts", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec {
         table: "retention_deletion_requests",
         measure: TableMeasure::Columns(&["requested_at", "completed_at"]),
     },
     TableSpec { table: "retention_guild_purge_queue", measure: TableMeasure::Columns(&["enqueued_at"]) },
+    TableSpec {
+        table: "retention_purge_checks",
+        measure: TableMeasure::Unmeasurable("due_at is the deadline of the purge, not when the row was written", DISPOSITION_MANUAL_RECONCILE_REQUIRED),
+    },
     TableSpec { table: "scheduled_events", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "guild_event_tools", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "scheduled_events_claim", measure: TableMeasure::Columns(&["epoch"]) },
@@ -227,6 +262,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "music_playlists", measure: TableMeasure::Unmeasurable("private playlist names are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "music_playlist_items", measure: TableMeasure::Unmeasurable("private playlist tracks are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "sticky_messages", measure: TableMeasure::Columns(&["updated_at"]) },
+    TableSpec { table: "sticky_old_messages", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "stream_live_claims", measure: TableMeasure::Columns(&["claimed_at", "send_started_at", "delivered_at"]) },
     TableSpec { table: "ticket_transcripts", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec {
@@ -336,8 +372,109 @@ pub enum DeltaError {
     Usage(String),
     #[error("export row cap exceeded for table {0}")]
     ExportCap(String),
+    #[error(
+        "the export exceeds {MAX_EXPORT_LABEL} at table {0}, and no import takes a larger file"
+    )]
+    ExportSize(String),
     #[error("cannot write export file")]
     ExportIo(#[from] std::io::Error),
+    #[error("cannot use the backup file: {0}")]
+    Backup(String),
+}
+
+/// What the export needs from a backup file: the id and message time of its `events`
+/// rows, who was opted out, and when the bot last saved its position.
+///
+/// `T_f` alone cannot tell what a backup has if the bot wrote during it. A
+/// transaction that began before the backup and ended after it is not in the
+/// file, and its stored time is before `T_f`. The file itself is exact.
+#[derive(Debug)]
+pub struct BackupRows {
+    ids: Vec<i64>,
+    occurred_at: Vec<String>,
+    /// Since when, by server and member.
+    pub(crate) opted_out: HashMap<(String, String), String>,
+    pub(crate) bot_ran_until: Vec<String>,
+}
+
+impl BackupRows {
+    /// Read and check the whole file, as a restore does.
+    pub fn read(path: &Path) -> Result<Self, DeltaError> {
+        let mut file =
+            dump_file::inspect(path).map_err(|error| DeltaError::Backup(error.to_string()))?;
+        let rows = file.buffers.remove("events").unwrap_or_default();
+        let mut backup = Self {
+            ids: Vec::with_capacity(rows.len()),
+            occurred_at: Vec::with_capacity(rows.len()),
+            opted_out: HashMap::new(),
+            bot_ran_until: Vec::new(),
+        };
+        for row in rows {
+            // Version 3 files have numbers, later ones text.
+            let id = row
+                .get("id")
+                .and_then(|id| id.as_i64().or_else(|| id.as_str()?.parse().ok()));
+            let at = row.get("occurred_at").and_then(serde_json::Value::as_str);
+            let (Some(id), Some(at)) = (id, at) else {
+                return Err(DeltaError::Backup("an events row has no id or time".into()));
+            };
+            backup.ids.push(id);
+            backup.occurred_at.push(at.to_owned());
+        }
+        let text = |row: &serde_json::Map<String, serde_json::Value>, column: &str| {
+            let cell = row.get(column).and_then(serde_json::Value::as_str);
+            cell.map(str::to_owned)
+        };
+        for row in file.buffers.remove("privacy_opt_outs").unwrap_or_default() {
+            let member = text(&row, "guild_id").zip(text(&row, "member_id"));
+            let Some((member, since)) = member.zip(text(&row, "opted_out_at")) else {
+                return Err(DeltaError::Backup(
+                    "an opt-out has no member or time".into(),
+                ));
+            };
+            backup.opted_out.insert(member, since);
+        }
+        let sessions = file.buffers.remove("gateway_sessions").unwrap_or_default();
+        backup.bot_ran_until = sessions
+            .iter()
+            .filter_map(|row| text(row, "updated_at"))
+            .collect();
+        Ok(backup)
+    }
+}
+
+/// What the delta is measured against: `T_f`, and the backup file if there is
+/// one. With the file, `events` and `members` do not depend on `T_f`.
+#[derive(Debug, Clone, Copy)]
+pub struct Baseline<'a> {
+    pub since: &'a str,
+    pub backup: Option<&'a BackupRows>,
+}
+
+impl<'a> From<&'a str> for Baseline<'a> {
+    fn from(since: &'a str) -> Self {
+        Self {
+            since,
+            backup: None,
+        }
+    }
+}
+
+impl<'a> Baseline<'a> {
+    /// Bind the parameters of [`changed_predicate`].
+    fn bind<O>(
+        self,
+        query: QueryScalar<'a, Postgres, O, PgArguments>,
+        table: &str,
+    ) -> QueryScalar<'a, Postgres, O, PgArguments> {
+        let backup = self
+            .backup
+            .filter(|_| ["events", "members"].contains(&table));
+        query
+            .bind(self.since)
+            .bind(backup.map(|backup| backup.ids.as_slice()))
+            .bind(backup.map(|backup| backup.occurred_at.as_slice()))
+    }
 }
 
 /// `--since` validation failure.
@@ -365,13 +502,7 @@ pub fn parse_since(raw: Option<&str>) -> Result<time::OffsetDateTime, SinceError
         .ok_or(SinceError::Missing)?;
     let since = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
         .map_err(|_| SinceError::Invalid)?;
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let now = time::OffsetDateTime::from_unix_timestamp(now_secs)
-        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
-    if since > now {
+    if since > time::OffsetDateTime::now_utc() {
         return Err(SinceError::Future);
     }
     Ok(since)
@@ -399,7 +530,7 @@ fn quote(name: &str) -> Result<String, DeltaError> {
 /// Several: `GREATEST` over null-tolerant casts so a NULL column never sinks
 /// the row (`GREATEST` returns NULL if any argument is NULL, hence `COALESCE`
 /// to `-infinity`).
-fn recency_predicate(spec: &TableSpec) -> Result<String, DeltaError> {
+pub(crate) fn recency_predicate(spec: &TableSpec) -> Result<String, DeltaError> {
     let TableMeasure::Columns(columns) = spec.measure else {
         return Err(DeltaError::Usage(format!(
             "table {} is unmeasurable",
@@ -426,6 +557,73 @@ fn recency_predicate(spec: &TableSpec) -> Result<String, DeltaError> {
         format!("GREATEST({arms})")
     };
     Ok(format!("{expr} > $1::timestamptz"))
+}
+
+/// [`recency_predicate`], except for three tables whose own columns do not show
+/// every change.
+///
+/// With a backup file, an `events` row counts unless the file has it with the
+/// same message time. Without one, its `recorded_at` counts, and so does the
+/// journal entry of a milestone that moved to an earlier message, because that
+/// row keeps its `recorded_at`. Both times are when the transaction began, cut
+/// to the millisecond, so cut `T_f` too. This misses a transaction that was
+/// open at `T_f`.
+///
+/// A `members` row holds message times, not write times, so it also counts if
+/// one of the member's `events` rows does.
+///
+/// A late message that waits in `backfill_cursors` counts whenever it was noted,
+/// because no backup has that table. It does not count once its `events` row is
+/// gone, which means that the member was removed. The other cursors count by time.
+///
+/// Several sources are one `IN` and not `recent OR id IN (moved)`: PostgreSQL can
+/// join the list, but behind an `OR` it searches a list that it expects not to
+/// fit in memory again for every row.
+async fn changed_predicate(
+    tx: &mut Transaction<'_, Postgres>,
+    spec: &TableSpec,
+    base: Baseline<'_>,
+) -> Result<String, DeltaError> {
+    let recent = write_predicate(tx, spec).await?;
+    if !["events", "members", "backfill_cursors"].contains(&spec.table)
+        || !table_exists(tx, "events").await?
+    {
+        return Ok(recent);
+    }
+    if spec.table == "backfill_cursors" {
+        return Ok(format!(
+            "CASE WHEN starts_with(family, 'late-message:')
+                 THEN {WAITING_FOR_ROW} IS NOT NULL ELSE {recent} END"
+        ));
+    }
+    let events = if base.backup.is_some() {
+        "NOT EXISTS (SELECT FROM unnest($2::bigint[], $3::text[]) AS held (held_id, held_at)
+            WHERE held_id = id AND held_at::timestamptz = occurred_at::timestamptz)"
+            .to_owned()
+    } else {
+        let recorded = "recorded_at::timestamptz >= date_trunc('milliseconds', $1::timestamptz)";
+        if table_exists(tx, "rollback_journal").await? {
+            format!(
+                "id IN (
+                     SELECT id FROM events WHERE {recorded}
+                     UNION ALL
+                     SELECT row_identity::bigint FROM rollback_journal
+                     WHERE table_name = 'events' AND op = 'update' AND pre_image IS NULL
+                       AND {recorded})"
+            )
+        } else {
+            recorded.to_owned()
+        }
+    };
+    if spec.table == "events" {
+        return Ok(events);
+    }
+    Ok(format!(
+        "(guild_id, member_id) IN (
+             SELECT guild_id, member_id FROM members WHERE {recent}
+             UNION ALL
+             SELECT guild_id, member_id FROM events WHERE {events})"
+    ))
 }
 
 /// Per-table delta entry in the JSON summary.
@@ -462,6 +660,31 @@ async fn table_exists(tx: &mut Transaction<'_, Postgres>, table: &str) -> Result
         .await?)
 }
 
+async fn write_predicate(
+    tx: &mut Transaction<'_, Postgres>,
+    spec: &TableSpec,
+) -> Result<String, DeltaError> {
+    let mut predicate = recency_predicate(spec)?;
+    if spec.table == "rank_snapshots" {
+        // snapshot_at dates the scan. Use the publication time from the same
+        // transaction (xmin), never a later counter tick or another guild.
+        // Member rows survive counter ticks, counters cover an empty roster.
+        for (table, column) in [
+            ("member_ranks", "updated_at"),
+            ("member_exclusions", "updated_at"),
+            ("counter_snapshots", "human_member_count_at"),
+        ] {
+            if table_exists(tx, table).await? {
+                predicate.push_str(&format!(
+                    " OR EXISTS (SELECT FROM {table} w WHERE w.guild_id = rank_snapshots.guild_id
+                        AND w.xmin = rank_snapshots.xmin AND w.{column}::timestamptz > $1::timestamptz)"
+                ));
+            }
+        }
+    }
+    Ok(predicate)
+}
+
 fn missing_table(table: &str) -> TableDelta {
     TableDelta {
         table: table.to_owned(),
@@ -478,16 +701,16 @@ fn missing_table(table: &str) -> TableDelta {
 async fn count_table(
     tx: &mut Transaction<'_, Postgres>,
     spec: &TableSpec,
-    since: &str,
+    base: Baseline<'_>,
 ) -> Result<TableDelta, DeltaError> {
     let table = quote(spec.table)?;
     if !table_exists(tx, spec.table).await? {
         return Ok(missing_table(spec.table));
     }
-    let predicate = recency_predicate(spec)?;
+    let predicate = changed_predicate(tx, spec, base).await?;
     let sql = format!("SELECT COUNT(*) FROM {table} WHERE {predicate}");
-    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(since)
+    let count: i64 = base
+        .bind(sqlx::query_scalar(sqlx::AssertSqlSafe(sql)), spec.table)
         .fetch_one(&mut **tx)
         .await?;
     Ok(TableDelta {
@@ -506,13 +729,16 @@ async fn count_table(
 }
 
 /// Build the full summary inside one read-only snapshot transaction.
-pub async fn report(pool: &PgPool, since: &str) -> Result<DeltaReport, DeltaError> {
-    report_at(pool, since, crate::cli::now_iso()).await
+pub async fn report(
+    pool: &PgPool,
+    base: impl Into<Baseline<'_>>,
+) -> Result<DeltaReport, DeltaError> {
+    report_at(pool, base.into(), crate::cli::now_iso()).await
 }
 
 async fn report_at(
     pool: &PgPool,
-    since: &str,
+    base: Baseline<'_>,
     generated_at: String,
 ) -> Result<DeltaReport, DeltaError> {
     let mut conn = pool.acquire().await?;
@@ -524,7 +750,9 @@ async fn report_at(
         })?;
     let mut tables = Vec::with_capacity(TABLE_SPECS.len());
     for spec in TABLE_SPECS {
-        if spec.table == "voice_heat_hours" && !table_exists(&mut tx, spec.table).await? {
+        if matches!(spec.table, "voice_heat_hours" | "giveaway_draws")
+            && !table_exists(&mut tx, spec.table).await?
+        {
             tables.push(missing_table(spec.table));
             continue;
         }
@@ -537,13 +765,13 @@ async fn report_at(
                 reason: Some(reason.to_owned()),
                 disposition: Some(disposition.to_owned()),
             }),
-            TableMeasure::Columns(_) => tables.push(count_table(&mut tx, spec, since).await?),
+            TableMeasure::Columns(_) => tables.push(count_table(&mut tx, spec, base).await?),
         }
     }
     tx.rollback().await?;
     Ok(DeltaReport {
         version: REPORT_VERSION,
-        since: since.to_owned(),
+        since: base.since.to_owned(),
         generated_at,
         tables,
     })
@@ -552,13 +780,17 @@ async fn report_at(
 /// Export every measured post-`T_f` row as NDJSON (`{"table": ..., "row": ...}`
 /// per line) into the caller's read-only snapshot, plus the [`PARENT_JOINED_TABLES`]
 /// rows of every exported `lfg_posts` row (parent join, not a timestamp
-/// predicate). Refuses when any table exceeds [`MAX_EXPORT_ROWS_PER_TABLE`]
-/// rather than silently truncating.
+/// predicate). Whatever their time, it also has the rows that show the removal of
+/// a member, and what is left of the members who were removed since `T_f` (see
+/// `rollback_erasures`). Refuses when any table exceeds
+/// [`MAX_EXPORT_ROWS_PER_TABLE`] or the lines exceed [`MAX_EXPORT_BYTES`], rather than
+/// silently truncating.
 pub async fn export_delta(
     pool: &PgPool,
-    since: &str,
+    base: impl Into<Baseline<'_>>,
     writer: &mut dyn FnMut(String) -> std::io::Result<()>,
 ) -> Result<u64, DeltaError> {
+    let base = base.into();
     let mut conn = pool.acquire().await?;
     let mut tx = crate::legacy_verify::read_only_transaction(&mut conn)
         .await
@@ -567,7 +799,16 @@ pub async fn export_delta(
             other => DeltaError::Usage(other.to_string()),
         })?;
     let mut exported: u64 = 0;
+    let mut bytes: usize = 0;
+    let mut write = |table: &str, line: String| {
+        bytes += line.len() + 1;
+        if bytes > MAX_EXPORT_BYTES {
+            return Err(DeltaError::ExportSize(table.to_owned()));
+        }
+        writer(line).map_err(DeltaError::from)
+    };
     let mut exported_post_ids: Vec<String> = Vec::new();
+    let of_removed = rows_of_removed_members(&mut tx, base.since).await?;
     for spec in TABLE_SPECS {
         let TableMeasure::Columns(_) = spec.measure else {
             continue;
@@ -579,11 +820,36 @@ pub async fn export_delta(
         if !exists {
             continue;
         }
-        let predicate = recency_predicate(spec)?;
+        let mut predicate = if is_always_exported(spec.table) {
+            "TRUE".to_owned()
+        } else {
+            changed_predicate(&mut tx, spec, base).await?
+        };
+        if let Some(of_removed) = of_removed.get(spec.table) {
+            predicate = format!("({predicate}){of_removed}");
+        }
         let table = quote(spec.table)?;
+        let mut row = format!("to_jsonb({table}.*)");
+        if spec.table == "backfill_cursors" && table_exists(&mut tx, "events").await? {
+            // The import must know which row a waiting message belongs to.
+            row = format!(
+                "(to_jsonb(backfill_cursors.*) || jsonb_strip_nulls(jsonb_build_object('waits_for_row', {WAITING_FOR_ROW})))"
+            );
+        } else if let Some((with_notes, others)) = receipt_row(spec.table) {
+            let mut complete = true;
+            for other in others {
+                complete &= table_exists(&mut tx, other).await?;
+            }
+            if complete {
+                row = with_notes.to_owned();
+            }
+        }
         let count_sql = format!("SELECT COUNT(*) FROM {table} WHERE {predicate}");
-        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
-            .bind(since)
+        let count: i64 = base
+            .bind(
+                sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql)),
+                spec.table,
+            )
             .fetch_one(&mut *tx)
             .await?;
         if count as u64 > MAX_EXPORT_ROWS_PER_TABLE {
@@ -592,21 +858,22 @@ pub async fn export_delta(
         if count == 0 {
             continue;
         }
-        let row_sql = format!("SELECT to_jsonb(t.*)::text FROM {table} t WHERE {predicate}");
-        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(row_sql))
-            .bind(since)
+        let row_sql = format!("SELECT {row} FROM {table} WHERE {predicate}");
+        let mut rows: Vec<serde_json::Value> = base
+            .bind(sqlx::query_scalar(sqlx::AssertSqlSafe(row_sql)), spec.table)
             .fetch_all(&mut *tx)
             .await?;
+        if let Some(backup) = base.backup {
+            note_backup(&mut tx, spec.table, &mut rows, backup).await?;
+        }
         for row in rows {
-            let value: serde_json::Value =
-                serde_json::from_str(&row).unwrap_or(serde_json::Value::Null);
             if spec.table == "lfg_posts" {
-                if let Some(id) = value.get("id").and_then(serde_json::Value::as_str) {
+                if let Some(id) = row["id"].as_str() {
                     exported_post_ids.push(id.to_owned());
                 }
             }
-            let line = serde_json::json!({"table": spec.table, "row": value}).to_string();
-            writer(line)?;
+            let line = serde_json::json!({"table": spec.table, "row": row});
+            write(spec.table, line.to_string())?;
             exported += 1;
         }
     }
@@ -633,8 +900,8 @@ pub async fn export_delta(
                 for row in rows {
                     let value: serde_json::Value =
                         serde_json::from_str(&row).unwrap_or(serde_json::Value::Null);
-                    let line = serde_json::json!({"table": "lfg_roles", "row": value}).to_string();
-                    writer(line)?;
+                    let line = serde_json::json!({"table": "lfg_roles", "row": value});
+                    write("lfg_roles", line.to_string())?;
                     exported += 1;
                 }
             }

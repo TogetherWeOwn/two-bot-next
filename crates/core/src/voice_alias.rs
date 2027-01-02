@@ -8,6 +8,8 @@
 //! or clock types. Choosing the majority game (V5), rendering templates and
 //! storing nicknames belong to the parent runtime.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use unicode_normalization::UnicodeNormalization;
 
 /// Longest alias key, in Unicode scalar values after trimming.
@@ -17,9 +19,6 @@ pub const MAX_ALIAS_KEY_CHARS: usize = 100;
 pub const MAX_ALIAS_TARGET_CHARS: usize = 100;
 /// Most alias entries one guild may store.
 pub const MAX_ALIASES_PER_GUILD: usize = 100;
-/// Most input text any error in this module repeats back. Only validated keys
-/// are ever echoed, so this equals [`MAX_ALIAS_KEY_CHARS`].
-pub const MAX_ERROR_ECHO_CHARS: usize = MAX_ALIAS_KEY_CHARS;
 /// Longest `/nick` name, in Unicode scalar values after trimming. Matches
 /// Discord's own nickname length.
 pub const MAX_NICK_CHARS: usize = 32;
@@ -43,8 +42,8 @@ impl std::fmt::Display for AliasField {
 }
 
 /// Typed `/alias` refusals. Variants that carry text only carry a key that has
-/// already passed validation, so no error repeats more than
-/// [`MAX_ERROR_ECHO_CHARS`] of input or any control character.
+/// already passed validation, so no error repeats an unbounded input or any
+/// control character.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AliasError {
     #[error("The {0} cannot be empty.")]
@@ -174,7 +173,8 @@ impl AliasTable {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&AliasEntry> {
         let folded = fold_name(name);
-        self.position(&folded).map(|index| &self.entries[index])
+        self.position(&folded)
+            .and_then(|index| self.entries.get(index))
     }
 
     fn position(&self, folded_key: &str) -> Option<usize> {
@@ -218,9 +218,12 @@ impl AliasTable {
         let key = validate_part(key, AliasField::Key, MAX_ALIAS_KEY_CHARS)?;
         let target = validate_part(target, AliasField::Target, MAX_ALIAS_TARGET_CHARS)?;
         let folded_key = fold_name(key);
-        if let Some(index) = self.position(&folded_key) {
+        if let Some(existing) = self
+            .position(&folded_key)
+            .and_then(|index| self.entries.get(index))
+        {
             return Err(AliasError::DuplicateKey {
-                existing: self.entries[index].key.clone(),
+                existing: existing.key.clone(),
             });
         }
         if self.entries.len() >= MAX_ALIASES_PER_GUILD {
@@ -233,7 +236,11 @@ impl AliasTable {
             key: key.to_owned(),
             target: target.to_owned(),
         });
-        Ok(&self.entries[self.entries.len() - 1])
+        #[expect(
+            clippy::expect_used,
+            reason = "self.entries is non-empty immediately after push"
+        )]
+        Ok(self.entries.last().expect("pushed alias entry"))
     }
 
     /// Point an existing key at a new target. The key keeps its stored
@@ -249,8 +256,13 @@ impl AliasTable {
                 key: key.to_owned(),
             })?;
         self.check_chain(&folded_key, target, Some(index))?;
-        let previous = self.entries[index].clone();
-        self.entries[index].target = target.to_owned();
+        let Some(entry) = self.entries.get_mut(index) else {
+            return Err(AliasError::UnknownKey {
+                key: key.to_owned(),
+            });
+        };
+        let previous = entry.clone();
+        entry.target = target.to_owned();
         Ok(previous)
     }
 

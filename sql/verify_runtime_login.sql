@@ -15,13 +15,13 @@ objects AS (
     FROM expected_objects e
     LEFT JOIN pg_namespace n ON n.nspname = e.schema_name
     LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = e.name AND c.relkind IN ('r', 'p')
-    WHERE e.kind IN ('table', 'admission', 'retained_aggregate')
+    WHERE e.kind IN ('table', 'runtime_only', 'admission', 'retained_aggregate')
 ),
 -- Same runtime rights as verify_database_roles.sql grants the group.
 required AS (
     SELECT o.*, p.name AS privilege FROM objects o
     CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) p(name)
-    WHERE o.kind = 'table'
+    WHERE o.kind IN ('table', 'runtime_only')
        OR (o.kind = 'admission' AND p.name <> 'DELETE')
        OR (o.kind = 'retained_aggregate' AND p.name <> 'UPDATE')
 )

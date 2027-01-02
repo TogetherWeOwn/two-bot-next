@@ -1,6 +1,6 @@
 //! Explicit DB regressions: agent-testdb locally, the Postgres CI service in
 //! GitHub Actions. No app DB URL, credentials, migrations in public, or Discord.
-//! Run: cargo test -p two-bot-cutover --test settings_db --locked -- --ignored
+//! Run: cargo test -p two-bot-cutover --test settings_db --locked
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -171,7 +171,6 @@ fn save(value: Value, expected_version: Option<i64>) -> SettingsCommand {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn internal_settings_get_set_delete_preserve_wire_actor_audit_and_poll_version() -> TestResult
 {
     let db = TestDb::new().await?;
@@ -243,7 +242,6 @@ async fn internal_settings_get_set_delete_preserve_wire_actor_audit_and_poll_ver
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn internal_settings_stale_save_and_delete_leave_no_side_effects() -> TestResult {
     let db = TestDb::new().await?;
     let store = SettingsStore::new(&db.pool);
@@ -289,7 +287,6 @@ async fn internal_settings_stale_save_and_delete_leave_no_side_effects() -> Test
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn json_nul_refusals_preserve_value_version_revision_and_audit() -> TestResult {
     let db = TestDb::new().await?;
     let store = SettingsStore::new(&db.pool);
@@ -332,7 +329,6 @@ async fn json_nul_refusals_preserve_value_version_revision_and_audit() -> TestRe
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn internal_settings_concurrent_create_has_one_winner_and_one_audit() -> TestResult {
     let db = TestDb::new().await?;
     let store = SettingsStore::new(&db.pool);
@@ -353,7 +349,6 @@ async fn internal_settings_concurrent_create_has_one_winner_and_one_audit() -> T
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn internal_settings_refusals_and_database_failure_do_not_leak_or_mutate() -> TestResult {
     let db = TestDb::new().await?;
     let store = SettingsStore::new(&db.pool);
@@ -393,7 +388,6 @@ async fn internal_settings_refusals_and_database_failure_do_not_leak_or_mutate()
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn numeric_settings_round_trip_into_integer_config_readers() -> TestResult {
     let db = TestDb::new().await?;
     let store = SettingsStore::new(&db.pool);
@@ -473,19 +467,16 @@ async fn concurrent_audit(seed: Option<Value>, changes: [Option<Value>; 2]) -> T
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn concurrent_existing_key_writers_audit_the_preceding_commit() -> TestResult {
     concurrent_audit(Some(json!(2)), [Some(json!(3)), Some(json!(4))]).await
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn concurrent_delete_and_upsert_audit_the_preceding_commit() -> TestResult {
     concurrent_audit(Some(json!(2)), [None, Some(json!(4))]).await
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn snapshots_pair_rows_and_revision_during_concurrent_writes() -> TestResult {
     let db = TestDb::new().await?;
     let store = SettingsStore::new(&db.pool);
@@ -519,7 +510,6 @@ async fn snapshots_pair_rows_and_revision_during_concurrent_writes() -> TestResu
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI Postgres service"]
 async fn audit_is_append_only_and_refusals_write_nothing() -> TestResult {
     let db = TestDb::new().await?;
     let store = SettingsStore::new(&db.pool);

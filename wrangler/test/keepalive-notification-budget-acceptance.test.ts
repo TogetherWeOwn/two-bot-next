@@ -227,7 +227,7 @@ async function alertHarness(t: TestContext, options: {
 
 type Harness = Awaited<ReturnType<typeof alertHarness>>;
 function assertCore(h: Harness) {
-  assert.deepEqual(h.paths, ["/readyz", "/metrics"], "optional transport must not skip either observation");
+  assert.deepEqual(h.paths, ["/readyz", "/metrics", "/ops/deletion-reviews"], "optional transport must not skip any observation");
   assert.equal((h.values.get("two-bot:readiness") as { alerted: boolean }).alerted, true);
   assert.deepEqual([...(h.values.get("two-bot:metrics-alerts") as MetricsAlertState).firing].sort(), FIRING);
   assert.equal((h.values.get("two-bot:remediation") as RemediationState).scopes["voice-stall"].phase, "reload-recommended");

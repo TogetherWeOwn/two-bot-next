@@ -25,6 +25,7 @@ use crate::event_capture::{Capture, RoomEvent};
 use crate::voice_room_plan::{
     category_room_ids, plan_room_diagnosed, RoomPlanError, RoomPlanInput, BOT_ROOM_ACCESS,
 };
+use futures_util::FutureExt;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tracing::{debug, error, info, warn};
@@ -54,9 +55,11 @@ use twilight_model::{
     },
     util::Timestamp,
 };
+use two_bot_core::temporal::Span;
 use two_bot_core::voice_presence::MemberPresence;
 use two_bot_core::{
     evaluate_permissions as evaluate_health,
+    interaction_scope::{decorate_failure, record_failure},
     message_safety::{text_len, CONTENT_LIMIT},
     metrics, now_iso,
     voice_access::{
@@ -774,7 +777,13 @@ impl RoomPersistence for PgRoomStore {
 /// two-bot 30 s cooldown silently kept members who rejoined the creator in
 /// the lobby.
 fn temp_voice_admission() -> CreateAdmissionConfig {
-    CreateAdmissionConfig::new(1, 40, 0).expect("temp-voice admission limits are in range")
+    #[expect(
+        clippy::expect_used,
+        reason = "hardcoded temp-voice admission limits (1, 40, 0) are always in range"
+    )]
+    let config =
+        CreateAdmissionConfig::new(1, 40, 0).expect("temp-voice admission limits are in range");
+    config
 }
 
 /// Boot-time temp-voice create-admission keys: cold-class settings resolved
@@ -814,7 +823,13 @@ pub fn configured_admission(env: impl Fn(&str) -> Option<String>) -> CreateAdmis
         MIN_CREATE_COOLDOWN_SECS,
         MAX_CREATE_COOLDOWN_SECS,
     );
-    CreateAdmissionConfig::new(user, guild, cooldown).expect("admission knobs validated per knob")
+    #[expect(
+        clippy::expect_used,
+        reason = "user, guild, and cooldown knobs were each validated against bounds above"
+    )]
+    let config = CreateAdmissionConfig::new(user, guild, cooldown)
+        .expect("admission knobs validated per knob");
+    config
 }
 
 /// One admission knob: blank counts as unset (silent), anything else must
@@ -1064,6 +1079,7 @@ fn admin_store_error_token(error: StoreError) -> &'static str {
 /// A single callsite, not one per arm: each `tracing` callsite costs
 /// release-binary bytes against the container size budget.
 fn log_admin_store_failure(op: &'static str, guild_id: Snowflake, error: StoreError) {
+    record_failure("voice_store");
     warn!(
         voice_event = "voice_admin_store",
         op,
@@ -2235,21 +2251,25 @@ impl LiveGuild {
         interaction: &Interaction,
         action: &LoggingAction,
     ) -> Result<(), &'static str> {
+        let unknown = |reason| {
+            record_failure("voice_state");
+            reason
+        };
         let live = self.read_state();
         if !live.ready {
-            return Err("Voice state is syncing right now. Try again shortly.");
+            return Err(unknown(SYNCING_REPLY));
         }
         let bot = live
             .bot
             .as_ref()
-            .ok_or("Guild roles are not available yet.")?;
+            .ok_or_else(|| unknown("Guild roles are not available yet."))?;
         let member = interaction
             .member
             .as_ref()
-            .ok_or("Could not verify your guild roles.")?;
+            .ok_or_else(|| unknown("Could not verify your guild roles."))?;
         let actor = interaction
             .author_id()
-            .ok_or("Could not identify the member.")?;
+            .ok_or_else(|| unknown("Could not identify the member."))?;
         match action {
             LoggingAction::Mention(Some(id)) => {
                 let role = bot
@@ -2265,14 +2285,14 @@ impl LiveGuild {
                         .roles
                         .iter()
                         .find(|role| role.id.get() == self.guild_id)
-                        .ok_or("Guild roles are not available yet.")?;
+                        .ok_or_else(|| unknown("Guild roles are not available yet."))?;
                     let mut highest = everyone;
                     for id in &member.roles {
                         let held = bot
                             .roles
                             .iter()
                             .find(|role| role.id == *id)
-                            .ok_or("Could not verify your guild roles.")?;
+                            .ok_or_else(|| unknown("Could not verify your guild roles."))?;
                         highest = highest.max(held);
                     }
                     // Twilight's Role ordering includes Discord's snowflake tie-break.
@@ -2298,7 +2318,7 @@ impl LiveGuild {
                     &bot.roles,
                     channel.permission_overwrites.as_deref().unwrap_or_default(),
                 )
-                .ok_or("Could not verify your channel permissions.")?;
+                .ok_or_else(|| unknown("Could not verify your channel permissions."))?;
                 if !permissions.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES) {
                     return Err("Choose a text channel where you can view and send messages.");
                 }
@@ -2593,12 +2613,16 @@ impl LiveGuild {
                     return false;
                 };
                 if !can_manage_room(Some(permissions)) {
-                    *observed.lock().expect("voice guard lock") =
-                        Some(LifecycleFailure::MissingPermission {
-                            write,
-                            channel_id: *channel_id,
-                            findings: write_permission_findings(&state, live.guild_id, *channel_id),
-                        });
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "voice guard critical section only stores Option<LifecycleFailure>"
+                    )]
+                    let mut guard = observed.lock().expect("voice guard lock");
+                    *guard = Some(LifecycleFailure::MissingPermission {
+                        write,
+                        channel_id: *channel_id,
+                        findings: write_permission_findings(&state, live.guild_id, *channel_id),
+                    });
                     return false;
                 }
             }
@@ -3280,6 +3304,78 @@ const OWNERSHIP_COMMIT_WAIT: Duration = Duration::from_millis(1_500);
 /// dropped or closed inbox): a transient failure with a next action, never a
 /// cold-cache claim and never success.
 const WORKER_LOST_REPLY: &str = "The voice worker stopped answering — try again in a moment.";
+
+/// Reply while the guild worker has no live state to answer from.
+const NOT_WARM_REPLY: &str = "The voice worker isn't warmed up yet — try again in a moment.";
+
+/// Reply once Discord refused the bot credential.
+const PAUSED_REPLY: &str = "Voice rooms are paused: Discord refused the bot credential. \
+                            Fix the token, then restart the bot.";
+
+/// Reply while the live guild state is missing or incomplete.
+const SYNCING_REPLY: &str = "Voice state is syncing right now. Try again shortly.";
+
+/// Reply when `/import` or `/export` has no live guild inventory.
+const CONFIG_UNAVAILABLE_REPLY: &str =
+    "Voice configuration is unavailable right now. Try again shortly.";
+
+/// Reply when a room's stored privacy record does not validate.
+const PRIVACY_CORRUPT_REPLY: &str =
+    "This room's privacy settings look corrupt. Ask an admin to check /setup.";
+
+/// Reply when a room's ownership facts contradict each other.
+const MEMBERSHIP_REPLY: &str =
+    "Something's off with this room's membership data — leave and rejoin, then try again.";
+
+/// Reply when a vote target's authority facts are missing.
+const AUTHORITY_UNKNOWN_REPLY: &str =
+    "Could not verify that member's permissions. Try again shortly.";
+
+/// Whether a fixed reply means the bot could not serve the command, rather
+/// than refused it. The guild worker answers in text from its own task, so
+/// these failures are recognized where the reply is sent; store and Discord
+/// errors are recorded where they are handled.
+fn is_failure_reply(text: &str) -> bool {
+    matches!(
+        text,
+        WORKER_LOST_REPLY
+            | NOT_WARM_REPLY
+            | PAUSED_REPLY
+            | SYNCING_REPLY
+            | CONFIG_UNAVAILABLE_REPLY
+            | PRIVACY_CORRUPT_REPLY
+            | MEMBERSHIP_REPLY
+            | AUTHORITY_UNKNOWN_REPLY
+            | WARMING_UP_REPLY
+            | name_panel::CHANNEL_UNSEEN
+    )
+}
+
+/// Add the flow's `Ref:` to a failed command's one reply. Embed replies carry
+/// it inside the embed. Modals and updates of a public message stay as built.
+fn with_failure_reference(mut response: InteractionResponse) -> InteractionResponse {
+    if response.kind != InteractionResponseType::ChannelMessageWithSource {
+        return response;
+    }
+    let Some(data) = response.data.as_mut() else {
+        return response;
+    };
+    let text = match (&mut data.content, data.embeds.as_deref_mut()) {
+        (Some(content), _) => content,
+        (None, Some([embed])) => match &mut embed.description {
+            Some(description) => description,
+            None => return response,
+        },
+        _ => return response,
+    };
+    if is_failure_reply(text) {
+        record_failure("voice_worker");
+    }
+    if let Some(decorated) = decorate_failure(text) {
+        *text = decorated;
+    }
+    response
+}
 
 /// Reply when an ownership handoff is queued but its durable commit did not
 /// confirm inside `OWNERSHIP_COMMIT_WAIT`. The handoff stays queued and keeps
@@ -4331,12 +4427,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         command: OwnershipCommand,
     ) -> (String, EmbedKind) {
         if self.halted {
-            return (
-                "Voice rooms are paused: Discord refused the bot credential. \
-                    Fix the token, then restart the bot."
-                    .to_owned(),
-                EmbedKind::Danger,
-            );
+            return (PAUSED_REPLY.to_owned(), EmbedKind::Danger);
         }
         let request = match command {
             OwnershipCommand::Reclaim => OwnershipRequest::Reclaim {
@@ -4353,10 +4444,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let (channel, room, occupants, actor_in_room) = {
             let live = self.live.read_state();
             if !live.ready {
-                return (
-                    "The voice worker isn't warmed up yet — try again in a moment.".to_owned(),
-                    EmbedKind::Warn,
-                );
+                return (NOT_WARM_REPLY.to_owned(), EmbedKind::Warn);
             }
             let own = live
                 .members
@@ -4569,6 +4657,10 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
 
     fn owner_action_failed(&mut self, action: QueuedAction, reason: &str, now_ms: u64) {
         if action.attempts.saturating_add(1) >= QUEUE_MAX_ATTEMPTS {
+            #[expect(
+                clippy::expect_used,
+                reason = "ownership queue entries always carry a channel_id"
+            )]
             let channel = action.action.channel_id().expect("ownership channel");
             self.ownership_queued.remove(&channel);
             self.ownership_repairs
@@ -4610,10 +4702,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     return Err(RoomHttpError::AccessDenied);
                 }
                 let grant_owed = {
-                    self.grants_owed
-                        .lock()
-                        .expect("grant-owed marker")
-                        .contains(&channel_id)
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "grants_owed critical section only queries HashSet membership"
+                    )]
+                    let markers = self.grants_owed.lock().expect("grant-owed marker");
+                    markers.contains(&channel_id)
                 };
                 if grant_owed {
                     return Err(RoomHttpError::AccessDenied);
@@ -4654,10 +4748,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             (overwrites, changed, current.to_vec(), live.generation)
         };
         if !changed {
-            self.grants_owed
-                .lock()
-                .expect("grant-owed marker")
-                .remove(&channel_id);
+            #[expect(
+                clippy::expect_used,
+                reason = "grants_owed critical section only removes a channel ID"
+            )]
+            let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+            markers.remove(&channel_id);
             return Ok(());
         }
         match write_owner_overwrite_delta(
@@ -4717,10 +4813,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 return Err(error);
             }
         }
-        self.grants_owed
-            .lock()
-            .expect("grant-owed marker")
-            .remove(&channel_id);
+        #[expect(
+            clippy::expect_used,
+            reason = "grants_owed critical section only removes a channel ID"
+        )]
+        let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+        markers.remove(&channel_id);
         Ok(())
     }
 
@@ -4742,10 +4840,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 })
             });
         if !granted {
-            self.grants_owed
-                .lock()
-                .expect("grant-owed marker")
-                .insert(channel_id);
+            #[expect(
+                clippy::expect_used,
+                reason = "grants_owed critical section only inserts a channel ID"
+            )]
+            let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+            markers.insert(channel_id);
         }
     }
 
@@ -5745,9 +5845,26 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             || !self.status_in_flight.is_empty()
     }
 
+    fn is_resting(&self) -> bool {
+        let live = self.live.read_state();
+        !self.halted
+            && live.ready
+            && live.generation == self.creators_generation
+            && !self.creators_refresh_due
+            && self.rooms.is_empty()
+            && self.compensation_reservations.is_empty()
+            && self.active_votes.is_empty()
+            && self.kick_audit.is_empty()
+            && !self.has_pending_dispatch()
+    }
+
     /// Executes at most one write, releasing the guild lane on every outcome.
     /// `now_ms` is a monotonic actor clock, not a wall-clock timestamp.
     pub async fn dispatch_one(&mut self, now_ms: u64) -> bool {
+        self.dispatch_at(now_ms, tokio::time::Instant::now()).await
+    }
+
+    async fn dispatch_at(&mut self, now_ms: u64, started: tokio::time::Instant) -> bool {
         if self.halted {
             self.finish_pending_joins();
             return false;
@@ -5794,7 +5911,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             }
             return self.dispatch_voice_status(now_ms).await;
         };
-        let started = tokio::time::Instant::now();
         match action.action.clone() {
             RoomAction::CreateRoom {
                 name,
@@ -6470,10 +6586,13 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 let Some(room) = self.rooms.get(&channel_id).cloned() else {
                     self.ownership_queued.remove(&channel_id);
                     self.ownership_repairs.remove(&channel_id);
-                    self.grants_owed
-                        .lock()
-                        .expect("grant-owed marker")
-                        .remove(&channel_id);
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "grants_owed critical section only removes a channel ID"
+                    )]
+                    let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+                    markers.remove(&channel_id);
+                    drop(markers);
                     self.notify_ownership_commit(channel_id, OwnershipCommit::Pending);
                     self.queue.mark_succeeded(&action);
                     return true;
@@ -6495,10 +6614,13 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                         } else if error == StoreError::Conflict {
                             self.ownership_queued.remove(&channel_id);
                             self.ownership_repairs.remove(&channel_id);
-                            self.grants_owed
-                                .lock()
-                                .expect("grant-owed marker")
-                                .remove(&channel_id);
+                            #[expect(
+                                clippy::expect_used,
+                                reason = "grants_owed critical section only removes a channel ID"
+                            )]
+                            let mut markers = self.grants_owed.lock().expect("grant-owed marker");
+                            markers.remove(&channel_id);
+                            drop(markers);
                             self.queue.mark_succeeded(&action);
                         } else {
                             self.owner_action_failed(
@@ -7201,12 +7323,16 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         guard: &GuardedWrite,
     ) {
         if error == RoomHttpError::Cancelled {
-            if let Some(failure) = guard
+            #[expect(
+                clippy::expect_used,
+                reason = "voice guard critical section only takes Option<LifecycleFailure>"
+            )]
+            let failure = guard
                 .permission_failure
                 .lock()
                 .expect("voice guard lock")
-                .take()
-            {
+                .take();
+            if let Some(failure) = failure {
                 self.queue.mark_succeeded(&action);
                 observe_voice_operation(
                     match write {
@@ -7382,7 +7508,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
 /// a paused-time test advances it only with virtual time: a std instant leaks
 /// real wall time into the retry deadline and makes a slow runner miss it.
 fn elapsed_ms(now_ms: u64, started: tokio::time::Instant) -> u64 {
-    now_ms.saturating_add(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    now_ms.saturating_add(Span::from(started.elapsed()).ceil_millis())
 }
 
 /// Gateway-loop sink for voice events. The shard runner calls [`VoiceEventSink::handle`]
@@ -7391,6 +7517,9 @@ fn elapsed_ms(now_ms: u64, started: tokio::time::Instant) -> u64 {
 /// network/database writes remain serialized on each guild actor.
 pub trait VoiceEventSink: Send + Sync {
     fn set_event_capture(&self, _capture: Capture) {}
+    /// From now on, Voice Seeding writes only while the gateway session record
+    /// is as `store` left it (#3880).
+    fn follow_gateway(&self, _store: two_bot_cutover::gateway_session::GatewaySessionStore) {}
     /// Share the registry publisher's live identity snapshots before dispatch.
     fn set_command_identities(
         &self,
@@ -8142,9 +8271,12 @@ where
     }
 
     fn live_actor(&self, guild: Snowflake) -> Option<GuildActor> {
-        self.actors
-            .lock()
-            .expect("voice runtime lock")
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only clones an actor handle"
+        )]
+        let actors = self.actors.lock().expect("voice runtime lock");
+        actors
             .get(&guild)
             .filter(|actor| !actor.tx.is_closed())
             .cloned()
@@ -8155,10 +8287,12 @@ where
     /// lost reply from a known worker is a transient failure, never a cold
     /// cache. Only a guild with no entry at all is still warming up.
     fn has_actor(&self, guild: Snowflake) -> bool {
-        self.actors
-            .lock()
-            .expect("voice runtime lock")
-            .contains_key(&guild)
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only checks key membership"
+        )]
+        let actors = self.actors.lock().expect("voice runtime lock");
+        actors.contains_key(&guild)
     }
 
     /// Interaction member.permissions includes source-channel overwrites, so
@@ -8243,6 +8377,10 @@ where
         if !self.enabled {
             return None;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section performs only infallible map updates"
+        )]
         let mut actors = self.actors.lock().expect("voice runtime lock");
         if let Some(actor) = actors.get(&guild) {
             if !actor.tx.is_closed() {
@@ -8308,12 +8446,12 @@ where
 
     /// Guilds with a live actor (reconnect refresh iterates these).
     fn known_guilds(&self) -> Vec<Snowflake> {
-        self.actors
-            .lock()
-            .expect("voice runtime lock")
-            .keys()
-            .copied()
-            .collect()
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only copies guild keys"
+        )]
+        let actors = self.actors.lock().expect("voice runtime lock");
+        actors.keys().copied().collect()
     }
 
     /// Publish a complete snapshot, spawning the guild actor on first use.
@@ -8329,7 +8467,12 @@ where
     fn gateway_now_connected(&self) {
         self.gateway_connected.store(true, Ordering::Release);
         let now = tokio::time::Instant::now();
-        for actor in self.actors.lock().expect("voice runtime lock").values() {
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only notifies live handles"
+        )]
+        let actors = self.actors.lock().expect("voice runtime lock");
+        for actor in actors.values() {
             actor.live.gateway_connected(now);
         }
     }
@@ -8351,6 +8494,10 @@ where
         if !self.gateway_connected.load(Ordering::Acquire) {
             return;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only scans live ready flags"
+        )]
         let stuck: Vec<Snowflake> = self
             .actors
             .lock()
@@ -8724,12 +8871,16 @@ where
 
     /// Invalidate first: even an in-flight task cannot write after GuildDelete.
     pub fn remove_guild(&self, guild: Snowflake) {
-        if let Some(actor) = self
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only removes a guild handle"
+        )]
+        let removed = self
             .actors
             .lock()
             .expect("voice runtime lock")
-            .remove(&guild)
-        {
+            .remove(&guild);
+        if let Some(actor) = removed {
             actor.live.disconnect();
         }
         self.game_activity.clear_guild(guild);
@@ -8821,6 +8972,10 @@ where
         hash: &str,
         candidate: VoiceConfiguration,
     ) {
+        #[expect(
+            clippy::expect_used,
+            reason = "pending_imports critical section performs only infallible map updates"
+        )]
         let mut pending = self.pending_imports.lock().expect("voice runtime lock");
         let now = Instant::now();
         pending.retain(|_, entry| entry.expires_at > now);
@@ -8851,6 +9006,10 @@ where
         member_id: Snowflake,
         hash: &str,
     ) -> Option<VoiceConfiguration> {
+        #[expect(
+            clippy::expect_used,
+            reason = "pending_imports critical section performs only infallible map updates"
+        )]
         let mut pending = self.pending_imports.lock().expect("voice runtime lock");
         let now = Instant::now();
         pending.retain(|_, entry| entry.expires_at > now);
@@ -8862,10 +9021,12 @@ where
     /// Drop a preview without writing (Cancel). Missing entries are fine:
     /// Cancel is idempotent and also covers already-consumed previews.
     fn cancel_pending_import(&self, guild_id: Snowflake, member_id: Snowflake, hash: &str) {
-        self.pending_imports
-            .lock()
-            .expect("voice runtime lock")
-            .remove(&(guild_id, member_id, hash.to_owned()));
+        #[expect(
+            clippy::expect_used,
+            reason = "pending_imports critical section only removes a map entry"
+        )]
+        let mut pending = self.pending_imports.lock().expect("voice runtime lock");
+        pending.remove(&(guild_id, member_id, hash.to_owned()));
     }
 
     /// Hand an edited creator row to the guild worker (V9d `/textchannels`).
@@ -8936,6 +9097,10 @@ where
 
     pub fn disconnect(&self) {
         self.gateway_connected.store(false, Ordering::Release);
+        #[expect(
+            clippy::expect_used,
+            reason = "voice runtime actors critical section only notifies disconnect"
+        )]
         let actors = self.actors.lock().expect("voice runtime lock");
         self.disconnect_locked(&actors);
     }
@@ -8973,10 +9138,15 @@ where
         &self,
         identities: two_bot_discord::command_identity::CommandIdentities,
     ) {
-        *self
+        #[expect(
+            clippy::expect_used,
+            reason = "command_identities critical section only replaces the CommandIdentities table"
+        )]
+        let mut slot = self
             .command_identities
             .write()
-            .expect("voice identity lock") = identities;
+            .expect("voice identity lock");
+        *slot = identities;
     }
 
     fn presence(&self, update: &twilight_model::gateway::payload::incoming::PresenceUpdate) {
@@ -9342,17 +9512,197 @@ async fn load_actor_worker<S: RoomPersistence, H: RoomWrites>(
     }
 }
 
-/// Fair-scheduling bound for the per-guild actor loop: at most this many
-/// consecutive inbox turns before a ready dispatch, timer or maintenance
-/// branch runs. The inbox branch is parked once the count is reached, so
-/// sustained benign churn cannot starve already-ready dispatch or due
-/// maintenance; the count resets on any timer or maintenance turn, or on
-/// a dispatch turn that neither progresses nor leaves maintenance due,
-/// while a progressing dispatch keeps the inbox parked so a create runs
-/// with its priority move. Exposed as the
-/// `two_bot_voice_actor_inbox_turn_bound` gauge; the inbox/dispatch turn
-/// counters beside it tell inbox activity apart from dispatch progress.
+/// Fair-scheduling cap for the per-guild actor loop: at most this many
+/// consecutive inbox turns before the round advances to ready dispatch,
+/// maintenance, or timer work. Exposed as the
+/// `two_bot_voice_actor_inbox_turn_bound` gauge.
 const VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS: u8 = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ActorBranch {
+    Inbox,
+    Dispatch,
+    Maintenance,
+    Timer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ActorScheduler {
+    next_branch: ActorBranch,
+    inbox_turns: u8,
+    dispatch_ready: bool,
+    maintenance_ready: bool,
+    complete_join_pair: bool,
+}
+
+impl ActorScheduler {
+    const fn new() -> Self {
+        Self {
+            next_branch: ActorBranch::Inbox,
+            inbox_turns: 0,
+            dispatch_ready: false,
+            maintenance_ready: false,
+            complete_join_pair: false,
+        }
+    }
+
+    const fn turn_order(&self) -> [ActorBranch; 4] {
+        match self.next_branch {
+            ActorBranch::Inbox => [
+                ActorBranch::Inbox,
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+            ],
+            ActorBranch::Dispatch => [
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+                ActorBranch::Inbox,
+            ],
+            ActorBranch::Maintenance => [
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+                ActorBranch::Inbox,
+                ActorBranch::Dispatch,
+            ],
+            ActorBranch::Timer if self.drain_before_timer() => [
+                ActorBranch::Inbox,
+                ActorBranch::Timer,
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+            ],
+            ActorBranch::Timer => [
+                ActorBranch::Timer,
+                ActorBranch::Dispatch,
+                ActorBranch::Inbox,
+                ActorBranch::Maintenance,
+            ],
+        }
+    }
+
+    // When writes are backlogged, give commands a bounded turn between
+    // maintenance and the next tick. An empty inbox never delays either.
+    const fn drain_before_timer(&self) -> bool {
+        self.dispatch_ready && self.inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS
+    }
+
+    fn end_drain(&mut self) {
+        self.inbox_turns = VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS;
+    }
+
+    #[cfg(test)]
+    fn next_turn(&self, inbox_ready: bool, timer_ready: bool) -> Option<ActorBranch> {
+        for branch in self.turn_order() {
+            let ready = match branch {
+                ActorBranch::Inbox => inbox_ready,
+                ActorBranch::Dispatch => self.dispatch_ready,
+                ActorBranch::Maintenance => self.maintenance_ready,
+                ActorBranch::Timer => timer_ready,
+            };
+            if ready {
+                return Some(branch);
+            }
+        }
+        None
+    }
+
+    fn record_inbox(&mut self, accepted: bool) -> bool {
+        if self.next_branch == ActorBranch::Timer && self.drain_before_timer() {
+            self.inbox_turns += 1;
+            return self.inbox_turns == VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS;
+        }
+        self.dispatch_ready |= accepted;
+        self.inbox_turns += 1;
+        if self.inbox_turns >= VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS {
+            self.inbox_turns = 0;
+            self.next_branch = ActorBranch::Dispatch;
+            true
+        } else {
+            self.next_branch = ActorBranch::Inbox;
+            false
+        }
+    }
+
+    fn record_dispatch(&mut self, progressed: bool, join_pair_queued: bool) -> bool {
+        self.dispatch_ready = progressed;
+        self.inbox_turns = 0;
+        // Allow one bounded inbox drain before a priority move. Only that
+        // move can defer housekeeping, never a chain of unrelated creates.
+        self.complete_join_pair = progressed && join_pair_queued && !self.complete_join_pair;
+        self.next_branch = if self.complete_join_pair {
+            ActorBranch::Inbox
+        } else {
+            ActorBranch::Maintenance
+        };
+        progressed && !self.complete_join_pair
+    }
+
+    fn record_maintenance(&mut self) {
+        self.maintenance_ready = false;
+        self.inbox_turns = 0;
+        self.next_branch = ActorBranch::Timer;
+    }
+
+    fn record_timer(&mut self, has_pending_dispatch: bool) {
+        self.dispatch_ready = has_pending_dispatch;
+        self.maintenance_ready = true;
+        self.inbox_turns = 0;
+        self.next_branch = ActorBranch::Inbox;
+    }
+}
+
+struct PolledActorTurn {
+    branch: ActorBranch,
+    command: Option<ActorCommand>,
+}
+
+async fn next_actor_turn(
+    scheduler: &ActorScheduler,
+    inbox: &mut mpsc::UnboundedReceiver<ActorCommand>,
+    timer: &mut tokio::time::Interval,
+) -> PolledActorTurn {
+    std::future::poll_fn(|cx| {
+        for branch in scheduler.turn_order() {
+            match branch {
+                ActorBranch::Inbox => {
+                    if let std::task::Poll::Ready(command) = inbox.poll_recv(cx) {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Inbox,
+                            command,
+                        });
+                    }
+                }
+                ActorBranch::Dispatch => {
+                    if scheduler.dispatch_ready {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Dispatch,
+                            command: None,
+                        });
+                    }
+                }
+                ActorBranch::Maintenance => {
+                    if scheduler.maintenance_ready {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Maintenance,
+                            command: None,
+                        });
+                    }
+                }
+                ActorBranch::Timer => {
+                    if timer.poll_tick(cx).is_ready() {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Timer,
+                            command: None,
+                        });
+                    }
+                }
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
 
 #[cfg(test)]
 async fn run_actor<S: RoomPersistence, H: RoomWrites + 'static>(
@@ -9401,6 +9751,8 @@ struct ActorLimits {
     halt_reprobe_interval: Duration,
     /// Timeout for one halt re-probe.
     halt_probe_timeout: Duration,
+    rest_after: Duration,
+    resting_tick: Duration,
 }
 
 impl Default for ActorLimits {
@@ -9410,6 +9762,8 @@ impl Default for ActorLimits {
             watchdog_stuck_after: Duration::from_secs(120),
             halt_reprobe_interval: Duration::from_secs(60),
             halt_probe_timeout: Duration::from_secs(10),
+            rest_after: Duration::from_secs(30),
+            resting_tick: Duration::from_secs(15),
         }
     }
 }
@@ -9595,12 +9949,18 @@ impl<H: RoomWrites> StallShared<H> {
         let guild = worker.live.guild_id;
         let (urgent, deferred) = worker.queue.pending_counts(guild);
         let oldest_enqueued_at = worker.queue.oldest_pending_at(guild);
-        *self.state.lock().expect("stall snapshot lock") = StallState {
+        let halted = worker.halted();
+        #[expect(
+            clippy::expect_used,
+            reason = "stall snapshot critical section only replaces StallState"
+        )]
+        let mut state = self.state.lock().expect("stall snapshot lock");
+        *state = StallState {
             last_progress,
             urgent,
             deferred,
             oldest_enqueued_at,
-            halted: worker.halted(),
+            halted,
             creators_generation: worker.creators_generation,
             creators_merged_ms: worker.creators_merged_ms,
         };
@@ -9624,6 +9984,10 @@ impl<H: RoomWrites> StallShared<H> {
             (live.ready, live.not_ready_since)
         };
         let snap = {
+            #[expect(
+                clippy::expect_used,
+                reason = "stall snapshot critical section only reads StallState"
+            )]
             let state = self.state.lock().expect("stall snapshot lock");
             if self.retired.load(Ordering::Relaxed) {
                 return;
@@ -9698,12 +10062,8 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     let start = tokio::time::Instant::now();
     let mut timer = tokio::time::interval(tick);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut dispatch_ready = false;
-    let mut maintenance_ready = false;
+    let mut scheduler = ActorScheduler::new();
     let mut ev_repair_due_ms: u64 = 0;
-    let mut dispatch_budget = 8u8;
-    let mut consecutive_inbox_turns = 0u8;
-    let mut complete_join_pair = false;
     let mut last_progress = tokio::time::Instant::now();
     let mut last_halt_probe = tokio::time::Instant::now();
     let stall = Arc::new(StallShared {
@@ -9732,6 +10092,8 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
         stall: Arc::downgrade(&stall),
     };
     let stop_watchdog = Arc::new(AtomicBool::new(false));
+    let (resting, mut watchdog_resting) = tokio::sync::watch::channel(false);
+    let mut last_active = tokio::time::Instant::now();
     let watchdog = {
         let weak = Arc::downgrade(&stall);
         let stop = Arc::clone(&stop_watchdog);
@@ -9747,6 +10109,10 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 }
                 let Some(stall) = weak.upgrade() else { break };
                 stall.observe(stuck_after, &mut last_fire);
+                drop(stall);
+                if watchdog_resting.wait_for(|resting| !resting).await.is_err() {
+                    break;
+                }
             }
         })
     };
@@ -9776,7 +10142,7 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
         if accepted {
             last_progress = tokio::time::Instant::now();
         }
-        dispatch_ready |= accepted;
+        scheduler.dispatch_ready |= accepted;
     }
     let snapshot_occupants: Vec<(Snowflake, Snowflake)> = {
         let live = worker.live.read_state();
@@ -9794,16 +10160,25 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     )
     .await;
     stall.snapshot(worker, last_progress);
+    let mut drain_started: Option<tokio::time::Instant> = None;
     loop {
-        tokio::select! {
-            biased;
-            command = inbox.recv(), if consecutive_inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS => {
-                let Some(command) = command else { break };
+        let turn = next_actor_turn(&scheduler, &mut inbox, &mut timer).await;
+        match turn.branch {
+            ActorBranch::Inbox => {
+                let Some(command) = turn.command else { break };
+                let draining =
+                    scheduler.next_branch == ActorBranch::Timer && scheduler.drain_before_timer();
+                if draining {
+                    drain_started.get_or_insert_with(tokio::time::Instant::now);
+                } else {
+                    drain_started = None;
+                }
                 backpressure.release_for(&command);
-                let now_ms = start
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64;
+                last_active = tokio::time::Instant::now();
+                if resting.send_replace(false) {
+                    timer.reset_immediately();
+                }
+                let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 if let ActorCommand::Join { ticket, .. } = &command {
                     worker.revalidate_creator(ticket.creator_id).await;
                 }
@@ -9824,19 +10199,30 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 }
                 let accepted = apply_command(worker, command, now_ms, backpressure);
                 worker.drive_staged_ownership(now_ms).await;
-                consecutive_inbox_turns = consecutive_inbox_turns.saturating_add(1);
                 metrics::global().voice_actor_inbox_turn();
                 if accepted {
                     last_progress = tokio::time::Instant::now();
                 }
                 stall.snapshot(worker, last_progress);
-                dispatch_ready |= accepted;
+                let mut yield_turn = scheduler.record_inbox(accepted);
+                if draining && drain_started.is_some_and(|at| at.elapsed() >= tick) {
+                    scheduler.end_drain();
+                    drain_started = None;
+                    yield_turn = true;
+                }
+                if yield_turn {
+                    tokio::task::yield_now().await;
+                }
             }
-            _ = std::future::ready(()), if dispatch_ready && (dispatch_budget > 0 || complete_join_pair) => {
-                let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            ActorBranch::Dispatch => {
                 let pending_moves = worker.moves.len();
                 let dispatch_started = tokio::time::Instant::now();
-                let progressed = worker.dispatch_one(now_ms).await;
+                let now_ms = Span::from(dispatch_started.duration_since(start)).floor_millis();
+                // Poll the queue at the last completed tick. Include the rest of
+                // that millisecond when timing the response for Retry-After.
+                let progressed = worker
+                    .dispatch_at(now_ms, start + Duration::from_millis(now_ms))
+                    .await;
                 if dispatch_started.elapsed() >= limits.dispatch_observe_after {
                     metrics::global().voice_dispatch_timeout();
                     warn!(
@@ -9849,20 +10235,19 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     last_progress = tokio::time::Instant::now();
                 }
                 stall.snapshot(worker, last_progress);
-                dispatch_ready = progressed;
-                complete_join_pair = worker.moves.len() > pending_moves;
-                dispatch_budget = dispatch_budget.saturating_sub(1);
                 metrics::global().voice_actor_dispatch_turn();
-                if !progressed && !maintenance_ready {
-                    consecutive_inbox_turns = 0;
+                if scheduler.record_dispatch(progressed, worker.moves.len() > pending_moves) {
+                    tokio::task::yield_now().await;
                 }
             }
-            _ = timer.tick() => {
+            ActorBranch::Timer => {
+                resting.send_replace(false);
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 publish_voice_gauges(worker, generation, now_ms);
                 let now = tokio::time::Instant::now();
                 if worker.halted()
-                    && now.saturating_duration_since(last_halt_probe) >= limits.halt_reprobe_interval
+                    && now.saturating_duration_since(last_halt_probe)
+                        >= limits.halt_reprobe_interval
                 {
                     last_halt_probe = now;
                     let guild = worker.live.guild_id;
@@ -9873,50 +10258,42 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                         );
                     } else {
                         match tokio::time::timeout(
-                        limits.halt_probe_timeout,
-                        worker.store.creators(guild),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {
-                            worker.clear_halt();
-                            metrics::global().voice_halt_recovered();
-                            info!(
-                                guild = guild.to_string(),
-                                "voice worker halt cleared: store credentials healthy"
-                            );
-                            last_progress = tokio::time::Instant::now();
-                        }
-                        Ok(Err(error)) => {
-                            debug!(
-                                guild = guild.to_string(),
-                                ?error,
-                                "voice halt re-probe: store still refusing"
-                            );
-                        }
-                        Err(_) => {
-                            debug!(
-                                guild = guild.to_string(),
-                                "voice halt re-probe timed out"
-                            );
-                        }
+                            limits.halt_probe_timeout,
+                            worker.store.creators(guild),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                worker.clear_halt();
+                                metrics::global().voice_halt_recovered();
+                                info!(
+                                    guild = guild.to_string(),
+                                    "voice worker halt cleared: store credentials healthy"
+                                );
+                                last_progress = tokio::time::Instant::now();
+                            }
+                            Ok(Err(error)) => {
+                                debug!(
+                                    guild = guild.to_string(),
+                                    ?error,
+                                    "voice halt re-probe: store still refusing"
+                                );
+                            }
+                            Err(_) => {
+                                debug!(guild = guild.to_string(), "voice halt re-probe timed out");
+                            }
                         }
                     }
                 }
                 worker.reconcile();
-                let now_ms = start
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64;
+                let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 worker.kick_refresh(now_ms);
                 worker.refresh_template_names(now_ms);
                 stall.snapshot(worker, last_progress);
-                dispatch_ready = worker.has_pending_dispatch();
-                maintenance_ready = true;
-                consecutive_inbox_turns = 0;
+                scheduler.record_timer(worker.has_pending_dispatch());
+                drain_started = None;
             }
-            _ = std::future::ready(()), if maintenance_ready => {
-                maintenance_ready = false;
+            ActorBranch::Maintenance => {
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 worker.reload_creators(now_ms).await;
                 stall.snapshot(worker, last_progress);
@@ -9944,11 +10321,17 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     )
                     .await;
                 }
-                dispatch_budget = 8;
-                consecutive_inbox_turns = 0;
-            }
-            _ = tokio::task::yield_now(), if dispatch_ready => {
-                dispatch_budget = 8;
+                scheduler.record_maintenance();
+                drain_started = None;
+                let now = tokio::time::Instant::now();
+                if !worker.is_resting() {
+                    last_active = now;
+                }
+                if now.saturating_duration_since(last_active) >= limits.rest_after {
+                    let repair_due = start + Duration::from_millis(ev_repair_due_ms);
+                    timer.reset_at(repair_due.min(now + limits.resting_tick));
+                    resting.send_replace(true);
+                }
             }
         }
     }
@@ -10910,7 +11293,7 @@ pub fn inherit_source_refusal(
         );
     }
     let Some(permissions) = actor_permissions else {
-        return Some("Could not check the source channel yet. Try again in a moment.".to_owned());
+        return Some(source_unchecked());
     };
     if !permissions.contains(Permissions::VIEW_CHANNEL) {
         return Some(
@@ -10918,6 +11301,11 @@ pub fn inherit_source_refusal(
         );
     }
     None
+}
+
+fn source_unchecked() -> String {
+    record_failure("voice_state");
+    "Could not check the source channel yet. Try again in a moment.".to_owned()
 }
 
 /// The live-cache half of `/inheritpermissions` validation: the source id must
@@ -10935,13 +11323,12 @@ where
     S: RoomPersistence + Send + 'static,
     H: RoomWrites + Send + 'static,
 {
-    let not_ready = || "Could not check the source channel yet. Try again in a moment.".to_owned();
     let Some(actor) = runtime.live_actor(guild_id) else {
-        return Some(not_ready());
+        return Some(source_unchecked());
     };
     let live = actor.live.read_state();
     if !live.ready {
-        return Some(not_ready());
+        return Some(source_unchecked());
     }
     let source = live.channels.get(&source_id);
     if let Some(source) = source {
@@ -10953,14 +11340,14 @@ where
         }
     }
     let Some(member) = interaction.member.as_ref() else {
-        return Some(not_ready());
+        return Some(source_unchecked());
     };
     let Some(user) = member.user.as_ref() else {
-        return Some(not_ready());
+        return Some(source_unchecked());
     };
     let member_id = user.id.get();
     let Some(bot) = live.bot.as_ref() else {
-        return Some(not_ready());
+        return Some(source_unchecked());
     };
     let actor_permissions = match source {
         None => None,
@@ -11255,11 +11642,7 @@ fn setup_sorted_rows(summary: &SetupSummary) -> Vec<String> {
 fn setup_prefix_lines(summary: &SetupSummary, row_total: usize) -> Vec<String> {
     let mut lines = Vec::new();
     if summary.halted {
-        lines.push(
-            "Voice rooms are paused: Discord refused the bot credential. \
-             Fix the token, then restart the bot."
-                .to_owned(),
-        );
+        lines.push(PAUSED_REPLY.to_owned());
     } else {
         lines.push("Voice rooms are running.".to_owned());
     }
@@ -11591,6 +11974,7 @@ fn plan_reviewable_import(
             };
         }
         Err(FullReviewError::Serialization) => {
+            record_failure("voice_config");
             return ImportDecision::Refuse {
                 message: "Could not build the complete review diff. Nothing was changed; try uploading the file again.".to_owned(),
             };
@@ -11843,10 +12227,15 @@ async fn command_gate_classified<S: RoomPersistence + Send + 'static>(
                 EmbedKind::Danger,
             )),
         },
-        Err(_) if !member.is_admin => Some((
-            ephemeral_response("Voice-room settings are unavailable right now. Try again shortly."),
-            EmbedKind::Warn,
-        )),
+        Err(_) if !member.is_admin => {
+            record_failure("voice_store");
+            Some((
+                ephemeral_response(
+                    "Voice-room settings are unavailable right now. Try again shortly.",
+                ),
+                EmbedKind::Warn,
+            ))
+        }
         Err(_) => None,
     }
 }
@@ -13091,7 +13480,7 @@ fn ballot_response(
 /// One-line refusal for a rejected vote-kick start or ballot.
 fn kick_refusal_text(refusal: &KickRefusal) -> &'static str {
     match refusal {
-        KickRefusal::Unavailable => "Voice state is syncing right now. Try again shortly.",
+        KickRefusal::Unavailable => SYNCING_REPLY,
         KickRefusal::NotARoom => "That member is not in a temporary voice room.",
         KickRefusal::Vote(VoteKickError::InitiatorNotOccupant) => {
             "Only room occupants can start a vote."
@@ -13102,9 +13491,7 @@ fn kick_refusal_text(refusal: &KickRefusal) -> &'static str {
             "The room owner and original creator cannot be voted out."
         }
         KickRefusal::Vote(VoteKickError::PrivilegedTarget) => "That member cannot be voted out.",
-        KickRefusal::Vote(VoteKickError::AuthorityUnavailable) => {
-            "Could not verify that member's permissions. Try again shortly."
-        }
+        KickRefusal::Vote(VoteKickError::AuthorityUnavailable) => AUTHORITY_UNKNOWN_REPLY,
         KickRefusal::Vote(VoteKickError::ActiveVoteExists) => {
             "A vote is already active for that member."
         }
@@ -13314,6 +13701,7 @@ async fn execute_create<S: RoomPersistence, H: RoomWrites>(
             format!("Created <#{channel_id}>: join it to spin up temporary voice rooms.")
         }
         Err(error) => {
+            record_failure("voice_store");
             let compensation = http.delete(channel_id, always).await;
             let removed = compensation.is_ok();
             if !removed {
@@ -13717,7 +14105,23 @@ async fn execute_logging<S: RoomPersistence>(
     }
 }
 
+fn creator_read_failed(error: StoreError) -> String {
+    record_failure("voice_store");
+    format!("Could not read the creator channel ({error}). Try again.")
+}
+
+fn creator_save_failed(settings: &str, error: StoreError) -> String {
+    record_failure("voice_store");
+    match error {
+        StoreError::CredentialRefused => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
+        _ => format!("Could not save the {settings} settings ({error}). Try again."),
+    }
+}
+
 fn create_error_text(error: RoomHttpError) -> String {
+    if error != RoomHttpError::AccessDenied {
+        record_failure("voice_discord");
+    }
     match error {
         RoomHttpError::Unauthorized => "Voice rooms are paused: Discord refused the bot credential. Tell an admin to fix the token, then restart the bot.".to_owned(),
         RoomHttpError::AccessDenied => {
@@ -13752,10 +14156,7 @@ fn ownership_refusal(error: OwnershipError) -> String {
         OwnershipError::InvalidMemberId
         | OwnershipError::DuplicateMember(_)
         | OwnershipError::BotOwnership
-        | OwnershipError::EmptyRoom => {
-            "Something's off with this room's membership data — leave and rejoin, then try again."
-                .to_owned()
-        }
+        | OwnershipError::EmptyRoom => MEMBERSHIP_REPLY.to_owned(),
     }
 }
 
@@ -13818,7 +14219,8 @@ where
     H: RoomWrites + Send + 'static,
     F: Future<Output = ()> + Send,
 {
-    let reply: VoiceReply<'_> = Box::new(move |response| Box::pin(reply(response)));
+    let reply: VoiceReply<'_> =
+        Box::new(move |response| Box::pin(reply(with_failure_reference(response))));
     handle_voice_interaction_shared(runtime, interaction, invite_code, inventory, names, reply)
         .await
 }
@@ -13951,7 +14353,7 @@ where
                     let text = if runtime.has_actor(guild_id) {
                         WORKER_LOST_REPLY
                     } else {
-                        "The voice worker isn't warmed up yet — try again in a moment."
+                        NOT_WARM_REPLY
                     };
                     (text.to_owned(), two_bot_discord::brand::EmbedKind::Warn)
                 }
@@ -13991,7 +14393,10 @@ where
             ) {
                 let validation = runtime
                     .live_actor(guild_id)
-                    .ok_or("Voice state is syncing right now. Try again shortly.")
+                    .ok_or_else(|| {
+                        record_failure("voice_state");
+                        SYNCING_REPLY
+                    })
                     .and_then(|actor| actor.live.validate_logging(interaction, &action));
                 if let Err(reason) = validation {
                     reply(ephemeral_response(&format!(
@@ -14061,10 +14466,7 @@ where
                     reply(ephemeral_response(WORKER_LOST_REPLY)).await;
                 }
                 None => {
-                    reply(ephemeral_response(
-                        "Voice state is syncing right now. Try again shortly.",
-                    ))
-                    .await;
+                    reply(ephemeral_response(SYNCING_REPLY)).await;
                 }
                 Some(Ok(response)) => {
                     reply(response).await;
@@ -14102,7 +14504,10 @@ where
             let (store, _) = runtime.make_pair();
             let (creators, store_error) = match store.creators(guild_id).await {
                 Ok(creators) => (creators, None),
-                Err(error) => (Vec::new(), Some(error.to_string())),
+                Err(error) => {
+                    record_failure("voice_store");
+                    (Vec::new(), Some(error.to_string()))
+                }
             };
             let summary = SetupSummary {
                 guild_id,
@@ -14187,7 +14592,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(Some(creator))
                     if request.enabled.is_none()
                         && request.name.is_none()
@@ -14196,22 +14601,25 @@ where
                 {
                     text_channels_summary(&creator)
                 }
-                Ok(creator) => match decide_text_channels_with_resets(creator.clone(), &request, resets) {
-                    TextChannelsPlan::Refuse { message } => message,
-                    TextChannelsPlan::Update(updated) => match store.add_creator(&updated).await {
-                        Ok(()) => {
-                            runtime.creator_updated(&updated);
-                            match creator.as_ref().filter(|_| resets.any()) {
-                                Some(before) => text_channels_reset_summary(before, &updated, resets),
-                                None => text_channels_summary(&updated),
+                Ok(creator) => {
+                    match decide_text_channels_with_resets(creator.clone(), &request, resets) {
+                        TextChannelsPlan::Refuse { message } => message,
+                        TextChannelsPlan::Update(updated) => {
+                            match store.add_creator(&updated).await {
+                                Ok(()) => {
+                                    runtime.creator_updated(&updated);
+                                    match creator.as_ref().filter(|_| resets.any()) {
+                                        Some(before) => {
+                                            text_channels_reset_summary(before, &updated, resets)
+                                        }
+                                        None => text_channels_summary(&updated),
+                                    }
+                                }
+                                Err(error) => creator_save_failed("companion", error),
                             }
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the companion settings ({error}). Try again.")
-                        }
-                    },
-                },
+                    }
+                }
             };
             reply(ephemeral_no_mentions_response(&text)).await;
             true
@@ -14230,7 +14638,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(Some(creator))
                     if request.position.is_none() && request.first_number.is_none() =>
                 {
@@ -14243,10 +14651,7 @@ where
                             runtime.creator_updated(&creator);
                             position_summary(&creator)
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the position settings ({error}). Try again.")
-                        }
+                        Err(error) => creator_save_failed("position", error),
                     },
                 },
             };
@@ -14267,7 +14672,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(Some(creator)) if request.enabled.is_none() => group_summary(&creator),
                 Ok(creator) => match decide_group(creator, &request) {
                     GroupPlan::Refuse { message } => message,
@@ -14276,10 +14681,7 @@ where
                             runtime.creator_updated(&creator);
                             group_summary(&creator)
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the grouping settings ({error}). Try again.")
-                        }
+                        Err(error) => creator_save_failed("grouping", error),
                     },
                 },
             };
@@ -14314,19 +14716,18 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(creator) => match decide_inherit_permissions(creator, &request) {
                     InheritPermissionsPlan::Refuse { message } => message,
-                    InheritPermissionsPlan::Update(creator) => match store.add_creator(&creator).await {
-                        Ok(()) => {
-                            runtime.creator_updated(&creator);
-                            inherit_permissions_summary(&creator)
+                    InheritPermissionsPlan::Update(creator) => {
+                        match store.add_creator(&creator).await {
+                            Ok(()) => {
+                                runtime.creator_updated(&creator);
+                                inherit_permissions_summary(&creator)
+                            }
+                            Err(error) => creator_save_failed("permission", error),
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the permission settings ({error}). Try again.")
-                        }
-                    },
+                    }
                 },
             };
             reply(ephemeral_response(&text)).await;
@@ -14346,7 +14747,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(creator) => match decide_default_limit(creator, &request) {
                     DefaultLimitPlan::Refuse { message } => message,
                     DefaultLimitPlan::Update(creator) => match store.add_creator(&creator).await {
@@ -14354,10 +14755,7 @@ where
                             runtime.creator_updated(&creator);
                             default_limit_summary(&creator)
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the limit settings ({error}). Try again.")
-                        }
+                        Err(error) => creator_save_failed("limit", error),
                     },
                 },
             };
@@ -14378,7 +14776,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(creator) => match decide_always_private(creator, &request) {
                     AlwaysPrivatePlan::Refuse { message } => message,
                     AlwaysPrivatePlan::Update(creator) => match store.add_creator(&creator).await {
@@ -14386,10 +14784,7 @@ where
                             runtime.creator_updated(&creator);
                             always_private_summary(&creator)
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the privacy settings ({error}). Try again.")
-                        }
+                        Err(error) => creator_save_failed("privacy", error),
                     },
                 },
             };
@@ -14433,8 +14828,7 @@ where
                         )
                     } else {
                         (
-                            "The voice worker isn't warmed up yet — try again in a moment."
-                                .to_owned(),
+                            NOT_WARM_REPLY.to_owned(),
                             two_bot_discord::brand::EmbedKind::Warn,
                         )
                     }
@@ -14475,8 +14869,7 @@ where
                         )
                     } else {
                         (
-                            "The voice worker isn't warmed up yet — try again in a moment."
-                                .to_owned(),
+                            NOT_WARM_REPLY.to_owned(),
                             two_bot_discord::brand::EmbedKind::Warn,
                         )
                     }
@@ -14545,7 +14938,7 @@ where
                     let text = if runtime.has_actor(guild_id) {
                         WORKER_LOST_REPLY.to_owned()
                     } else {
-                        "The voice worker isn't warmed up yet — try again in a moment.".to_owned()
+                        NOT_WARM_REPLY.to_owned()
                     };
                     (text, EmbedKind::Warn)
                 });
@@ -14568,7 +14961,7 @@ where
                     let text = if runtime.has_actor(guild_id) {
                         WORKER_LOST_REPLY.to_owned()
                     } else {
-                        "The voice worker isn't warmed up yet — try again in a moment.".to_owned()
+                        NOT_WARM_REPLY.to_owned()
                     };
                     (text, EmbedKind::Warn)
                 });
@@ -14577,10 +14970,7 @@ where
         }
         VoiceCommand::Export => {
             let Some(inventory) = inventory else {
-                reply(ephemeral_response(
-                    "Voice configuration is unavailable right now. Try again shortly.",
-                ))
-                .await;
+                reply(ephemeral_response(CONFIG_UNAVAILABLE_REPLY)).await;
                 return true;
             };
             let permissions = runtime.guild_permissions(interaction);
@@ -14622,6 +15012,7 @@ where
                     .await;
                 }
                 Err(error) => {
+                    record_failure("voice_config");
                     reply(ephemeral_response(&format!(
                         "Could not export the voice configuration: {error} Nothing was sent."
                     )))
@@ -14654,10 +15045,7 @@ where
     F: Future<Output = ()> + Send,
 {
     let Some(inventory) = inventory else {
-        reply(ephemeral_response(
-            "Voice configuration is unavailable right now. Try again shortly.",
-        ))
-        .await;
+        reply(ephemeral_response(CONFIG_UNAVAILABLE_REPLY)).await;
         return true;
     };
     let permissions = runtime.guild_permissions(interaction);
@@ -14688,6 +15076,7 @@ where
         _ => None,
     };
     let Some(attachment) = attachment else {
+        record_failure("voice_discord");
         reply(ephemeral_response(
             "Could not read that attachment. Nothing was changed; attach the file again.",
         ))
@@ -14720,6 +15109,7 @@ where
     {
         Ok(bytes) => bytes,
         Err(_) => {
+            record_failure("voice_discord");
             reply(ephemeral_response(
                 "Could not download that file. Nothing was changed; attach it again.",
             ))
@@ -14755,6 +15145,7 @@ where
                 guild_id = guild_id.to_string(),
                 "import preview planned an apply; refusing without writing"
             );
+            record_failure("voice_config");
             reply(ephemeral_response(
                 "Could not plan that import. Nothing was changed; try again.",
             ))
@@ -14821,10 +15212,7 @@ where
         return true;
     }
     let Some(inventory) = inventory else {
-        reply(ephemeral_response(
-            "Voice configuration is unavailable right now. Try again shortly.",
-        ))
-        .await;
+        reply(ephemeral_response(CONFIG_UNAVAILABLE_REPLY)).await;
         return true;
     };
     let Some(candidate) = runtime.take_pending_import(guild_id, member_id, &hash) else {
@@ -14838,6 +15226,7 @@ where
     let current = match store.config_snapshot(guild_id).await {
         Ok(config) => config,
         Err(_) => {
+            record_failure("voice_store");
             runtime.remember_pending_import(guild_id, member_id, &hash, candidate);
             reply(ephemeral_response(
                 "Could not read the current configuration. Nothing was changed; try confirming again.",
@@ -14921,7 +15310,10 @@ where
                                             runtime.access_imported(guild_id, &retry);
                                             reply(ephemeral_response(&fresh_message)).await;
                                         }
-                                        Err(_) => {
+                                        Err(error) => {
+                                            if error != StoreError::Conflict {
+                                                record_failure("voice_store");
+                                            }
                                             runtime.remember_pending_import(
                                                 guild_id, member_id, &hash, retry,
                                             );
@@ -14935,6 +15327,7 @@ where
                             }
                         }
                         Err(_) => {
+                            record_failure("voice_store");
                             runtime.remember_pending_import(guild_id, member_id, &hash, candidate);
                             reply(ephemeral_response(
                                 "That preview is stale: the configuration changed underneath. Nothing was changed; try confirming again.",
@@ -14944,6 +15337,7 @@ where
                     }
                 }
                 Err(_) => {
+                    record_failure("voice_store");
                     runtime.remember_pending_import(guild_id, member_id, &hash, candidate);
                     reply(ephemeral_response(
                         "Could not save the import. Nothing was changed; try confirming again.",
@@ -15113,6 +15507,12 @@ impl InteractionReplies for RoomHttp {
     }
 }
 
+/// How many of the [`VOICE_RESPONDER_MAX_IN_FLIGHT`] permits lobby controls may
+/// hold at once. A lobby control keeps its permit while it waits for the shared
+/// send lane, so a burst could otherwise hold them all and shut out voice
+/// controls, which never wait there.
+const LOBBY_MAX_IN_FLIGHT: usize = 12;
+
 /// Maximum outstanding voice interaction responder tasks, including queued tasks.
 ///
 /// Recognized voice interactions bypass the shared command router's admission
@@ -15120,9 +15520,9 @@ impl InteractionReplies for RoomHttp {
 /// the responder reserves a permit synchronously after recognition, before
 /// cloning the interaction, building cache snapshots, or spawning any task.
 /// The owned permit moves into the task and covers the whole `respond_named`
-/// future. Excess interactions are dropped without acknowledgement (counted,
-/// log-sampled), never queued, so even an unpolled burst cannot accumulate
-/// unbounded responder tasks or snapshots.
+/// future. Excess interactions never run and are never queued, so even an
+/// unpolled burst cannot accumulate unbounded responder tasks or snapshots.
+/// Each gets one busy reply from [`VOICE_BUSY_MAX_IN_FLIGHT`].
 ///
 /// The value matches the shared router's 16-slot interaction lane: a saturated
 /// voice responder sheds the same pressure the router would. Permits release
@@ -15131,38 +15531,201 @@ impl InteractionReplies for RoomHttp {
 /// interactions can always run once in-flight executions settle.
 const VOICE_RESPONDER_MAX_IN_FLIGHT: usize = 16;
 
+/// Busy replies in flight at once. They need their own permits: the responder's
+/// are all held when one is due, possibly past Discord's three-second deadline.
+/// Each is a single callback bounded by [`RoomHttp::respond_interaction`]. An
+/// interaction above this limit too gets no reply. The value matches the shared
+/// router's busy lane.
+const VOICE_BUSY_MAX_IN_FLIGHT: usize = 8;
+
+/// Refused lobby controls that may hold or wait for a busy reply at once.
+const LOBBY_REFUSED_MAX: usize = VOICE_BUSY_MAX_IN_FLIGHT;
+
+/// A lobby control's busy reply waits until no voice control was refused for
+/// this long. Voice controls in the same burst then take the places first.
+const LOBBY_BUSY_YIELD: Duration = Duration::from_millis(150);
+
+/// It waits as long for other lobby controls, because voice controls may be
+/// queued behind them, but only until its press is this old.
+const LOBBY_BUSY_BURST: Duration = Duration::from_millis(500);
+
+/// Busy places a lobby control leaves free for voice controls, until its press
+/// is [`LOBBY_BUSY_LAST_CALL`] old and may use any idle one.
+const LOBBY_BUSY_LEAVES: usize = 4;
+const LOBBY_BUSY_LAST_CALL: Duration = Duration::from_secs(2);
+
+/// How often a waiting lobby control looks for a busy place.
+const BUSY_PLACE_POLL: Duration = Duration::from_millis(10);
+
+/// No busy reply starts later than this after its press.
+const REPLY_START_LIMIT: Duration =
+    Duration::from_millis(two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS);
+
+/// Reply to an interaction refused because its lane is full.
+pub const BUSY_REPLY: &str = "The bot is busy right now. Try again in a few seconds.";
+
 /// Seconds between saturation `warn!` lines per responder. The drop counter
-/// increments on every refused interaction; the log samples the first drop in
-/// each window so a burst is O(1) lines.
+/// increments on every [`ResponderAdmission::record_drop`] call; the warning
+/// samples the first one in each window.
 const VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS: u64 = 60;
 
 /// Non-waiting admission state shared by a responder's spawned tasks: one
-/// execution bound plus a counted, log-sampled saturation drop path.
+/// execution bound, one busy-reply bound, and a counted, log-sampled
+/// saturation drop path.
 struct ResponderAdmission {
     permits: Arc<Semaphore>,
+    busy: Arc<Semaphore>,
     drops: AtomicU64,
     drop_warn_last_secs: AtomicU64,
+    lobby: Arc<Semaphore>,
+    lobby_refused: Arc<Semaphore>,
+    last_refused: Mutex<LastRefused>,
+}
+
+/// When a control of each kind was last refused.
+#[derive(Default)]
+struct LastRefused {
+    voice: Option<tokio::time::Instant>,
+    lobby: Option<tokio::time::Instant>,
 }
 
 impl Default for ResponderAdmission {
     fn default() -> Self {
         Self {
             permits: Arc::new(Semaphore::new(VOICE_RESPONDER_MAX_IN_FLIGHT)),
+            busy: Arc::new(Semaphore::new(VOICE_BUSY_MAX_IN_FLIGHT)),
             drops: AtomicU64::new(0),
             drop_warn_last_secs: AtomicU64::new(0),
+            lobby: Arc::new(Semaphore::new(LOBBY_MAX_IN_FLIGHT)),
+            lobby_refused: Arc::new(Semaphore::new(LOBBY_REFUSED_MAX)),
+            last_refused: Mutex::default(),
         }
     }
 }
 
 impl ResponderAdmission {
+    /// A lobby control's permits: one of the lobby's share and one of the responder's.
+    fn admit_lobby(&self) -> Option<[tokio::sync::OwnedSemaphorePermit; 2]> {
+        let share = Arc::clone(&self.lobby).try_acquire_owned().ok()?;
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        Some([share, permit])
+    }
+
+    /// Answer a voice control refused at saturation, without running it. It
+    /// finishes as one failed flow whether or not a busy reply can be sent.
+    fn refuse_voice<R: InteractionReplies + 'static>(
+        &self,
+        replies: &Arc<R>,
+        interaction: &Interaction,
+        received: tokio::time::Instant,
+    ) {
+        let place = {
+            #[expect(
+                clippy::expect_used,
+                reason = "last refusal critical section only updates an Instant"
+            )]
+            let mut last = self.last_refused.lock().expect("last refusal lock");
+            last.voice = Some(tokio::time::Instant::now());
+            Arc::clone(&self.busy).try_acquire_owned()
+        };
+        let Ok(place) = place else {
+            self.drop_refused(interaction, "voice_dropped");
+            return;
+        };
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        let (replies, interaction) = (Arc::clone(replies), interaction.clone());
+        tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
+            let classes = ["voice_busy", "voice_unsent"];
+            reply_busy(&*replies, &interaction, received, Some(place), classes).await;
+        }));
+    }
+
+    /// The same for a lobby control, which lets refused voice controls go first.
+    fn refuse_lobby<R: InteractionReplies + 'static>(
+        self: &Arc<Self>,
+        replies: &Arc<R>,
+        interaction: &Interaction,
+        received: tokio::time::Instant,
+    ) {
+        {
+            #[expect(
+                clippy::expect_used,
+                reason = "last refusal critical section only updates an Instant"
+            )]
+            let mut last = self.last_refused.lock().expect("last refusal lock");
+            last.lobby = Some(tokio::time::Instant::now());
+        }
+        let Ok(waiting) = Arc::clone(&self.lobby_refused).try_acquire_owned() else {
+            self.drop_refused(interaction, "lobby_dropped");
+            return;
+        };
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        let (replies, interaction) = (Arc::clone(replies), interaction.clone());
+        let admission = Arc::clone(self);
+        tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
+            let _waiting = waiting;
+            let place = admission.lobby_busy_place(received).await;
+            let classes = ["lobby_full", "lobby_unsent"];
+            reply_busy(&*replies, &interaction, received, place, classes).await;
+        }));
+    }
+
+    /// A busy place for a lobby control once voice controls leave one idle, or
+    /// none by the last moment a reply may start.
+    async fn lobby_busy_place(
+        &self,
+        received: tokio::time::Instant,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let start_by = received + REPLY_START_LIMIT;
+        loop {
+            {
+                // Held while taking a place, so a voice control refused meanwhile goes first.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "last refusal critical section only reads timestamps"
+                )]
+                let last = self.last_refused.lock().expect("last refusal lock");
+                let quiet = |at: Option<tokio::time::Instant>| {
+                    at.is_none_or(|at| at.elapsed() >= LOBBY_BUSY_YIELD)
+                };
+                let age = received.elapsed();
+                let leaves = if age < LOBBY_BUSY_LAST_CALL {
+                    LOBBY_BUSY_LEAVES
+                } else {
+                    0
+                };
+                if quiet(last.voice)
+                    && (quiet(last.lobby) || age >= LOBBY_BUSY_BURST)
+                    && self.busy.available_permits() > leaves
+                {
+                    if let Ok(place) = Arc::clone(&self.busy).try_acquire_owned() {
+                        return Some(place);
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= start_by {
+                return None;
+            }
+            tokio::time::sleep_until(start_by.min(now + BUSY_PLACE_POLL)).await;
+        }
+    }
+
+    /// Record a refused interaction that gets no reply.
+    fn drop_refused(&self, interaction: &Interaction, error_class: &'static str) {
+        self.record_drop(interaction.id.get());
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        // Ready on its first poll, so the record needs no task.
+        let dropped = async { record_failure(error_class) };
+        let _ = two_bot_discord::flow::in_flow(flow, dropped).now_or_never();
+    }
+
     fn new() -> Self {
         Self::default()
     }
 
-    /// Record a refused interaction: count every drop, warn at most once per
-    /// [`VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS`]. The refused interaction
-    /// sends no callback at all: a busy acknowledgement per refusal would be
-    /// a second detached-task flood under the same burst.
+    /// Record an interaction that gets no callback: count every drop, warn at
+    /// most once per [`VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS`].
     fn record_drop(&self, interaction_id: u64) {
         let dropped = self.drops.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let now_secs = SystemTime::now()
@@ -15182,6 +15745,28 @@ impl ResponderAdmission {
                 "voice responder saturated; interaction dropped without acknowledgement (sampled)"
             );
         }
+    }
+}
+
+/// One busy reply from `place`, never retried, for an interaction that will not
+/// run. It finishes as `unsent` when it has no place, or when it could only
+/// start past the limit, and then nothing is sent.
+async fn reply_busy<R: InteractionReplies>(
+    replies: &R,
+    interaction: &Interaction,
+    received: tokio::time::Instant,
+    place: Option<tokio::sync::OwnedSemaphorePermit>,
+    [busy, unsent]: [&'static str; 2],
+) {
+    if place.is_none() || received.elapsed() >= REPLY_START_LIMIT {
+        record_failure(unsent);
+        return;
+    }
+    record_failure(busy);
+    let response = with_failure_reference(ephemeral_response(BUSY_REPLY));
+    if let Err(error) = replies.respond(interaction, response).await {
+        warn!(interaction_id = interaction.id.get().to_string(), %error,
+            "voice busy reply failed; not retried");
     }
 }
 
@@ -15268,6 +15853,7 @@ where
             if let Some(response) = response {
                 let updated = response.kind == InteractionResponseType::UpdateMessage;
                 if let Err(error) = replies.respond(interaction, response).await {
+                    record_failure("voice_delivery");
                     warn!(interaction_id = interaction.id.get().to_string(), %error,
                         "voice ballot response failed; not retried");
                 }
@@ -15309,13 +15895,23 @@ where
                 inventory.as_ref(),
                 &names,
                 move |response| async move {
-                    *writer.lock().unwrap() = Some(response);
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "voice response capture slot only stores Option<InteractionResponse>"
+                    )]
+                    let mut slot = writer.lock().expect("voice response slot");
+                    *slot = Some(response);
                 },
             )
             .await;
-            let response = answered.lock().unwrap().take();
+            #[expect(
+                clippy::expect_used,
+                reason = "voice response capture slot only takes Option<InteractionResponse>"
+            )]
+            let response = answered.lock().expect("voice response slot").take();
             if let Some(response) = response {
                 if let Err(error) = replies.respond(interaction, response).await {
+                    record_failure("voice_delivery");
                     warn!(interaction_id = interaction.id.get().to_string(), %error,
                         "voice name modal response failed; not retried");
                 }
@@ -15331,6 +15927,7 @@ where
         };
         let interaction = resolved.as_ref();
         if let Err(error) = replies.defer(interaction).await {
+            record_failure("voice_delivery");
             warn!(interaction_id = interaction.id.get().to_string(), %error,
                 "voice acknowledgement failed; command not executed");
             return;
@@ -15343,6 +15940,7 @@ where
             &names,
             |response| async move {
                 if let Err(error) = replies.complete(interaction, response).await {
+                    record_failure("voice_delivery");
                     warn!(interaction_id = interaction.id.get().to_string(), %error,
                         "voice response completion failed; not retried");
                 }
@@ -15391,6 +15989,7 @@ where
                 .as_ref()
                 .is_some_and(|data| data.components.is_some());
         if let Err(error) = replies.respond(interaction, response).await {
+            record_failure("voice_delivery");
             warn!(interaction_id = interaction.id.get().to_string(), %error,
                 "voice vote response failed; not retried");
         }
@@ -15423,11 +16022,20 @@ where
             invite_code,
             inventory,
             move |response| async move {
-                *writer.lock().unwrap() = Some(response);
+                #[expect(
+                    clippy::expect_used,
+                    reason = "voice response capture slot only stores Option<InteractionResponse>"
+                )]
+                let mut slot = writer.lock().expect("voice response slot");
+                *slot = Some(response);
             },
         )
         .await;
-        let mut slot = answered.lock().unwrap();
+        #[expect(
+            clippy::expect_used,
+            reason = "voice response capture slot only takes Option<InteractionResponse>"
+        )]
+        let mut slot = answered.lock().expect("voice response slot");
         slot.take()
     }
 }
@@ -15440,6 +16048,12 @@ where
 {
     fn set_event_capture(&self, capture: Capture) {
         let _ = self.runtime.event_capture.set(capture);
+    }
+
+    fn follow_gateway(&self, store: two_bot_cutover::gateway_session::GatewaySessionStore) {
+        if let Some(seeding) = &self.seeding {
+            seeding.follow(store);
+        }
     }
 
     fn set_command_identities(
@@ -15483,7 +16097,13 @@ where
             });
             if let Event::InteractionCreate(created) = event {
                 if let Ok(identities) = self.runtime.command_identities.read() {
-                    if beacon.dispatch(&created.0, &identities, &self.admission) {
+                    if beacon.dispatch(
+                        &created.0,
+                        &identities,
+                        &self.admission,
+                        &self.replies,
+                        received,
+                    ) {
                         return;
                     }
                 }
@@ -15505,7 +16125,8 @@ where
                 return;
             }
             let Ok(permit) = Arc::clone(&self.admission.permits).try_acquire_owned() else {
-                self.admission.record_drop(created.0.id.get());
+                self.admission
+                    .refuse_voice(&self.replies, &created.0, received);
                 return;
             };
             let interaction = created.0.clone();
@@ -15547,7 +16168,8 @@ where
             let names = name_directory_from_cache(cache, &interaction);
             let runtime = Arc::clone(&self.runtime);
             let replies = Arc::clone(&self.replies);
-            tokio::spawn(async move {
+            let flow = two_bot_discord::flow::interaction_meta(&interaction);
+            tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
                 let _permit = permit;
                 Self::respond_named(
                     &runtime,
@@ -15558,7 +16180,7 @@ where
                     names,
                 )
                 .await;
-            });
+            }));
         }
     }
 

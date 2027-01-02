@@ -30,6 +30,8 @@ pub struct HistoryChannel {
 pub enum HistoryError {
     #[error("production capture readiness unavailable")]
     CaptureUnavailable,
+    #[error("PRODUCTION_WORKER_URL must be set to the production Worker origin")]
+    CaptureOrigin,
     #[error("invalid or non-advancing history page or cursor")]
     Invalid,
     #[error("history cursor advanced concurrently; resume from the checkpoint")]

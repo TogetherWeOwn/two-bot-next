@@ -138,6 +138,7 @@ pub(crate) fn sign_post(
     nonce: &str,
     raw: &[u8],
 ) -> String {
+    #[expect(clippy::expect_used, reason = "HMAC-SHA256 accepts keys of any length")]
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts keys of any length");
     mac.update(canonical_post(path, timestamp, nonce, raw).as_bytes());
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
@@ -720,7 +721,7 @@ pub fn auth_failure(log_reason: impl Into<String>) -> ActionError {
 /// (TOG-5510), plus `voice.snapshot`, the keyless gateway-cache read. Adding
 /// a verb here without deciding which side of [`NEEDS_IDEMPOTENCY_KEY`] it
 /// falls on is the mistake that set exists to prevent.
-pub const IMPLEMENTED_ACTIONS: [&str; 23] = [
+pub const IMPLEMENTED_ACTIONS: [&str; 24] = [
     "role.assign",
     "guild.add_member",
     "announcement.post",
@@ -743,10 +744,13 @@ pub const IMPLEMENTED_ACTIONS: [&str; 23] = [
     "voice.snapshot",
     "voice.move_member",
     LEADERBOARD_OPT_OUT_ACTION,
+    LEADERBOARD_HIDES_SYNC_ACTION,
     SUPPORTER_ROLE_SYNC_ACTION,
 ];
 
 pub const LEADERBOARD_OPT_OUT_ACTION: &str = "leaderboard_opt_out";
+/// Keyless: each delivery carries the full list, so a repeat is harmless.
+pub const LEADERBOARD_HIDES_SYNC_ACTION: &str = "leaderboard_hides.sync";
 pub const SUPPORTER_ROLE_SYNC_ACTION: &str = "supporter_role.sync";
 
 /// Actions where a repeat is not harmless, so the caller must send an
@@ -866,11 +870,15 @@ pub struct InternalFlags {
 }
 
 impl InternalFlags {
-    /// The Web Jobs sync-event queue only mirrors external scheduled events.
+    /// Web Jobs only mirrors external scheduled events and leaderboard hides.
     #[must_use]
-    pub fn web_jobs_event_sync() -> Self {
+    pub fn web_jobs() -> Self {
         Self {
-            enabled: HashSet::from(["event.upsert".to_owned(), "event.cancel".to_owned()]),
+            enabled: HashSet::from([
+                "event.upsert".to_owned(),
+                "event.cancel".to_owned(),
+                LEADERBOARD_HIDES_SYNC_ACTION.to_owned(),
+            ]),
             allow_automation_overwrite: false,
             allow_attendance_read: false,
         }
@@ -1077,6 +1085,39 @@ impl LeaderboardOptOutRequest {
                 .get("opted_out")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| invalid("bad_opted_out"))?,
+        })
+    }
+}
+
+/// Every member the website hides from leaderboards, as of one database read.
+#[derive(Debug, Clone)]
+pub struct LeaderboardHidesSyncRequest {
+    pub guild_id: u64,
+    pub as_of_ms: i64,
+    pub member_ids: Vec<String>,
+}
+
+impl LeaderboardHidesSyncRequest {
+    pub fn validate(body: &Map<String, Value>) -> Result<Self, ActionError> {
+        let invalid =
+            |reason| ActionError::new(ErrorCode::Malformed, "Invalid leaderboard hides", reason);
+        let member_ids = body
+            .get("member_ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("bad_member_ids"))?
+            .iter()
+            .map(|id| {
+                id.as_str()
+                    .filter(|id| canonical_snowflake_id(id).is_some())
+                    .map(str::to_owned)
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| invalid("bad_member_ids"))?;
+        Ok(Self {
+            guild_id: canonical_snowflake_id(require_field_str(body, "guild_id")?)
+                .ok_or_else(|| invalid("guild_id"))?,
+            as_of_ms: timestamp_millis(body, "as_of")?,
+            member_ids,
         })
     }
 }
@@ -1922,6 +1963,10 @@ pub fn new_request_id(now_ms: u64, rand: &[u8; 16]) -> String {
         time_part[i] = CROCKFORD[(t % 32) as usize];
         t /= 32;
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "time_part contains only bytes from the ASCII Crockford alphabet"
+    )]
     out.push_str(std::str::from_utf8(&time_part).expect("Crockford alphabet is ASCII"));
     for b in rand {
         out.push(CROCKFORD[(b % 32) as usize] as char);
@@ -3087,7 +3132,7 @@ mod tests {
         for (class, expected) in [
             (SettingClass::Hot, 52),
             (SettingClass::Cold, 18),
-            (SettingClass::EnvOnly, 78),
+            (SettingClass::EnvOnly, 80),
         ] {
             assert_eq!(
                 SETTING_CLASSES.iter().filter(|(_, c)| *c == class).count(),

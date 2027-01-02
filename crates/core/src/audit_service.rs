@@ -126,7 +126,7 @@ enum SendStop {
     Store(AuditStoreError),
 }
 
-/// Per-entry result of one `drain_pending` sweep.
+/// Per-entry result of one [`AuditMirrorService::drain_pending_until`] sweep.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DrainReport {
     /// `(entry_id, outcome)` for every claimed row, in claim order.
@@ -236,6 +236,35 @@ impl<M: AuditMirror> AuditMirrorService<M> {
         )
     }
 
+    /// Route + record a batch of events in one transaction guarded by `guard`.
+    pub async fn record_guarded(
+        &self,
+        events: &[AuditEvent],
+        guard: &crate::privacy::GatewayRecordGuard,
+    ) -> Result<(), AuditStoreError> {
+        let mut rows = Vec::with_capacity(events.len());
+        for event in events {
+            let preview = route_for_sink(
+                event,
+                &self.config.channels,
+                &self.config.configured,
+                self.config.mirror_guild_id.as_deref(),
+                false,
+            );
+            let mirror_channel_id = match preview {
+                SinkRoute::Mirror { mirror_channel_id } => Some(mirror_channel_id),
+                _ => None,
+            };
+            rows.push((event, mirror_channel_id));
+        }
+        let borrowed: Vec<(&AuditEvent, Option<&str>)> = rows
+            .iter()
+            .map(|(event, mirror)| (*event, mirror.as_deref()))
+            .collect();
+        self.store.record_batch_guarded(&borrowed, guard).await?;
+        Ok(())
+    }
+
     /// Read the persistent halt fresh and classify through the core model.
     /// A failed read fails open (`false`) with a `ReadFailed` log entry —
     /// legacy `deliveryHalted()`. Never errors.
@@ -295,12 +324,6 @@ impl<M: AuditMirror> AuditMirrorService<M> {
             DeliveryIntent::Send => self.deliver_send(claim).await,
             DeliveryIntent::Reconcile => self.deliver_reconcile(claim, deadline).await,
         }
-    }
-
-    /// Claim and deliver every row `pending_ids` surfaces (bounded batch);
-    /// per-row store errors are collected, never fatal to the sweep.
-    pub async fn drain_pending(&self) -> Result<DrainReport, AuditStoreError> {
-        self.drain_pending_before(None).await
     }
 
     /// Drain within one caller's remaining sweep budget. Stop claiming rows at
@@ -660,7 +683,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use crate::database_tls::{connect_options, TlsPolicy};
+    use sqlx::postgres::PgPoolOptions;
     use sqlx::PgPool;
 
     use super::*;
@@ -688,7 +712,8 @@ mod tests {
                 ))
             }
         };
-        let options: PgConnectOptions = url.parse()?;
+        let options = connect_options(&url, TlsPolicy::LocalOnly)
+            .map_err(|msg| sqlx::Error::InvalidArgument(msg.to_owned()))?;
         let host = options.get_host();
         assert!(
             host == "agent-testdb"

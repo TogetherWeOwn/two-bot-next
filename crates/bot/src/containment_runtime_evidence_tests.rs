@@ -8,7 +8,7 @@
 //! the refusal surfaces as a snapshot failure or a plan refusal is an
 //! implementation choice; claiming contained-success is not.
 //!
-//! Worker tests are ignored and run only on agent-testdb / the CI service
+//! Worker tests run only on agent-testdb / the CI service
 //! container, like the rest of the containment runtime suite.
 
 use std::collections::HashSet;
@@ -272,7 +272,6 @@ async fn assert_refused_evidence(
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_evidence_missing_executor_role_refuses() {
     assert_refused_evidence(
         "executor role absent from snapshot",
@@ -287,7 +286,6 @@ async fn containment_runtime_evidence_missing_executor_role_refuses() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_evidence_duplicate_conflicting_role_refuses() {
     assert_refused_evidence(
         "duplicate role id, safe then dangerous",
@@ -304,7 +302,6 @@ async fn containment_runtime_evidence_duplicate_conflicting_role_refuses() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_evidence_complete_safe_only_snapshot_is_contained() {
     let db = TestSchema::new().await;
     let mock = discord_evidence(
@@ -336,7 +333,6 @@ async fn containment_runtime_evidence_complete_safe_only_snapshot_is_contained()
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_evidence_complete_managed_role_still_refuses() {
     let db = TestSchema::new().await;
     let mock = discord_evidence(

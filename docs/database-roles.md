@@ -15,8 +15,8 @@ holds no membership path into the migrator group.
 | --- | --- | --- | --- | --- | --- |
 | `two_bot_migrator` | CONNECT, CREATE; no TEMP | Owner (DDL) | Owner | Owner | Owner |
 | `two_bot_runtime` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | Ordinary tables: SELECT, INSERT, UPDATE, DELETE; admission lanes: SELECT, INSERT, UPDATE only | USAGE, SELECT; no UPDATE | No access |
-| `two_web_reader` | CONNECT; no CREATE/TEMP | No access | No access | No access | USAGE; SELECT on eleven reviewed views |
-| `two_bot_migrator_ro` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | SELECT on bot tables, admission lanes and SQLx ledger; no DML | No access | USAGE; no view or function access |
+| `two_web_reader` | CONNECT; no CREATE/TEMP | No access | No access | No access | USAGE; SELECT on the reviewed views |
+| `two_bot_migrator_ro` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | SELECT on ordinary tables, admission lanes and SQLx ledger; no DML, no access to `runtime_only` tables | No access | USAGE; no view or function access |
 
 The owner-grant journal (`voice_owner_grants`) is an ordinary `table`-kind
 entry under this policy: the runtime group holds SELECT, INSERT, UPDATE and
@@ -56,18 +56,44 @@ clear the table; the website reader, read-only migrator and PUBLIC cannot
 access it. These grants do not register a collector, install a heat view or
 change the web contract version.
 
+`member_leaderboard_opt_outs` is a `legacy_view` over the Discord rows of
+`leaderboard_hides` for bot releases before migration 0511. Runtime may select, insert
+and delete through it, and the view itself refuses every read but the older
+`/privacy` statements. It is in `public`, so the website reader has no access. A later
+migration may drop it once no such release can come back.
+
+`retention_alerts` and `retention_purge_checks` are `runtime_only`. The runtime has the
+same rights as on an ordinary table. Migration 0513 grants them itself, so the bot can use both
+tables before the plan is applied again. The read-only migrator group has none, because no
+plan, pending deletion count or staging check reads them, and `removal_id` links a check
+to the server in the purge queue. It still reads that queue and the deletion requests.
+`two-bot repeat-privacy --execute` can read `retention_purge_checks` in the previous database
+when replacing an earlier queued purge, so that command needs its own reviewed read-only login
+rather than `two_bot_migrator_ro` (see
+[Restored databases](onboarding-operator-guide.md#restored-databases)).
+After a change of kind, apply the plan again: it takes the old grant away. `verify` finds
+a grant that reaches the group directly, through PUBLIC, for one column or through a
+membership. It cannot see a grant to a login. `sql/verify_read_only_login.sql` can.
+
 Two other migrator-only tables, `member_erasure_audit` (operator
 accountability) and `invite_campaigns` (go.two.gg redirect store), have
 readers outside the service roles: `two-bot backup` reads
 both through `DUMP_TABLES` (`crates/core/src/backup/dump_file.rs`, via
 `dump.rs`; a runtime-group login cannot read them, so the nightly dump would
-abort), and the go.two.gg `REDIRECT_DB` connector reads `invite_campaigns`
+abort), `two-bot repeat-privacy` reads `member_erasure_audit` in both databases
+(so `two_bot_migrator_ro` alone cannot run it), `rollback-delta compare` reads
+all tables and sequences in `public`, and the go.two.gg `REDIRECT_DB` connector
+reads `invite_campaigns`
 (`wrangler/src/redirect-store.ts`, unbound today with a snapshot fallback).
 Each of those readers needs its own reviewed identity. The reviewed backup
-identity also needs `SELECT` on the SQLx ledger (`_sqlx_migrations`) when it
+identity needs `SELECT` on `music_favorites_id_seq` and `music_playlists_id_seq`
+from v22 and on `rollback_journal_id_seq` from v23. It needs no read access to
+the three tables. It also needs `SELECT` on the SQLx ledger (`_sqlx_migrations`) when it
 exists, because the dump records the applied cutover migrations in the
 manifest (see `docs/backup.md`); no group here gains that grant for backup —
-runtime stays unable to read the ledger. The plan transfers both
+runtime stays unable to read the ledger. A login that also runs the live query of
+`scripts/rollback_readiness_probe.py` needs `SELECT` on `gateway_onboarding_jobs_id_seq` too.
+The backup itself does not need that grant. The plan transfers both
 tables to the migrator and grants the migrator ALL with no runtime or reader
 grant; the verifier requires migrator ownership/privileges and rejects any
 runtime/reader access, including TOAST-storage ownership drift.
@@ -231,8 +257,8 @@ boolean view invoker settings and unsafe future grants. Explicit grants cover th
 reviewed matrix's ordinary bot tables, restricted admission lanes, migration
 ledgers, migrator-only tables, sequences, web views and functions (trigger helpers
 and `web_v1` helpers). The read-only migrator group additionally reads the ordinary tables,
-the admission lanes and the ledger; it reads no migrator-only table, sequence,
-view or function. This includes
+the admission lanes and the ledger; it reads no migrator-only or `runtime_only` table,
+sequence, view or function. This includes
 `gateway_onboarding_jobs` and its sequence: the DML-only gateway must recover and
 write this queue, while the web reader must not access it. A detached SERIAL
 sequence remains required even after `OWNED BY NONE`. New relations/sequences need

@@ -170,7 +170,6 @@ fn patched() -> ScriptedResponse {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn defer_precedes_sql_and_effect_then_edits_original_with_no_mentions() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -234,7 +233,6 @@ async fn defer_precedes_sql_and_effect_then_edits_original_with_no_mentions() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn rejected_or_ambiguous_defer_never_claims_or_mutates() {
     let db = Database::open().await;
     for response in [
@@ -264,7 +262,6 @@ async fn rejected_or_ambiguous_defer_never_claims_or_mutates() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn failed_result_edit_never_repeats_a_completed_effect() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -298,7 +295,6 @@ async fn failed_result_edit_never_repeats_a_completed_effect() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn persistence_failure_edits_safe_reconciliation_reply_and_keeps_lane() {
     let db = Database::open().await;
     sqlx::query("ALTER TABLE moderation_audit ADD CONSTRAINT reject_success CHECK (outcome <> 'slowmode_updated')").execute(db.store.pool()).await.unwrap();
@@ -337,7 +333,6 @@ async fn persistence_failure_edits_safe_reconciliation_reply_and_keeps_lane() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn disabled_command_uses_ephemeral_lifecycle_and_other_slices_are_untouched() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -373,7 +368,6 @@ async fn disabled_command_uses_ephemeral_lifecycle_and_other_slices_are_untouche
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn shared_router_gates_bounds_and_required_reason_refuse_without_http() {
     let db = Database::open().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
@@ -457,7 +451,6 @@ async fn shared_router_gates_bounds_and_required_reason_refuse_without_http() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn purge_and_slowmode_success_audit_and_replay_without_repeating_effects() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -524,7 +517,6 @@ async fn purge_and_slowmode_success_audit_and_replay_without_repeating_effects()
 /// bulk delete of those with a 400, which used to surface as "Discord refused
 /// the channel action". They are deleted one by one instead.
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn purge_of_messages_older_than_fourteen_days_deletes_them_singly() {
     let db = Database::open().await;
     let (old_a, old_b) = (aged_message_id(1), aged_message_id(2));
@@ -558,7 +550,6 @@ async fn purge_of_messages_older_than_fourteen_days_deletes_them_singly() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn repeated_lockdown_keeps_first_seed_and_unlock_restores_exact_masks() {
     let db = Database::open().await;
     let locked_deny = (8192 | two_bot_core::LOCKDOWN_BITS).to_string();
@@ -647,7 +638,6 @@ async fn repeated_lockdown_keeps_first_seed_and_unlock_restores_exact_masks() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn initially_absent_overwrite_is_deleted_only_after_recorded_lockdown() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -694,7 +684,6 @@ async fn initially_absent_overwrite_is_deleted_only_after_recorded_lockdown() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn unlock_preserves_access_restrictions_added_after_lockdown() {
     for existed in [false, true] {
         let db = Database::open().await;
@@ -749,7 +738,6 @@ async fn unlock_preserves_access_restrictions_added_after_lockdown() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn unlock_drift_and_read_failure_refuse_without_mutation_or_recovery_loss() {
     for live in [
         overwrite("0", "1024"),
@@ -805,7 +793,6 @@ async fn unlock_drift_and_read_failure_refuse_without_mutation_or_recovery_loss(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn lockdown_after_an_external_unlock_refreshes_seed_and_fences_old_cleanup() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -869,7 +856,6 @@ async fn lockdown_after_an_external_unlock_refreshes_seed_and_fences_old_cleanup
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn ambiguous_unlock_retains_recovery_and_both_claims_across_all_keys() {
     for failure in [
         ScriptedResponse::status(503),
@@ -993,20 +979,17 @@ async fn assert_unlock_proceeds_after_failed_history_read(history: ScriptedRespo
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn unlock_proceeds_after_purge_history_unavailable() {
     assert_unlock_proceeds_after_failed_history_read(ScriptedResponse::status(503)).await;
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn unlock_proceeds_after_purge_history_rate_limited() {
     assert_unlock_proceeds_after_failed_history_read(ScriptedResponse::rate_limited(0.0, "0"))
         .await;
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn unlock_proceeds_after_purge_history_unreadable() {
     assert_unlock_proceeds_after_failed_history_read(ScriptedResponse::json(
         200,
@@ -1016,7 +999,6 @@ async fn unlock_proceeds_after_purge_history_unreadable() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn unlock_proceeds_after_purge_history_timeout() {
     assert_unlock_proceeds_after_failed_history_read(
         ScriptedResponse::json(200, json!([])).delayed(std::time::Duration::from_millis(5200)),
@@ -1025,7 +1007,6 @@ async fn unlock_proceeds_after_purge_history_timeout() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn purge_delete_failure_still_retains_the_lane() {
     for failure in [
         ScriptedResponse::status(503),
@@ -1069,7 +1050,6 @@ async fn purge_delete_failure_still_retains_the_lane() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn rate_limited_mutation_proves_no_effect_and_frees_the_lane() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -1119,7 +1099,6 @@ async fn rate_limited_mutation_proves_no_effect_and_frees_the_lane() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn rejected_first_lock_retires_only_its_seed_and_finishes_refusal() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -1155,8 +1134,74 @@ async fn rejected_first_lock_retires_only_its_seed_and_finishes_refusal() {
     db.close().await;
 }
 
+/// Staff may retry a `/lockdown` or `/unlock` that stopped at the saved
+/// permissions: nothing was sent to Discord, so the channel must not stay held.
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
+async fn failed_recovery_storage_leaves_the_channel_free_for_the_next_command() {
+    let db = Database::open().await;
+    let sql = |statement: &'static str| sqlx::raw_sql(statement).execute(db.store.pool());
+    let locked = (1u64 << 11 | 1 << 35 | 1 << 36 | 1 << 38).to_string();
+    let mock = MockRest::start(
+        vec![
+            ScriptedResponse::status(204),
+            patched(),
+            overwrite("1024", "0"),
+            overwrite("1024", "0"),
+            ScriptedResponse::status(204),
+            overwrite("1024", &locked),
+            ScriptedResponse::status(204),
+        ],
+        ScriptedResponse::status(500),
+    )
+    .await;
+    let runtime = runtime(&db, &mock);
+    let router = router(true);
+    let run = |id, verb| {
+        let request = interaction(id, verb, options(None), PERMISSIONS);
+        let (runtime, router) = (&runtime, &router);
+        async move { runtime.execute(router, &request).await }
+    };
+    let hide = "ALTER TABLE moderation_lockdowns RENAME TO hidden_lockdowns";
+    let show = "ALTER TABLE hidden_lockdowns RENAME TO moderation_lockdowns";
+
+    sql(hide).await.unwrap();
+    let first = interaction(61, "lockdown", options(None), PERMISSIONS);
+    let unread_lock = runtime.respond(&router, &first).await;
+    sql(show).await.unwrap();
+    sql("ALTER TABLE moderation_lockdowns ADD CONSTRAINT refuse_seed CHECK (false) NOT VALID")
+        .await
+        .unwrap();
+    let unsaved_lock = run(62, "lockdown").await;
+    sql("ALTER TABLE moderation_lockdowns DROP CONSTRAINT refuse_seed")
+        .await
+        .unwrap();
+    assert_eq!(
+        run(63, "lockdown").await.unwrap().unwrap().outcome,
+        "locked_down"
+    );
+    sql(hide).await.unwrap();
+    let unread_unlock = run(64, "unlock").await;
+    sql(show).await.unwrap();
+    assert_eq!(
+        run(65, "unlock").await.unwrap().unwrap().outcome,
+        "unlocked"
+    );
+
+    assert_eq!(unread_lock, Err(ChannelResponseError::Persistence));
+    let requests = mock.requests();
+    let reply: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let text = reply["content"].as_str().unwrap();
+    assert!(text.contains("Nothing was changed; try again"), "{text}");
+    assert!(unsaved_lock.is_err() && unread_unlock.is_err());
+    assert_eq!(db.count("moderation_audit").await, 5);
+    assert_eq!(db.count("moderation_channel_executions").await, 0);
+    assert_eq!(db.count("moderation_lockdowns").await, 0);
+    assert_eq!(requests.len(), 7);
+    mock.shutdown().await;
+    db.close().await;
+}
+
+#[tokio::test]
 async fn audit_failure_retries_only_finalization_not_a_successful_discord_effect() {
     let db = Database::open().await;
     sqlx::raw_sql("CREATE SEQUENCE audit_attempts;
@@ -1193,7 +1238,6 @@ async fn audit_failure_retries_only_finalization_not_a_successful_discord_effect
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn first_seed_and_durable_lane_exist_before_lock_put_is_accepted() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -1236,7 +1280,6 @@ async fn first_seed_and_durable_lane_exist_before_lock_put_is_accepted() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn exhausted_audit_failure_retains_lane_and_cannot_redo_successful_effect() {
     let db = Database::open().await;
     sqlx::query("ALTER TABLE moderation_audit ADD CONSTRAINT deny_audit CHECK (outcome <> 'slowmode_updated')")
@@ -1274,7 +1317,6 @@ async fn exhausted_audit_failure_retains_lane_and_cannot_redo_successful_effect(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn stale_tickets_and_action_only_mismatch_never_admit_runtime_effects() {
     use sha2::{Digest, Sha256};
     let db = Database::open().await;
@@ -1343,7 +1385,6 @@ async fn stale_tickets_and_action_only_mismatch_never_admit_runtime_effects() {
 /// fixed stop reason next to the count actually deleted, and a replay
 /// returns the same reply without repeating any delete.
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn purge_stopped_early_reports_the_reason_in_the_reply_and_the_audit_row() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -1397,7 +1438,6 @@ async fn purge_stopped_early_reports_the_reason_in_the_reply_and_the_audit_row()
 /// Acceptance control: a purge that runs to completion keeps today's reply
 /// text and audit metadata byte for byte, with no stop-reason key.
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service"]
 async fn full_purge_reply_and_audit_metadata_are_byte_identical_to_before() {
     let db = Database::open().await;
     let mock = MockRest::start(

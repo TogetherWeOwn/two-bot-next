@@ -1,0 +1,21 @@
+line	message	runs
+crates/core/tests/backup_schema_roundtrip.rs:2276	eprintln!("SKIP shipped restore drill: TWO_BOT_TEST_BACKUP_BIN is not set");	before 1; before 2; after 1; after 2
+crates/cutover/tests/audit_switch_cli.rs:289	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/audit_switch_cli.rs:298	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/audit_switch_cli.rs:307	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/audit_switch_cli.rs:316	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/audit_switch_cli.rs:325	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/backfill_discovery_refusal.rs:513	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/backfill_discovery_refusal.rs:522	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/game_activity_report_cli.rs:223	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/gate_stuck_report.rs:230	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/gate_stuck_report.rs:239	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/gateway_force_identify_cli.rs:276	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/mee6_read_only_cli.rs:281	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/mee6_read_only_cli.rs:290	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/report_cli.rs:1083	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/report_cli.rs:1093	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/report_cli.rs:1102	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/report_cli.rs:1115	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/report_cli.rs:1124	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2
+crates/cutover/tests/report_cli.rs:1133	eprintln!("skipped: TWO_TEST_DATABASE_URL opt-in required for agent-testdb");	before 1; before 2; after 1; after 2

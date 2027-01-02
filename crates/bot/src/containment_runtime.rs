@@ -37,10 +37,11 @@ use tracing::{debug, error, info, warn};
 use twilight_model::guild::audit_log::AuditLogEventType;
 use two_bot_core::backup::guild_config::STAGING_BOT_APPLICATION_ID;
 use two_bot_core::containment::{
-    plan_quarantine, quarantine_outcome, ContainmentAlert, ContainmentDisposition,
-    ContainmentIncident, ContainmentIncidentState, ContainmentPolicy, ContainmentReason,
-    ContainmentRole, DestructiveAction, DestructiveAuditEvent, QuarantineFailure, QuarantinePlan,
-    QuarantineRefusal, DEFAULT_CONTAINMENT_HEAT_THRESHOLD, DEFAULT_CONTAINMENT_MAX_AGE_MS,
+    plan_quarantine, quarantine_outcome, ClaimedContainmentEvent, ContainmentAlert,
+    ContainmentDisposition, ContainmentIncident, ContainmentIncidentState, ContainmentPolicy,
+    ContainmentReason, ContainmentRole, DestructiveAction, DestructiveAuditEvent,
+    QuarantineFailure, QuarantinePlan, QuarantineRefusal, UnrecordedContainment,
+    UnrecordedObservation, DEFAULT_CONTAINMENT_HEAT_THRESHOLD, DEFAULT_CONTAINMENT_MAX_AGE_MS,
     DEFAULT_CONTAINMENT_WINDOW_MS,
 };
 use two_bot_core::containment_store::{ContainmentStore, EventClaim, IncidentClaim};
@@ -196,6 +197,11 @@ pub trait SettingsSource: Send + Sync + 'static {
 
 /// Live settings reads can refuse an observation before any durable claim.
 pub trait CheckedSettingsSource: Send + Sync + 'static {
+    #[cfg(test)]
+    fn test_now_ms(&self) -> Option<i64> {
+        None
+    }
+
     fn try_current(
         &mut self,
     ) -> impl Future<Output = Result<ContainmentSettings, ContainmentTuningRefusal>> + Send;
@@ -352,8 +358,29 @@ struct ContainmentWorker<S> {
     protected_user_ids: HashSet<String>,
     bot_user_id: String,
     armed: bool,
-    entries: mpsc::Receiver<AuditLogObservation>,
+    entries: mpsc::Receiver<Entry>,
+    unrecorded: UnrecordedContainment,
     shutdown: Arc<crate::raid_runtime::WorkerShutdown>,
+}
+
+/// Stands for an ID that must not appear in a log or an alert.
+const UNRECORDED: &str = "unknown";
+
+/// One queued entry.
+enum Entry {
+    Recorded(AuditLogObservation),
+    /// It names somebody whom the bot must not record.
+    Unrecorded {
+        entry: AuditLogObservation,
+        executor_on_record: bool,
+    },
+}
+
+impl Entry {
+    fn observation(&self) -> &AuditLogObservation {
+        let (Self::Recorded(entry) | Self::Unrecorded { entry, .. }) = self;
+        entry
+    }
 }
 
 impl<S: CheckedSettingsSource> ContainmentWorker<S> {
@@ -413,7 +440,8 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
         }
     }
 
-    async fn handle(&mut self, entry: AuditLogObservation) {
+    async fn handle(&mut self, queued: Entry) {
+        let entry = queued.observation();
         if entry.guild_id != self.guild_id {
             return;
         }
@@ -456,14 +484,27 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             occurred_at_ms: Some(occurred_at_ms),
         };
         let now_ms = processing_now_ms(occurred_at_ms);
+        #[cfg(test)]
+        let now_ms = self.settings.test_now_ms().unwrap_or(now_ms);
+        if let Entry::Unrecorded {
+            executor_on_record, ..
+        } = queued
+        {
+            self.handle_unrecorded(&settings, &policy, event, executor_on_record, now_ms)
+                .await;
+            return;
+        }
+        self.unrecorded.prune(&policy, now_ms);
         let claimed = match self.store.claim_event(&policy, &event, now_ms).await {
             Ok(EventClaim::Claimed {
                 event,
                 disposition,
-                heat,
+                evidence,
+                ..
             }) => {
                 log_disposition(&disposition);
-                (event, heat)
+                self.unrecorded.remember_recorded(&event);
+                (event, evidence)
             }
             Ok(EventClaim::Duplicate(_)) => {
                 // Already claimed: a replay must not recount or re-alert.
@@ -475,8 +516,10 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 return;
             }
         };
-        let (trigger, heat) = claimed;
-        if heat < policy.heat_threshold() {
+        let (trigger, evidence) = claimed;
+        let burst = self.unrecorded.burst(&policy, &trigger, &evidence, now_ms);
+        let heat = burst.heat;
+        if heat < policy.heat_threshold() || self.blocked(&trigger, heat, now_ms) {
             return;
         }
         let incident = match self
@@ -503,8 +546,94 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 return;
             }
         };
+        self.unrecorded.mark_handled(burst);
         self.contain(&settings, &event, &incident, heat, now_ms)
             .await;
+    }
+
+    /// Count, act and alert as usual, but store nothing and name only an executor who
+    /// is on record. Staff can look the entry up in Discord.
+    async fn handle_unrecorded(
+        &mut self,
+        settings: &ContainmentSettings,
+        policy: &ContainmentPolicy,
+        event: DestructiveAuditEvent,
+        executor_on_record: bool,
+        now_ms: i64,
+    ) {
+        let trigger = match self.unrecorded.observe(policy, event, now_ms) {
+            UnrecordedObservation::Observed(trigger) => trigger,
+            UnrecordedObservation::Rejected(disposition) => {
+                log_disposition(&disposition);
+                return;
+            }
+            UnrecordedObservation::Duplicate => {
+                debug!("containment_duplicate");
+                return;
+            }
+        };
+        let Ok(stored) = self.store.evidence(policy, &trigger.event, now_ms).await else {
+            error!("containment_store_failed: evidence not read");
+            return;
+        };
+        let burst = self.unrecorded.burst(policy, &trigger, &stored, now_ms);
+        let heat = burst.heat;
+        let guild_id = trigger.event.guild_id.clone();
+        let Some(executor_id) = trigger.event.executor_id.clone() else {
+            return;
+        };
+        if heat < policy.heat_threshold() || self.blocked(&trigger, heat, now_ms) {
+            return;
+        }
+        match self.store.blocker(&guild_id, &executor_id, now_ms).await {
+            Ok(None) => {}
+            Ok(Some((incident_id, state))) => {
+                error!(
+                    incident_id = %incident_id,
+                    state = ?state,
+                    heat,
+                    threshold = policy.heat_threshold(),
+                    "containment_alert_suppressed"
+                );
+                return;
+            }
+            Err(_) => {
+                error!("containment_store_failed: incident not opened");
+                return;
+            }
+        }
+        let mut incident = ContainmentIncident {
+            id: UNRECORDED.to_owned(),
+            guild_id,
+            executor_id,
+            heat,
+            state: ContainmentIncidentState::Containing,
+            cooldown_until_ms: now_ms.saturating_add(policy.window_ms()),
+        };
+        self.unrecorded.mark_handled(burst);
+        let completion = self.outcome(settings, &incident, heat, now_ms).await;
+        incident.state = completion.outcome;
+        self.unrecorded.record_incident(incident.clone(), now_ms);
+        let executor = trigger.event.executor_id.filter(|_| executor_on_record);
+        incident.executor_id = executor.clone().unwrap_or_else(|| UNRECORDED.to_owned());
+        let named = DestructiveAuditEvent {
+            audit_entry_id: UNRECORDED.to_owned(),
+            executor_id: executor,
+            target_id: None,
+            ..trigger.event
+        };
+        self.alert(settings, &named, &incident, &completion).await;
+    }
+
+    fn blocked(&self, trigger: &ClaimedContainmentEvent, heat: u64, now_ms: i64) -> bool {
+        let executor = trigger.event.executor_id.as_deref().unwrap_or_default();
+        let blocked = self
+            .unrecorded
+            .blocks(&trigger.event.guild_id, executor, now_ms);
+        if blocked {
+            error!(heat, "containment_alert_suppressed");
+        }
+        blocked
     }
 
     /// Plan, execute (armed only) and report one started incident. The state
@@ -523,9 +652,20 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
         heat: u64,
         now_ms: i64,
     ) {
+        let completion = self.outcome(settings, incident, heat, now_ms).await;
+        self.finish(settings, event, incident, completion).await;
+    }
+
+    async fn outcome(
+        &self,
+        settings: &ContainmentSettings,
+        incident: &ContainmentIncident,
+        heat: u64,
+        now_ms: i64,
+    ) -> Completion {
         let dry_run = !self.armed;
         let threshold = settings.heat_threshold;
-        let completion = match self
+        match self
             .plan(&incident.guild_id, &incident.executor_id, dry_run)
             .await
         {
@@ -560,8 +700,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 removed: Vec::new(),
                 now_ms,
             },
-        };
-        self.finish(settings, event, incident, completion).await;
+        }
     }
 
     /// The plan's shutdown interrupt, checked before each Discord step. A
@@ -833,7 +972,7 @@ fn log_disposition(disposition: &ContainmentDisposition) {
 
 /// The pipeline-facing half: queue only, never block.
 pub struct ContainmentRuntime {
-    entries: mpsc::Sender<AuditLogObservation>,
+    entries: mpsc::Sender<Entry>,
     shutdown: Arc<crate::raid_runtime::WorkerShutdown>,
 }
 
@@ -848,12 +987,28 @@ impl ContainmentRuntime {
 
 impl AuditEntryObserver for ContainmentRuntime {
     fn observe_audit_entry(&self, entry: AuditLogObservation) {
+        self.queue(Entry::Recorded(entry));
+    }
+
+    fn observe_unrecorded_audit_entry(&self, entry: AuditLogObservation, executor_on_record: bool) {
+        self.queue(Entry::Unrecorded {
+            entry,
+            executor_on_record,
+        });
+    }
+}
+
+impl ContainmentRuntime {
+    fn queue(&self, entry: Entry) {
         match self.entries.try_send(entry) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(entry)) => warn!(
-                entry_id = entry.entry_id,
-                "containment queue full; entry not claimed"
-            ),
+            Err(mpsc::error::TrySendError::Full(entry)) => {
+                let entry_id = match entry {
+                    Entry::Recorded(entry) => Some(entry.entry_id),
+                    Entry::Unrecorded { .. } => None,
+                };
+                warn!(entry_id, "containment queue full; entry not claimed");
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
@@ -886,6 +1041,7 @@ pub fn start<S: CheckedSettingsSource>(
         bot_user_id: String::new(),
         armed,
         entries: receiver,
+        unrecorded: UnrecordedContainment::default(),
         shutdown: Arc::clone(&shutdown),
     };
     (

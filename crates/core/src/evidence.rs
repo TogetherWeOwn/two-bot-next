@@ -57,7 +57,7 @@ pub const SOAK_LEDGER_RULE_ID: &str = "soak_expected_committed";
 /// derives its fired-packet names from the same spellings via `ruleFor`, so
 /// this list must stay identical to `RULES` in `wrangler/src/alert-rules.ts`;
 /// the table test below and the Worker test both pin every spelling.
-pub const ALERT_RULE_IDS: [&str; 54] = [
+pub const ALERT_RULE_IDS: [&str; 62] = [
     "job_stale",
     "job_consecutive_failures",
     "rest_429_rate",
@@ -112,6 +112,14 @@ pub const ALERT_RULE_IDS: [&str; 54] = [
     "voice_rest_stuck",
     "voice_global_backoff_capped",
     "gateway_drain_skips",
+    "retention_purge_unconfirmed",
+    "retention_purge_overdue",
+    "retention_deletion_overdue",
+    "retention_deletion_missed",
+    "retention_deletion_reviews_unread",
+    "configured_guild_absent",
+    "retention_alert_unrecorded",
+    "retention_unqueued_servers",
 ];
 
 /// Stamped packet filename carrying the producer identity:
@@ -725,9 +733,17 @@ impl<S> ReceiptingStore<S> {
         &self.inner
     }
 
+    fn lock_receipts(&self) -> std::sync::MutexGuard<'_, ReceiptLog> {
+        #[expect(
+            clippy::expect_used,
+            reason = "receipt log critical sections perform only infallible Vec push, take, and bool writes"
+        )]
+        self.receipts.lock().expect("receipts lock")
+    }
+
     /// Take captured receipts plus whether any were dropped at the cap.
     pub fn drain_receipts(&self) -> (Vec<StoreReceipt>, bool) {
-        let mut log = self.receipts.lock().expect("receipts lock");
+        let mut log = self.lock_receipts();
         let overflow = log.overflow;
         log.overflow = false;
         (std::mem::take(&mut log.receipts), overflow)
@@ -744,7 +760,7 @@ impl<S: FunnelStore> FunnelStore for ReceiptingStore<S> {
         let event_type = event.event_type;
         let family = family_of(event_type);
         let outcome = self.inner.record(event);
-        let mut log = self.receipts.lock().expect("receipts lock");
+        let mut log = self.lock_receipts();
         if log.receipts.len() >= MAX_RECEIPTS {
             log.overflow = true;
         } else {

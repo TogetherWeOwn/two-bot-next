@@ -1,0 +1,33 @@
+diff --git a/docs/ci-security.md b/docs/ci-security.md
+index 8b710d5e2..44b4d5e60 100644
+--- a/docs/ci-security.md
++++ b/docs/ci-security.md
+@@ -1,8 +1,8 @@
+ # CI security gates
+ 
+ `ci.yml` has one required check, `Check`, an aggregate over every other job.
+-`Lint` runs rustfmt, clippy, rustdoc, cargo-deny and the `Secret<T>` Debug guard
+-(`scripts/check-secret-debug.py`). `ci.yml` grants `contents: read` at workflow
++`Rust lint and build` runs rustfmt, clippy and rustdoc. `Lint` runs cargo-deny and the
++`Secret<T>` Debug guard (`scripts/check-secret-debug.py`) on every change. `ci.yml` grants `contents: read` at workflow
+ scope and every checkout in it sets `persist-credentials: false`; the deploy
+ workflows default to `permissions: {}` and declare job-specific grants. Other
+ workflows (for example `pr-limits.yml`) carry their own permissions and checkout
+@@ -123,14 +123,14 @@ are preserved until those callers migrate.
+ 
+ ## Public-hosted runner contract
+ 
+-Every `ci.yml` job runs on `ubuntu-latest` unless the repository variable
+-`CI_HEAVY_RUNNER` is `boat` and the run is a first attempt on protected `main`
++Every `ci.yml` job runs on `ubuntu-latest`. The `rust`, `test`, `worker` and `container`
++jobs move to `boat` when the repository variable `CI_HEAVY_RUNNER` is `boat` and the run is a first attempt on protected `main`
+ or a same-repository PR into `main`, started by `Rick7C2`,
+ `togetherweown[bot]` or `two-ops-two-bot-next[bot]` (both the original and the
+ triggering actor). Reruns, forks, other refs and other actors fall back to
+ `ubuntu-latest`. The `worker` job also has a fallback: a same-repository PR
+ (including reruns and any actor) uses `blacksmith-2vcpu-ubuntu-2404` when
+-`CI_BLACKSMITH_2VCPU` has that value. The `lint` and `worker` runner
++`CI_BLACKSMITH_2VCPU` has that value. The `rust` and `worker` runner
+ expressions in [`ci.yml`](../.github/workflows/ci.yml) are the source of truth.
+ A runner limit can delay or refuse a job even when the route is allowed.
+ 

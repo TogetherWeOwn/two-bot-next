@@ -588,7 +588,7 @@ async fn concurrent_write_during_opt_out_never_persists() {
     writer_out.unwrap();
     assert_eq!(
         opt_out_out.unwrap().len(),
-        7,
+        19,
         "racing opt-out reports all purge tables"
     );
 

@@ -22,7 +22,7 @@
 //!   new free-form column fails the suite; the insert helpers bind ids only,
 //!   and a sentinel row-scan pins that binding.
 //!
-//! The non-ignored coverage sweep runs these tests. The database fixtures
+//! The database fixtures
 //! require the disposable agent-testdb service. The nightly broad sweep
 //! skips these tests to avoid a second run.
 #![cfg(feature = "db")]

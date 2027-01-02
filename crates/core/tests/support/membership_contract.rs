@@ -523,6 +523,10 @@ pub fn dispatch_and_rest<S: MembershipStore>(make: &impl Fn() -> S) {
 pub fn observation_boundaries<S: MembershipStore>(make: &impl Fn() -> S) {
     const BEFORE: &str = "2026-09-30T00:00:00.000001Z";
     const BETWEEN: &str = "2026-09-30T00:15:00.000001Z";
+    assert!(
+        make().membership(G, M).is_none(),
+        "no history, no membership"
+    );
     for hint in [BEFORE, REJOIN] {
         for duplicate in [false, true] {
             let s = make();
@@ -582,8 +586,7 @@ pub fn clock() {
     assert_eq!(two_bot_core::format_iso_millis(wall), RESUMED);
 }
 
-/// Single reusable entry point for a future durable store adapter.
-#[allow(dead_code)]
+/// Single reusable entry point for every store.
 pub fn run<S: MembershipStore>(make: impl Fn() -> S) {
     permutations_contract(&make);
     inactivity(&make);

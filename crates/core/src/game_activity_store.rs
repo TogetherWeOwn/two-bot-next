@@ -407,18 +407,7 @@ pub async fn game_analytics_disabled_in(
     Ok(category_off_in(connection, guild_id, AnalyticsCategory::Presence).await?)
 }
 
-/// True when the guild disabled the voice analytics family. Each toggle is
-/// independent per `docs/privacy.md`: with voice off but presence on, play
-/// aggregates still persist while voice-derived `in_voice_ms` must stay 0.
-/// A missing settings row means enabled.
-pub async fn voice_analytics_disabled(
-    pool: &Pool<Postgres>,
-    guild_id: &str,
-) -> Result<bool, GameActivityStoreError> {
-    voice_analytics_disabled_in(&mut *pool.acquire().await?, guild_id).await
-}
-
-/// [`voice_analytics_disabled`] on a borrowed connection: the flush reads the
+/// Voice analytics toggle on a borrowed connection: the flush reads the
 /// toggle inside its serializing transaction.
 pub async fn voice_analytics_disabled_in(
     connection: &mut PgConnection,
@@ -538,9 +527,11 @@ mod tests {
         prefix: &str,
         url: &str,
     ) -> Result<(Pool<Postgres>, String), sqlx::Error> {
-        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+        use crate::database_tls::{connect_options, TlsPolicy};
+        use sqlx::postgres::PgPoolOptions;
 
-        let options: PgConnectOptions = url.parse()?;
+        let options = connect_options(url, TlsPolicy::LocalOnly)
+            .map_err(|msg| sqlx::Error::InvalidArgument(msg.to_owned()))?;
         let host = options.get_host();
         assert!(
             host == "agent-testdb"
