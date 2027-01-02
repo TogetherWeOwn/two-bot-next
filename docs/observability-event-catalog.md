@@ -89,6 +89,8 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `second shutdown signal received; exiting immediately` | `crates/bot/src/shutdown.rs` (`exit_on_second_signal`) | Second signal during drain; process exits at once |
 | `invalid shutdown timeout; using default` | `crates/bot/src/shutdown.rs` (`deadline_from`) | `SHUTDOWN_TIMEOUT_SECONDS` unparsable; default deadline kept |
 | `periodic job failed` | `crates/bot/src/jobs.rs` (`record_completion`) | Completed scheduled-job attempt failed; `job` and `error_class` name the job |
+| `periodic job Discord read failed` | `crates/bot/src/website_jobs.rs` (`Kind::read`) | WARN when a scheduled website job's Discord read fails; `job` names the job and `cause` carries `DiscordError::cause()` |
+| `periodic job read cancelled after waiting for Discord admission` | `crates/discord/src/executor.rs` (`JobLaneWait::drop`, recorded in `ActionExecutor::send_read_by`) | WARN when the supervisor drops a boot-window periodic job read after at least one blocked Discord admission attempt; `cause` carries the first `DiscordError::cause()` recorded during the wait |
 | `TWO_VOICE=1 but no discord token; voice rooms disabled` | `crates/bot/src/gateway.rs` (`connect_voice_runtime`) | Voice gate on but no token; gateway continues voice-off |
 | `TWO_VOICE=1 but no database URL; voice rooms disabled` | `crates/bot/src/gateway.rs` (`connect_voice_runtime`) | Voice gate on but no database; gateway continues voice-off |
 | `voice database unavailable; voice rooms disabled` | `crates/bot/src/gateway.rs` (`connect_voice_runtime`) | Voice store connect failed; gateway continues voice-off |
