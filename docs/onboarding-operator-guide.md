@@ -513,13 +513,19 @@ Before the gateway starts on the restored database:
    everything. If it did, apply them and run it again.
 
    Two `staging-migrate` refusals exit with status `2` and change nothing:
-   - With `--target production`, it refuses any database older than migration `0502`
-     (tested on disposable databases: `0502`, `0504`, `0507`, `0508`, and `0513` pass;
-     `0482` and `0499` are refused). For a pre-`0502` production backup, run the
-     migration path that brings it to `0502` or later on a disposable database first,
-     then verify with `staging-migrate --target production`.
+   - With `--target production --apply`, it refuses with
+     `"production expansion requires the exact protected bundle"` whenever an
+     expansion migration (`483`–`502` cutover or `490` store) is pending unless
+     `--expected-pending` and `--expected-store-pending` match that exact bundle
+     (so partial ranges such as `0499` or `0482` with post-`0502` versions
+     included are refused, while `0502` and later proceed). `--plan` is not
+     refused by this check. For a pre-`0502` production backup, test the exact
+     protected bundle (or staging path) on a disposable database first before
+     running against production.
    - On a new database server, it refuses until the database roles and both migration
-     logins exist. Create them first following [Database roles](database-roles.md).
+     logins (`two_bot_migrator_ro_plan` and `two_bot_migrator_apply`) exist. Create
+     the roles following [Database roles](database-roles.md) and the logins following
+     [Runbook](runbook.md).
 
    After a native PostgreSQL restore, import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
