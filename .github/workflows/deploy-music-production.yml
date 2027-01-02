@@ -378,6 +378,9 @@ jobs:
           if [ "$ACTION" = drain ]; then pool=0; fi
           python3 scripts/music-deploy.py live --env production --sha "$SHA" --pool "$pool" \
             --run "music $ACTION run $GITHUB_RUN_ID"
+          if [ "$ACTION" = production ]; then
+            python3 scripts/music-deploy.py observability --worker two-music-production
+          fi
           {
             echo "### TWO Music $ACTION"
             echo "- \`$TARGET\` serves \`$SHA\` at 100%"
