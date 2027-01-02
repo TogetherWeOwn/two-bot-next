@@ -132,6 +132,23 @@ impl MemStore {
     pub fn activity(&self, guild_id: Snowflake, member_id: Snowflake) -> Option<String> {
         self.lock().activity.get(&(guild_id, member_id)).cloned()
     }
+
+    /// Forget all rows, idempotency keys, activity and bot marks for one `(guild_id, member_id)`.
+    pub fn forget_member(&self, guild_id: Snowflake, member_id: Snowflake) {
+        let mut inner = self.lock();
+        let removed_keys: std::collections::HashSet<String> = inner
+            .rows
+            .iter()
+            .filter(|row| row.guild_id == guild_id && row.member_id == Some(member_id))
+            .map(|row| row.idempotency_key.clone())
+            .collect();
+        inner
+            .rows
+            .retain(|row| !(row.guild_id == guild_id && row.member_id == Some(member_id)));
+        inner.keys.retain(|key| !removed_keys.contains(key));
+        inner.activity.remove(&(guild_id, member_id));
+        inner.bots.remove(&(guild_id, member_id));
+    }
 }
 
 impl FunnelStore for MemStore {

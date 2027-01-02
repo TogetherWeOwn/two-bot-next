@@ -271,6 +271,7 @@ pub(crate) async fn privacy_command(
     executor: &ActionExecutor,
     interaction: &Interaction,
     dismiss: Option<&crate::command_runtime::DismissMemberBeacon>,
+    forget_milestones: Option<&crate::command_runtime::ForgetMemberMilestones>,
 ) {
     let Some(guild) = interaction.guild_id.map(|id| id.get()) else {
         finish(executor, interaction, GUILD_ONLY_REPLY).await;
@@ -311,7 +312,16 @@ pub(crate) async fn privacy_command(
             )
             .await
             {
-                Ok(outcome) => finish(executor, interaction, opt_out_reply(&outcome)).await,
+                Ok(outcome) => {
+                    if let (
+                        OptOutOutcome::OptedOut(_) | OptOutOutcome::AlreadyOptedOut,
+                        Some(forget),
+                    ) = (&outcome, forget_milestones)
+                    {
+                        forget(guild, member_id);
+                    }
+                    finish(executor, interaction, opt_out_reply(&outcome)).await;
+                }
                 Err(err) => {
                     two_bot_core::interaction_scope::record_failure("privacy_store");
                     tracing::warn!(reason = db_class(&err), "privacy opt-out failed");
@@ -321,6 +331,9 @@ pub(crate) async fn privacy_command(
         }
         PrivacyAction::OptIn => match opt_back_in(&db, &guild_id, &member).await {
             Ok(true) => {
+                if let Some(forget) = forget_milestones {
+                    forget(guild, member_id);
+                }
                 finish(
                     executor,
                     interaction,
@@ -566,21 +579,31 @@ mod tests {
             invoker.permissions = Some(twilight_model::guild::Permissions::empty());
             invocation
         };
+        let forgotten = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
         let barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut taps = Vec::new();
         for tap in 0..8 {
             let db = db.clone();
             let executor = executor.clone();
             let barrier = Arc::clone(&barrier);
+            let forgotten = Arc::clone(&forgotten);
             let invocation = interaction(tap, "opt-out");
             taps.push(tokio::spawn(async move {
+                let forget = move |guild, member| {
+                    forgotten.lock().expect("forgotten").push((guild, member));
+                };
                 barrier.wait().await;
-                privacy_command(db.pool(), &executor, &invocation, None).await;
+                privacy_command(db.pool(), &executor, &invocation, None, Some(&forget)).await;
             }));
         }
         for tap in taps {
             tap.await.expect("privacy tap");
         }
+        assert_eq!(
+            *forgotten.lock().expect("forgotten"),
+            vec![(GUILD, MEMBER); 8],
+            "fresh and repeat opt-out both forget cached milestones"
+        );
         {
             let replies = replies.lock().expect("read replies");
             assert_eq!(replies.len(), 8);
@@ -608,8 +631,31 @@ mod tests {
             .await
             .expect("suppressed"));
 
-        privacy_command(db.pool(), &executor, &interaction(8, "opt-in"), None).await;
-        privacy_command(db.pool(), &executor, &interaction(9, "opt-out"), None).await;
+        let forget_log = Arc::clone(&forgotten);
+        let forget = move |guild, member| {
+            forget_log.lock().expect("forgotten").push((guild, member));
+        };
+        privacy_command(
+            db.pool(),
+            &executor,
+            &interaction(8, "opt-in"),
+            None,
+            Some(&forget),
+        )
+        .await;
+        privacy_command(
+            db.pool(),
+            &executor,
+            &interaction(9, "opt-out"),
+            None,
+            Some(&forget),
+        )
+        .await;
+        assert_eq!(
+            forgotten.lock().expect("forgotten").len(),
+            9,
+            "opt-in forgets cached milestones; cooldown opt-out does not"
+        );
         assert!(!is_opted_out(&db, &guild, &member)
             .await
             .expect("re-enabled"));
@@ -646,8 +692,22 @@ mod tests {
                     "off",
                 ),
             ] {
-                privacy_command(db.pool(), &executor, &interaction(tap, action), None).await;
-                privacy_command(db.pool(), &executor, &interaction(tap + 1, "status"), None).await;
+                privacy_command(
+                    db.pool(),
+                    &executor,
+                    &interaction(tap, action),
+                    None,
+                    Some(&forget),
+                )
+                .await;
+                privacy_command(
+                    db.pool(),
+                    &executor,
+                    &interaction(tap + 1, "status"),
+                    None,
+                    Some(&forget),
+                )
+                .await;
                 {
                     let replies = replies.lock().expect("leaderboard replies");
                     assert_eq!(replies[tap as usize], action_reply);
@@ -694,12 +754,24 @@ mod tests {
             .expect("break the leaderboard store");
         let failed_change = "Your Discord leaderboard choice could not be confirmed, so do not assume it changed. Wait a few minutes, then run the command again. If it keeps failing, message a server moderator privately.";
         let failed_read = "Your privacy settings could not be read, so this does not tell you whether you are hidden. Wait a few minutes, then run `/privacy status` again. If it keeps failing, message a server moderator privately.";
+        assert_eq!(
+            forgotten.lock().expect("forgotten").len(),
+            9,
+            "leaderboard hides and status reads never forget analytics milestones"
+        );
         for (action, reply) in [
             ("leaderboard-opt-out", failed_change),
             ("leaderboard-opt-in", failed_change),
             ("status", failed_read),
         ] {
-            privacy_command(db.pool(), &executor, &interaction(tap, action), None).await;
+            privacy_command(
+                db.pool(),
+                &executor,
+                &interaction(tap, action),
+                None,
+                Some(&forget),
+            )
+            .await;
             assert_eq!(replies.lock().expect("failure reply")[tap as usize], reply);
             tap += 1;
         }
