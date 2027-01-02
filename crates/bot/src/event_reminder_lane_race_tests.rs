@@ -178,13 +178,21 @@ async fn refused_reminder(pool: &PgPool, event: &EventReminder) -> NotPosted {
     crate::gateway::ensure_crypto_provider();
     let lane = PgSendAdmission::new(pool.clone(), FIXTURE_BOT).expect("send lane");
     let nowhere = Some("http://127.0.0.1:9".to_owned());
+    let nonce = format!(
+        "r-{:x}",
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos()
+            & u128::from(u64::MAX)
+    );
     ActionExecutor::with_admission(FIXTURE_BOT.to_owned(), nowhere, Arc::new(lane))
         .expect("governed executor")
         .sending_if(|| false)
         .post_event_reminder(
             CHANNEL,
             "text",
-            "nonce",
+            &nonce,
             GUILD,
             &event.event_id,
             &event.starts_at,
