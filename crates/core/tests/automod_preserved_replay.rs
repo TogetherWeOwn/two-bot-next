@@ -133,6 +133,7 @@ async fn pre_count_release_preserves_matched_retry() {
         include_str!("../../cutover/migrations/0221_automod_delivery_claims.sql"),
         include_str!("../../cutover/migrations/0222_automod_counted_claim.sql"),
         include_str!("../../cutover/migrations/0223_automod_preserved_match.sql"),
+        include_str!("../../cutover/migrations/0438_retention_queues.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     }

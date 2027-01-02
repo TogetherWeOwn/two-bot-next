@@ -13,6 +13,8 @@
 
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{
@@ -32,9 +34,27 @@ pub use crate::automod_runtime::{CompletionKind, StoredOutcome};
 /// one statement after the claim, so it usually takes a few milliseconds.
 const VERDICT_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
-#[derive(Debug, Clone)]
+/// Transaction handle returned by a [`RecordGuard`].
+pub type RecordTransaction<'a> =
+    Pin<Box<dyn Future<Output = Result<Transaction<'a, Postgres>, sqlx::Error>> + Send + 'a>>;
+
+/// Holds the shared erasure lock and verifies the gateway session record
+/// before automod writes claims or violations (#3880).
+pub type RecordGuard = Arc<dyn Fn() -> RecordTransaction<'static> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct AutomodStore {
     pool: PgPool,
+    record_guard: Arc<OnceLock<RecordGuard>>,
+}
+
+impl fmt::Debug for AutomodStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutomodStore")
+            .field("pool", &self.pool)
+            .field("guarded", &self.record_guard.get().is_some())
+            .finish()
+    }
 }
 
 /// Opaque claim capability: only the winning insert or takeover can create it.
@@ -186,7 +206,23 @@ type ClaimRow = (
 impl AutomodStore {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            record_guard: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Wire a guard that holds the shared erasure lock and checks the gateway
+    /// session record before claims or violations are written (#3880).
+    pub fn set_record_guard(&self, guard: RecordGuard) {
+        let _ = self.record_guard.set(guard);
+    }
+
+    async fn hold_record(&self) -> Result<Option<Transaction<'static, Postgres>>, sqlx::Error> {
+        match self.record_guard.get() {
+            Some(guard) => guard().await.map(Some),
+            None => Ok(None),
+        }
     }
 
     pub async fn claim(&self, key: &DeliveryKey) -> Result<ClaimResult, sqlx::Error> {
@@ -219,6 +255,7 @@ impl AutomodStore {
         key: &DeliveryKey,
         repeated: bool,
     ) -> Result<Option<ClaimResult>, sqlx::Error> {
+        let guard_tx = self.hold_record().await?;
         // Lock first: a row must never be visible before its owner's lock.
         let lock = rand::random::<i64>();
         let token = owner_token(lock, repeated);
@@ -241,6 +278,7 @@ impl AutomodStore {
         .await?
         .rows_affected()
             == 1;
+        drop(guard_tx);
         if inserted {
             return Ok(Some(ClaimResult::Acquired(DeliveryClaim {
                 key: key.clone(),
@@ -508,10 +546,20 @@ impl AutomodStore {
                 "violation requires a matching enforce claim".into(),
             ));
         }
+        let guard_tx = self.hold_record().await?;
         let mut hold = claim.hold.lock().await;
-        let mut tx = match hold.as_deref_mut() {
-            Some(owner) => owner.begin().await?,
-            None => self.pool.begin().await?,
+        let mut tx = match guard_tx {
+            Some(tx) => tx,
+            None => {
+                let mut tx = match hold.as_deref_mut() {
+                    Some(owner) => owner.begin().await?,
+                    None => self.pool.begin().await?,
+                };
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    .execute(&mut *tx)
+                    .await?;
+                tx
+            }
         };
         let active: Option<Option<i32>> = sqlx::query_scalar(
             "SELECT CASE WHEN counted THEN split_part(claim_token, '/', 2)::int END
@@ -540,6 +588,24 @@ impl AutomodStore {
                 inserted: true,
             });
         }
+        lock_violation_tables(&mut tx).await?;
+        if deleted_since(&mut tx, subject, at_iso).await? {
+            sqlx::query(
+                "DELETE FROM automod_delivery_claims
+                 WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3
+                   AND NOT counted AND NOT mutation_started AND result_json IS NULL
+                   AND NOT released",
+            )
+            .bind(claim.token.expose())
+            .bind(&subject.guild_id)
+            .bind(&subject.message_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Err(sqlx::Error::InvalidArgument(
+                "member data deleted since delivery".into(),
+            ));
+        }
         let violation = count_violation(&mut tx, subject, filter, at_iso).await?;
         sqlx::query(
             "UPDATE automod_delivery_claims SET counted = $4,
@@ -565,11 +631,43 @@ impl AutomodStore {
         filter: AutomodFilter,
         at_iso: &str,
     ) -> Result<ViolationRecord, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = match self.hold_record().await? {
+            Some(tx) => tx,
+            None => {
+                self.pool
+                    .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+                    .await?
+            }
+        };
+        lock_violation_tables(&mut tx).await?;
+        if deleted_since(&mut tx, subject, at_iso).await? {
+            tx.rollback().await?;
+            return Err(sqlx::Error::InvalidArgument(
+                "member data deleted since delivery".into(),
+            ));
+        }
         let violation = count_violation(&mut tx, subject, filter, at_iso).await?;
         tx.commit().await?;
         Ok(violation)
     }
+}
+
+async fn lock_violation_tables(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+    sqlx::query("LOCK TABLE automod_processed_messages, automod_violations IN ROW EXCLUSIVE MODE")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn deleted_since(
+    tx: &mut Transaction<'_, Postgres>,
+    subject: &MessageSubject,
+    at_iso: &str,
+) -> Result<bool, sqlx::Error> {
+    let Some(began_at_ms) = crate::parse_iso_millis(at_iso) else {
+        return Ok(false);
+    };
+    crate::privacy::deleted_since_in(tx, &subject.guild_id, &subject.author_id, began_at_ms).await
 }
 
 async fn count_violation(
