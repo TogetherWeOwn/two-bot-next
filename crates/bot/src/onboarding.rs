@@ -704,6 +704,7 @@ impl OnboardingRuntime {
                 .reply_unconfirmed(
                     interaction,
                     &format!("{banner}\nI couldn't confirm this preview. Please try again. No delivery was attempted."),
+                    None,
                 )
                 .await;
         }
@@ -716,12 +717,14 @@ impl OnboardingRuntime {
                 .reply_unconfirmed(
                     interaction,
                     "Preview — roles not changed. I couldn't confirm this preview. No roles were changed. Please open the menu and try again.",
+                    None,
                 )
                 .await;
         }
         self.reply_unconfirmed(
             interaction,
             "I couldn't confirm this interaction. Your selection may already have been processed, so I won't apply it again. Please open the menu and try again.",
+            None,
         )
         .await
     }
@@ -730,11 +733,14 @@ impl OnboardingRuntime {
     /// not saved and they can choose again. Uses the unconfirmed edit path with
     /// [`two_bot_discord::LanePolicy::Receipt`] so a callback that never landed
     /// returns `Ok(false)` without retrying it, and a held send lane stops
-    /// waiting after the receipt budget.
+    /// waiting after the receipt budget. `dispatched` is marked once an
+    /// admitted attempt is about to leave on the wire so callers never drop an
+    /// in-flight request mid-wire.
     pub async fn cut_off_interaction(
         &self,
         interaction: &Interaction,
         may_have_changed: bool,
+        dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<bool, RuntimeError> {
         if owns_welcome_preview(interaction) {
             let banner = self.preview_banner();
@@ -742,6 +748,7 @@ impl OnboardingRuntime {
                 .reply_unconfirmed(
                     interaction,
                     &format!("{banner}\nI couldn't finish this preview because the connection changed. Please try again. No delivery was attempted."),
+                    Some(dispatched),
                 )
                 .await;
         }
@@ -754,6 +761,7 @@ impl OnboardingRuntime {
                 .reply_unconfirmed(
                     interaction,
                     "Preview — roles not changed. I couldn't finish this preview because the connection changed. No roles were changed. Please open the menu and try again.",
+                    Some(dispatched),
                 )
                 .await;
         }
@@ -762,7 +770,8 @@ impl OnboardingRuntime {
         } else {
             "I couldn't save your choice because the connection changed. Please choose again."
         };
-        self.reply_unconfirmed(interaction, content).await
+        self.reply_unconfirmed(interaction, content, Some(dispatched))
+            .await
     }
 
     pub async fn handle_acknowledged(
@@ -2111,8 +2120,13 @@ impl OnboardingRuntime {
         &self,
         interaction: &Interaction,
         content: &str,
+        dispatched: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<bool, RuntimeError> {
-        self.executor
+        let executor = match dispatched {
+            Some(flag) => self.executor.recording_dispatch(flag),
+            None => self.executor.clone(),
+        };
+        executor
             .edit_unconfirmed_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,

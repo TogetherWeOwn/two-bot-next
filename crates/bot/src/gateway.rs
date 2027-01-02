@@ -3916,28 +3916,44 @@ async fn onboarding_queue(
                             drain_began: &DrainBegan,
                             drain_wake: &tokio::sync::Notify,
                         ) {
-                            let send =
-                                runtime.cut_off_interaction(interaction, may_have_changed);
+                            let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let cancel = async {
+                                let timed_out = tokio::select! {
+                                    biased;
+                                    () = drain_over(drain_began, drain_wake) => false,
+                                    () = tokio::time::sleep(CUT_OFF_REPLY_MAX) => true,
+                                };
+                                // Never drop an admitted request after headers leave the wire, or
+                                // its AdmissionPermit stays unsettled until the 60 s lease expires.
+                                if dispatched.load(Ordering::Acquire) {
+                                    std::future::pending::<()>().await;
+                                }
+                                timed_out
+                            };
+                            let send = runtime.cut_off_interaction(
+                                interaction,
+                                may_have_changed,
+                                Arc::clone(&dispatched),
+                            );
                             let result = tokio::select! {
                                 biased;
-                                () = drain_over(drain_began, drain_wake) => return,
-                                result = tokio::time::timeout(CUT_OFF_REPLY_MAX, send) => result,
+                                timed_out = cancel => {
+                                    if timed_out {
+                                        warn!(
+                                            job_id,
+                                            "timed out before dispatching cut-off reply"
+                                        );
+                                    }
+                                    return;
+                                }
+                                result = send => result,
                             };
-                            match result {
-                                Ok(Ok(_)) => {}
-                                Ok(Err(error)) => {
-                                    warn!(
-                                        job_id,
-                                        ?error,
-                                        "could not tell member their choice was cut off"
-                                    );
-                                }
-                                Err(_) => {
-                                    warn!(
-                                        job_id,
-                                        "timed out telling member their choice was cut off"
-                                    );
-                                }
+                            if let Err(error) = result {
+                                warn!(
+                                    job_id,
+                                    ?error,
+                                    "could not tell member their choice was cut off"
+                                );
                             }
                         }
                         let (_running, earlier) = turn.unzip();
