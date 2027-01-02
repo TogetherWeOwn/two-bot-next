@@ -130,23 +130,7 @@ jobs:
         shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          apt_install() {
-            local status=0
-            for attempt in 1 2 3 4; do
-              rm -rf /var/lib/apt/lists/*
-              if apt-get update -qq && apt-get install -y -qq --no-install-recommends "$@" >/dev/null; then
-                return 0
-              else
-                status=$?
-              fi
-              if [ "$attempt" -eq 4 ]; then
-                return "$status"
-              fi
-              sleep $((attempt * 5))
-            done
-          }
-          apt_install python3 cmake
-          rm -rf /var/lib/apt/lists/*
+          bash scripts/ci/apt_install.sh python3 cmake
 
       # A test that starts to read a file on the list fails here, before a later pull request that
       # changes only that file skips it.
@@ -276,23 +260,7 @@ jobs:
           # On hosted/overflow runners the job container's root does not own the
           # runner-owned checkout, so Git refuses it as dubious ownership.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          apt_install() {
-            local status=0
-            for attempt in 1 2 3 4; do
-              rm -rf /var/lib/apt/lists/*
-              if apt-get update -qq && apt-get install -y -qq --no-install-recommends "$@" >/dev/null; then
-                return 0
-              else
-                status=$?
-              fi
-              if [ "$attempt" -eq 4 ]; then
-                return "$status"
-              fi
-              sleep $((attempt * 5))
-            done
-          }
-          apt_install python3 python3-pip postgresql-client socat cmake
-          rm -rf /var/lib/apt/lists/*
+          bash scripts/ci/apt_install.sh python3 python3-pip postgresql-client socat cmake
           set -e
           # /etc/hosts is mounted in the job container; sed -i cannot rename over it.
           hosts_tmp="${RUNNER_TEMP:?RUNNER_TEMP must be set}/hosts"
