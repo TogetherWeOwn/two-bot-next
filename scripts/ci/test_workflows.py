@@ -393,6 +393,8 @@ if name == "python3" and args[0] != "scripts/music-deploy.py":
     os.execv(sys.executable, [sys.executable, *args])
 elif name == "python3":
     world["checks"].append(args[1:])
+    if args[1] == "qualify":
+        world["app_tokens"] = os.environ.get("STAGING_APP_TOKENS", "").split(",")
 elif name == "openssl":
     print("ab" * 32)
 elif name == "npx":
@@ -467,6 +469,7 @@ path.write_text(json.dumps(world))
                 self.assertEqual(run.returncode, 0 if passed else 1, run.stdout + run.stderr)
                 ran = json.loads(state.read_text())
                 self.assertEqual(ran["checks"][0], ["qualify", "--production-holds", "1" if soak else "0"])
+                self.assertEqual(ran["app_tokens"], ["S2", "S3"] if soak else ["S1", "S2", "S3", "Reserved01"])
                 if world.get("in_voice"):
                     self.assertEqual((ran["uploads"], (temp / "output").exists()), ([], False), "nothing is armed, so nothing needs disarming")
                     continue
@@ -625,7 +628,7 @@ path.write_text(json.dumps(world))
         starts = (
             ("deploy-music-staging.yml", "qualify", 3, qualify, "S2,S3"),
             ("deploy-music-staging.yml", "qualify", 3,
-             qualify | {"MUSIC_BOT_TOKEN_1": "S1", "SATURATION_CHANNELS": ",".join(digit * 18 for digit in "567")}, "S1,S2,S3"),
+             qualify | {"MUSIC_BOT_TOKEN_1": "S1", "POOL3_RESERVED01_TOKEN": "R1", "SATURATION_CHANNELS": ",".join(digit * 18 for digit in "567")}, "S1,S2,S3,R1"),
             ("music-staging-b3-probe.yml", "probe", 3,
              {"PLAYER_TOKEN": "S2", "LISTENER_TOKEN": "S3", "ADMIN_TOKEN": "R1", "REVISION": "candidate"}, "S2,S3,R1"),
             # The run cannot read the tokens already stored on staging, so it has none to compare.
