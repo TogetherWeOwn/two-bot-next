@@ -1539,13 +1539,22 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     const fetchSignal = AbortSignal.timeout(METRICS_FETCH_TIMEOUT_MS);
     const unavailable = (status: 502 | 504, reason: string, upstreamStatus?: number) =>
       opsUnavailable(new URL(containerUrl).pathname, unavailableBody, requestId, status, reason, upstreamStatus);
+    const forwardedHeaders = new Headers(headers);
+    forwardedHeaders.set(REQUEST_ID_HEADER, requestId);
     let upstream: Response;
     try {
       upstream = headers
-        ? await deadlineFetch(this.containerFetch(new Request(containerUrl, { headers, signal: fetchSignal })), fetchSignal)
-        : await deadlineFetch(this.containerFetch(containerUrl, {
-          signal: fetchSignal,
-        }), fetchSignal);
+        ? await deadlineFetch(
+          this.containerFetch(new Request(containerUrl, { headers: forwardedHeaders, signal: fetchSignal })),
+          fetchSignal,
+        )
+        : await deadlineFetch(
+          this.containerFetch(containerUrl, {
+            headers: { [REQUEST_ID_HEADER]: requestId },
+            signal: fetchSignal,
+          }),
+          fetchSignal,
+        );
     } catch {
       return unavailable(504, fetchSignal.aborted ? "timeout" : "fetch_failed");
     }

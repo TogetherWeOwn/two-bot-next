@@ -583,6 +583,46 @@ test("GuildMusic returns the initial fallback outcome when playback status fails
   assert.deepEqual(lookups, []);
 });
 
+test("GuildMusic appends Ref: when lyrics provider fails, and leaves no-lyrics plain", { timeout: 5_000 }, async (t) => {
+  const track = "01234567-abcd-0000-0000-000000000001";
+  const playback = () => Response.json({ current: track, position_ms: 0 });
+  const providerReplies = [
+    new Response(null, { status: 503 }),
+    new Response(null, { status: 503 }),
+    Response.json({ error: "lyrics_not_found" }, { status: 404 }),
+  ];
+  const edits: unknown[] = [];
+  t.mock.method(console, "warn", () => {});
+  const { music, pending } = guild(t, status(500), {
+    TWO_MUSIC_LYRICS_ENABLED: "1", MUSIC_BOT_APP_1: APP, NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only",
+    MUSIC_BOT: { getByName: () => ({ command: playback, lyricPosition: playback }) } as unknown as MusicEnv["MUSIC_BOT"],
+    DISCORD_FOLLOWUPS: new DiscordFollowups({} as ExecutionContext, {}),
+  });
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init: RequestInit) => {
+    if (String(input) === `https://nntune.com/v1/tracks/${track}/lyrics`) {
+      return providerReplies.shift()!;
+    }
+    assert.equal(String(input), `https://discord.com/api/v10/webhooks/${APP}/${TOKEN}/messages/@original`);
+    assert.equal(init.method, "PATCH");
+    edits.push(JSON.parse(String(init.body)));
+    return new Response(null, { status: 204 });
+  });
+  await music.lease(GUILD, CHANNEL);
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
+  await music.cardSettled(1, 1, MARKER, MESSAGE);
+  await music.lyricView({ ...PRESS, id: "700000000000000011", customId: LYRICS_ID }, TOKEN, REQUEST_ID);
+  await Promise.all(pending);
+  await music.lyricView({ ...PRESS, id: "700000000000000012", customId: SYNCED_ID }, TOKEN, REQUEST_ID);
+  await Promise.all(pending);
+  await music.lyricView({ ...PRESS, id: "700000000000000013", customId: LYRICS_ID }, TOKEN, REQUEST_ID);
+  await Promise.all(pending);
+  assert.deepEqual(edits.map((body: any) => texts(body.components)), [
+    ["-# Lyrics:", `Lyrics unavailable right now\n-# Ref: ${REQUEST_ID}`],
+    ["-# Synced lyrics", `Lyrics unavailable right now\n-# Ref: ${REQUEST_ID}`],
+    ["-# Lyrics:", "No lyrics for this song"],
+  ]);
+});
+
 test("a live lyrics takedown replaces the synced panel and ends the view", { timeout: 5_000 }, async (t) => {
   const start = Date.now();
   let now = start;
