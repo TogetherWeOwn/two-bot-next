@@ -65,7 +65,7 @@ pub fn read_bytes_capped(path: impl AsRef<Path>) -> Result<Vec<u8>, IntakeReadEr
 fn read_bytes_within(path: &Path, cap: usize) -> Result<Vec<u8>, IntakeReadError> {
     let file = std::fs::File::open(path).map_err(IntakeReadError::Unreadable)?;
     let mut bytes = Vec::new();
-    file.take(cap as u64 + 1)
+    file.take((cap as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(IntakeReadError::Unreadable)?;
     if bytes.len() > cap {
@@ -100,6 +100,19 @@ mod tests {
             .unwrap_or_else(std::env::temp_dir);
         let _ = std::fs::create_dir_all(&base);
         base.join(format!("intake-cap-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn caller_cap_accepts_the_boundary_and_the_largest_limit() {
+        let path = scratch("caller-cap");
+        std::fs::write(&path, "four").unwrap();
+        assert_eq!(read_string_within(&path, usize::MAX).unwrap(), "four");
+        assert_eq!(read_string_within(&path, 4).unwrap(), "four");
+        assert!(matches!(
+            read_string_within(&path, 3),
+            Err(IntakeReadError::OverCap)
+        ));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

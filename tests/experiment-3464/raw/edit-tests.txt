@@ -1,0 +1,168 @@
+The tests of message edits, polls and field order, on two versions of the code.
+Both have the test files of 3d8f03390. "3c791a6ce" also has event_identity.rs as it is in 3c791a6ce. No other code differs.
+Run on a Boat cloud machine, in a network of its own with a throwaway PostgreSQL 18.7. All events and IDs are made up.
+
+## 3c791a6ce
+
+$ cargo test -p two-bot --bin two-bot edit_tests -- --test-threads 1
+FAILED an_edit_with_its_fields_in_another_order_is_the_same_edit
+         assertion `left == right` failed: Lifecycle
+         left: [1, 2, 3, 4]
+         right: [1, 1, 1, 1]
+ok     different_edits_are_all_kept
+FAILED text_of_an_edit_changes_neither_its_key_nor_its_rows
+         assertion `left == right` failed: Lifecycle rows
+         left: [1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+         right: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+FAILED two_connections_store_each_edit_once
+         assertion `left == right` failed: Lifecycle
+         left: 20
+         right: 10
+FAILED updates_without_an_edit_time_are_all_kept
+         assertion `left == right` failed: Lifecycle
+         left: [1, 2, 3, 3]
+         right: [1, 2, 3, 4]
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 1137 filtered out
+
+$ cargo test -p two-bot-cutover --test it guild_dispatch_capture -- --test-threads 1
+ok     a_late_typing_copy_and_its_retry_add_nothing
+ok     a_repeat_does_not_bring_erased_typing_back
+ok     a_repeated_typing_second_adds_nothing
+ok     a_restarted_bot_adds_an_older_typing_second
+ok     analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor
+ok     automod_actions_without_a_message_id_are_all_kept
+ok     automod_text_is_not_part_of_the_stored_identity
+ok     different_automod_actions_are_all_kept
+ok     events_that_cannot_be_told_apart_are_all_kept
+ok     every_typing_second_counts_in_any_order
+FAILED field_order_is_not_part_of_the_stored_identity
+         assertion `left == right` failed: AUTO_MODERATION_ACTION_EXECUTION
+         left: [1, 2, 3, 4]
+         right: [1, 1, 1, 1]
+ok     guild_dispatches_follow_checkpoint_and_privacy
+ok     malformed_frames_project_nothing_for_every_supported_dispatch
+ok     overlapping_connections_never_lose_a_typing_second
+FAILED poll_text_is_not_part_of_the_stored_identity
+         assertion `left == right` failed
+         left: [1, 2, 3]
+         right: [1, 1, 2]
+ok     the_rollback_report_sees_a_new_typing_row
+ok     the_same_event_long_after_counts_again
+ok     two_connections_store_each_event_once
+ok     typing_adds_to_a_row_that_is_already_there
+ok     typing_counts_apart_for_each_day_member_and_channel
+ok     typing_from_a_failed_commit_counts_on_the_retry
+ok     typing_is_forgotten_when_something_is_stored_after_five_minutes
+test result: FAILED. 20 passed; 2 failed; 0 ignored; 0 measured; 174 filtered out
+
+$ cargo test -p two-bot --bin two-bot gateway_tests::redelivery -- --include-ignored --test-threads 1
+ok     real_repeats_in_one_burst_all_count
+ok     redelivery_under_a_new_sequence_leaves_what_one_delivery_leaves
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1140 filtered out
+
+## 3d8f03390
+
+$ cargo test -p two-bot --bin two-bot edit_tests -- --test-threads 1
+ok     an_edit_with_its_fields_in_another_order_is_the_same_edit
+ok     different_edits_are_all_kept
+ok     text_of_an_edit_changes_neither_its_key_nor_its_rows
+ok     two_connections_store_each_edit_once
+ok     updates_without_an_edit_time_are_all_kept
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1137 filtered out
+
+$ cargo test -p two-bot-cutover --test it guild_dispatch_capture -- --test-threads 1
+ok     a_late_typing_copy_and_its_retry_add_nothing
+ok     a_repeat_does_not_bring_erased_typing_back
+ok     a_repeated_typing_second_adds_nothing
+ok     a_restarted_bot_adds_an_older_typing_second
+ok     analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor
+ok     automod_actions_without_a_message_id_are_all_kept
+ok     automod_text_is_not_part_of_the_stored_identity
+ok     different_automod_actions_are_all_kept
+ok     events_that_cannot_be_told_apart_are_all_kept
+ok     every_typing_second_counts_in_any_order
+ok     field_order_is_not_part_of_the_stored_identity
+ok     guild_dispatches_follow_checkpoint_and_privacy
+ok     malformed_frames_project_nothing_for_every_supported_dispatch
+ok     overlapping_connections_never_lose_a_typing_second
+ok     poll_text_is_not_part_of_the_stored_identity
+ok     the_rollback_report_sees_a_new_typing_row
+ok     the_same_event_long_after_counts_again
+ok     two_connections_store_each_event_once
+ok     typing_adds_to_a_row_that_is_already_there
+ok     typing_counts_apart_for_each_day_member_and_channel
+ok     typing_from_a_failed_commit_counts_on_the_retry
+ok     typing_is_forgotten_when_something_is_stored_after_five_minutes
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 174 filtered out
+
+$ cargo test -p two-bot --bin two-bot gateway_tests::redelivery -- --include-ignored --test-threads 1
+ok     real_repeats_in_one_burst_all_count
+ok     redelivery_under_a_new_sequence_leaves_what_one_delivery_leaves
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1140 filtered out
+
+## What is stored for an edit
+
+Printed by a test that is not in the pull request. It calls the two captures that store edits, gateway_lifecycle_capture and channel_activity.
+Each line was the same for both.
+
+The end of dedup_key, for the same delivery with one change, each into an empty table. In an update without an edit time it ends after the sequence.
+
+                                                      3c791a6ce           3d8f03390
+the edit                                              b9592c747b415ec7    cab8ecb0c575efb8
+other text in /content                                b9592c747b415ec7    cab8ecb0c575efb8
+other text in /referenced_message/content             30f432a4afacb186    cab8ecb0c575efb8
+other text in /message_snapshots/0/message/content    a0b3a273fe4bd541    cab8ecb0c575efb8
+other text in /embeds/0/title                         e4813f62cda5e03b    cab8ecb0c575efb8
+other text in /embeds/0/description                   b27f474a4facf54e    cab8ecb0c575efb8
+other text in /attachments/0/filename                 a6937a38220acc4b    cab8ecb0c575efb8
+other text in /attachments/0/description              de2f1f5ba6412057    cab8ecb0c575efb8
+other text in /poll/question/text                     204f485d5ce6bae2    cab8ecb0c575efb8
+other text in /poll/answers/0/poll_media/text         e3f0d64497fdb0fc    cab8ecb0c575efb8
+other text in /components/0/components/0/label        f6e72e12d79c9aa1    cab8ecb0c575efb8
+the edit with its fields reversed                     044e58633d846534    cab8ecb0c575efb8
+edit time 1 microsecond later                         32d2288a74f333fc    fa0655eba66c1ca9
+same time, pinned                                     da882b098c20ea7f    f5fef02178173a03
+same time, flags 4                                    5e7ee39a0bdac21d    326aff6950fa0136
+same time, no embeds                                  5f7d1323ccf38c7e    b8f4222165707c4a
+edit time null                                        d937856fa0fd9305    none
+no edit time, pinned, flags or content                051f6a3eee3edc1f    none
+
+A whole key: activity:dispatch:100000000000000001:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed:0:16362edfe3b0c442:cab8ecb0c575efb8
+
+Rows after each of four updates under successive sequences: the edit twice, then the changed one twice.
+
+the edit                                              [1, 1, 1, 1]        [1, 1, 1, 1]
+other text in /content                                [1, 1, 1, 1]        [1, 1, 1, 1]
+other text in /referenced_message/content             [1, 1, 2, 2]        [1, 1, 1, 1]
+other text in /message_snapshots/0/message/content    [1, 1, 2, 2]        [1, 1, 1, 1]
+other text in /embeds/0/title                         [1, 1, 2, 2]        [1, 1, 1, 1]
+other text in /embeds/0/description                   [1, 1, 2, 2]        [1, 1, 1, 1]
+other text in /attachments/0/filename                 [1, 1, 2, 2]        [1, 1, 1, 1]
+other text in /attachments/0/description              [1, 1, 2, 2]        [1, 1, 1, 1]
+other text in /poll/question/text                     [1, 1, 2, 2]        [1, 1, 1, 1]
+other text in /poll/answers/0/poll_media/text         [1, 1, 2, 2]        [1, 1, 1, 1]
+other text in /components/0/components/0/label        [1, 1, 2, 2]        [1, 1, 1, 1]
+the edit with its fields reversed                     [1, 1, 2, 2]        [1, 1, 1, 1]
+edit time 1 microsecond later                         [1, 1, 2, 2]        [1, 1, 2, 2]
+same time, pinned                                     [1, 1, 2, 2]        [1, 1, 2, 2]
+same time, flags 4                                    [1, 1, 2, 2]        [1, 1, 2, 2]
+same time, no embeds                                  [1, 1, 2, 2]        [1, 1, 2, 2]
+edit time null                                        [1, 1, 2, 2]        [1, 1, 2, 3]
+no edit time, pinned, flags or content                [1, 1, 2, 2]        [1, 1, 2, 3]
+
+Rows at the end.
+
+no edit time, the same delivery twice                             1         1
+10 edits to two connections at once, same text                    10        10
+10 edits to two connections at once, other quoted text            20        10
+10 edits to two connections at once, same text, no edit time      1         20
+
+## What is stored for an AutoMod action, a rule change and a poll
+
+Rows after each of four events under successive sequences: the event, the changed one, the event, the changed one.
+
+AutoMod action, fields reversed                       [1, 2, 3, 4]        [1, 1, 1, 1]
+AutoMod action, other text                            [1, 1, 1, 1]        [1, 1, 1, 1]
+AutoMod rule change, fields reversed                  [1, 2, 3, 4]        [1, 1, 1, 1]
+new poll, other text                                  [1, 2, 3, 4]        [1, 1, 1, 1]
+new poll, fields reversed                             [1, 2, 3, 4]        [1, 1, 1, 1]

@@ -30,6 +30,7 @@ mod handoff;
 mod held_slot;
 mod late_choice;
 mod lost_session;
+mod redelivery;
 mod restart;
 mod round_trips;
 mod rush;
