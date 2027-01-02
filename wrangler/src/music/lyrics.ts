@@ -133,15 +133,16 @@ function clip(text: string, limit: number): string {
 
 export type Shown = { parts: string[]; seek: boolean };
 
-export function lyricText(lyrics: Lyrics, limit: number): string {
-  if (lyrics.kind !== "found") return lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE;
+export function lyricText(lyrics: Lyrics, limit: number, unavailable = LYRICS_UNAVAILABLE): string {
+  if (lyrics.kind !== "found") return lyrics.kind === "none" ? NO_LYRICS : unavailable;
   return clip(lyrics.plain || lyrics.lines.map((cue) => cue.text).join("\n"), limit);
 }
 
 export async function showLyrics(
   initial: PlaybackPosition | null, load: (track: string) => Promise<DisplayLyrics>, edit: (shown: Shown, initial: boolean) => Promise<boolean>, limit: number,
+  unavailable = LYRICS_UNAVAILABLE,
 ): Promise<void> {
-  const text = initial ? lyricText((await load(initial.track)).lyrics, limit) : NO_LYRICS;
+  const text = initial ? lyricText((await load(initial.track)).lyrics, limit, unavailable) : NO_LYRICS;
   await edit({ parts: ["-# Lyrics:", text], seek: true }, true);
 }
 
@@ -181,9 +182,9 @@ function clock(ms: number): string {
   return seconds >= 3_600 ? `${Math.floor(seconds / 3_600)}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}` : `${Math.floor(seconds / 60)}:${pad(seconds % 60)}`;
 }
 
-export function syncedView(lyrics: Lyrics, positionMs: number, durationMs: number | null, limit: number): Shown {
-  if (lyrics.kind !== "found") return { parts: [SYNCED, lyricText(lyrics, limit)], seek: false };
-  if (!lyrics.lines.length) return { parts: ["-# Lyrics:", lyricText(lyrics, limit)], seek: true };
+export function syncedView(lyrics: Lyrics, positionMs: number, durationMs: number | null, limit: number, unavailable = LYRICS_UNAVAILABLE): Shown {
+  if (lyrics.kind !== "found") return { parts: [SYNCED, lyricText(lyrics, limit, unavailable)], seek: false };
+  if (!lyrics.lines.length) return { parts: ["-# Lyrics:", lyricText(lyrics, limit, unavailable)], seek: true };
   const next = lyrics.lines.findIndex((cue) => cue.tMs > positionMs);
   const now = (next === -1 ? lyrics.lines.length : next) - 1;
   const at = (index: number, prefix = "") => lyrics.lines[index] ? prefix + clip(lyrics.lines[index]!.text, LINE_UNITS) : "";
@@ -208,7 +209,7 @@ export async function readPosition(response: Response): Promise<PlaybackPosition
 
 export async function followLyrics(
   initial: PlaybackPosition | null, load: (track: string) => Promise<DisplayLyrics>, read: () => Promise<PlaybackPosition | null>,
-  edit: (shown: Shown, initial: boolean) => Promise<boolean>, until: number, limit: number, wait = delay,
+  edit: (shown: Shown, initial: boolean) => Promise<boolean>, until: number, limit: number, wait = delay, unavailable = LYRICS_UNAVAILABLE,
 ): Promise<void> {
   if (!initial) return void await edit({ parts: [SYNCED, NO_LYRICS], seek: false }, true);
   let display = await load(initial.track);
@@ -222,7 +223,7 @@ export async function followLyrics(
     }
     if (Date.now() >= until) return;
     const live = current?.track === initial.track ? current : undefined;
-    const view = live ? syncedView(display.lyrics, live.positionMs, live.durationMs ?? initial.durationMs, limit) : { parts: [SYNCED, MOVED_ON], seek: false };
+    const view = live ? syncedView(display.lyrics, live.positionMs, live.durationMs ?? initial.durationMs, limit, unavailable) : { parts: [SYNCED, MOVED_ON], seek: false };
     const changed = view.parts[0] !== shown || (view.parts.length > 1 && Date.now() - editedAt >= CLOCK_EDIT_MS && view.parts[1] !== lastBar);
     if (changed && !await edit(view, shown === undefined)) return;
     if (!live || display.lyrics.kind !== "found" || !display.lyrics.lines.length) return;
