@@ -719,24 +719,68 @@ async fn onboarding_queue_welcome_waits_when_any_of_its_requests_meets_a_busy_la
 
 #[tokio::test]
 async fn onboarding_queue_wait_for_a_lane_that_never_frees_is_bounded() {
+    struct ResumeClock;
+    impl Drop for ResumeClock {
+        fn drop(&mut self) {
+            tokio::time::resume();
+        }
+    }
+
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(90), async {
         bench.world().here.insert(MEMBER, JOINED_AT);
-        let began = std::time::Instant::now();
-        let wait_from = |request| {
-            let (runtime, _) = shared_lane(&bench, request..usize::MAX);
-            async move { runtime.handle(welcome(MEMBER), RECEIPT_AT).await }
+        let (message_runtime, message_lane) = lane_with(
+            &bench,
+            (WELCOME_REQUESTS - 1)..usize::MAX,
+            WELCOME_REQUESTS - 1,
+        );
+        let message_task =
+            tokio::spawn(async move { message_runtime.handle(welcome(MEMBER), RECEIPT_AT).await });
+        message_lane.reached.notified().await;
+
+        // Start the read task after message setup completes so MemberAccess::load_by's
+        // outer timeout starts right before the paused wait window.
+        let (read_runtime, read_lane) = lane_with(&bench, 0..usize::MAX, 0);
+        let read_task =
+            tokio::spawn(async move { read_runtime.handle(welcome(MEMBER), RECEIPT_AT).await });
+        read_lane.reached.notified().await;
+
+        // Both tasks are now paused on their first send-lane refusal and make no
+        // further HTTP or database calls while blocked (PromptGuard drops asynchronously).
+        tokio::time::pause();
+        let resume_clock = ResumeClock;
+        let began = tokio::time::Instant::now();
+        read_lane.resume.notify_one();
+        message_lane.resume.notify_one();
+        let read_wait = async {
+            let outcome = read_task.await.expect("read task must not panic");
+            (outcome, began.elapsed())
         };
-        let (read, message) = tokio::join!(wait_from(0), wait_from(WELCOME_REQUESTS - 1));
+        let message_wait = async {
+            let outcome = message_task.await.expect("message task must not panic");
+            (outcome, began.elapsed())
+        };
+        let ((read, read_elapsed), (message, message_elapsed)) =
+            tokio::join!(read_wait, message_wait);
+        drop(resume_clock);
+
         assert!(
             read.is_err() && message.is_err(),
             "the job stays queued for the next start"
         );
         let lease = Duration::from_millis(IN_FLIGHT_LEASE_MS.unsigned_abs());
-        assert!(began.elapsed() > lease, "a held lane is free by then");
+        let pace = Duration::from_millis(two_bot_discord::PACE_INTERVAL_MS);
         assert!(
-            began.elapsed() < Duration::from_secs(65),
-            "a read waits no longer than a message"
+            read_elapsed > lease && message_elapsed > lease,
+            "a held lane is free by then (read={read_elapsed:?}, message={message_elapsed:?})"
+        );
+        assert!(
+            read_elapsed < Duration::from_secs(65) && message_elapsed < Duration::from_secs(65),
+            "a wait ends near the lease expiry (read={read_elapsed:?}, message={message_elapsed:?})"
+        );
+        assert!(
+            read_elapsed <= message_elapsed + pace,
+            "a read waits no longer than a message (read={read_elapsed:?}, message={message_elapsed:?})"
         );
         assert!(bench.welcomed().is_empty());
         assert!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty());
