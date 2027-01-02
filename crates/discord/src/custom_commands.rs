@@ -3,12 +3,13 @@
 //! No gateway listener here: the runtime injects this service into its dispatch.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 
 use sqlx::PgPool;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 use twilight_model::{
     application::interaction::{
         application_command::{CommandData, CommandOptionValue},
@@ -41,6 +42,7 @@ use two_bot_core::{
 use crate::{
     automation_admission::{ActorCooldowns, COOLDOWN},
     custom_command_prefix_render::{render_prefix_response, PrefixRenderRefusal},
+    executor::BLOCKED_RETRY_SLEEP_MS,
     interactions::{
         publish_commands, refusal_response, route_interaction, text_response, RoutedInteraction,
     },
@@ -90,6 +92,24 @@ impl InteractionHandler for Registration {
     }
 }
 
+/// The last lookup of a member that a stored attempt refused. The refusal also counts
+/// for messages that arrived before it was decided and before the cooldown ended.
+#[derive(Clone, Copy)]
+struct Refusal {
+    /// The message of the stored attempt.
+    holder: u64,
+    decided: tokio::time::Instant,
+    cooldown_ends: tokio::time::Instant,
+}
+
+type LastRefusal = Option<Refusal>;
+
+/// How many text commands may wait for an earlier lookup of their member, in total and
+/// for one member. Each keeps one of the 64 slots for text commands, so half of the
+/// slots stay free for lookups and answers. More are refused.
+const WAITING_LOOKUPS: usize = 32;
+const WAITING_LOOKUPS_PER_MEMBER: usize = 8;
+
 type PublishedCommands = Option<Arc<[two_bot_core::CommandDefinition]>>;
 
 /// Fixed availability copy for a failed definition lookup: generic fixed
@@ -122,6 +142,11 @@ fn note_lookup_outage(class: &'static str) {
     );
 }
 
+/// How long a text answer leaves the send lane free before it asks for it. A call
+/// that waits for the lane asks every [`BLOCKED_RETRY_SLEEP_MS`], so it gets in
+/// between two answers. The rest is time for its database query.
+const ANSWER_GAP: Duration = Duration::from_millis(BLOCKED_RETRY_SLEEP_MS + 5);
+
 /// Saved-but-pending suffix for a committed management mutation whose
 /// registry publication failed. Names the durable pending state and the
 /// automatic resync, and deliberately carries no restart instruction and
@@ -141,6 +166,12 @@ pub struct CustomCommandRuntime {
     application_id: u64,
     registry: Arc<Mutex<()>>,
     text_cooldowns: Arc<Mutex<ActorCooldowns>>,
+    /// Per member, held by the one text command that is being looked up.
+    text_lookups: Arc<Mutex<HashMap<u64, Arc<Mutex<LastRefusal>>>>>,
+    waiting_lookups: Arc<Semaphore>,
+    /// Held by the one text answer that may ask for the send lane. However many
+    /// members wait for an answer, other Discord calls compete with only one.
+    answer_turn: Arc<Mutex<()>>,
     /// Exact merged set from the last confirmed full-registry PUT. Clones share
     /// this snapshot; committed DB changes alone must not advance discovery.
     published_commands: Arc<RwLock<PublishedCommands>>,
@@ -169,6 +200,9 @@ impl CustomCommandRuntime {
             application_id,
             registry: Arc::new(Mutex::new(())),
             text_cooldowns: Arc::new(Mutex::new(ActorCooldowns::default())),
+            text_lookups: Arc::default(),
+            waiting_lookups: Arc::new(Semaphore::new(WAITING_LOOKUPS)),
+            answer_turn: Arc::new(Mutex::new(())),
             published_commands: Arc::new(RwLock::new(None)),
             text_commands: None,
         }
@@ -510,6 +544,21 @@ impl CustomCommandRuntime {
         text_commands_enabled: bool,
         guild_name: Option<&str>,
     ) -> Result<TextCommandOutcome, CustomCommandError> {
+        let enabled = text_commands_enabled;
+        self.answer_message(message, acceptance, enabled, guild_name, &mut None)
+            .await
+    }
+
+    /// [`Self::handle_message`], with the id of the bot's answer in `answer` as soon as
+    /// Discord has it. A later error does not take that message out of the channel.
+    pub async fn answer_message(
+        &self,
+        message: &Message,
+        acceptance: AutomationMessageAcceptance,
+        text_commands_enabled: bool,
+        guild_name: Option<&str>,
+        answer: &mut Option<u64>,
+    ) -> Result<TextCommandOutcome, CustomCommandError> {
         if !acceptance.permits_automations() {
             self.record_refused_prefix_trigger(message, text_commands_enabled);
             return Ok(TextCommandOutcome::Refused);
@@ -530,17 +579,31 @@ impl CustomCommandRuntime {
             return Ok(TextCommandOutcome::Ignored);
         };
         let guild_id = message.guild_id.expect("fenced guild").get();
+        // Both windows start when the message arrives, however long the wait and the
+        // lookup below take.
+        let arrived = tokio::time::Instant::now();
+        let arrived_at = two_bot_core::now_iso();
+        // The lookup of an earlier message may still give the window back, so wait for it.
+        let Some(mut lookup) = self.text_lookup_turn(message.author.id.get()).await else {
+            return Ok(TextCommandOutcome::CoolingDown);
+        };
+        // If a stored attempt refused it, that answers for this message too, unless this is
+        // the message of that attempt or it arrived after the decision or the cooldown.
+        if lookup.is_some_and(|last| {
+            last.holder != message.id.get()
+                && arrived <= last.decided
+                && arrived < last.cooldown_ends
+        }) {
+            return Ok(TextCommandOutcome::CoolingDown);
+        }
         if !self.text_cooldowns.lock().await.admit(
             guild_id,
             message.author.id.get(),
             message.id.get(),
-            tokio::time::Instant::now(),
+            arrived,
         ) {
             return Ok(TextCommandOutcome::CoolingDown);
         }
-        // Read the clock here, so the stored window starts with the local one
-        // and a slow lookup below cannot make it end later.
-        let admitted_at = two_bot_core::now_iso();
         let guild = guild_id.to_string();
         let Some(row) = store::find_text_trigger(&self.pool, &guild, &trigger)
             .await
@@ -553,46 +616,70 @@ impl CustomCommandRuntime {
         }
         let actor = message.author.id.to_string();
         if let Some(refusal) = self
-            .claim_text_attempt(&guild, &actor, &row.name, message.id.get(), &admitted_at)
+            .queue_text_attempt(
+                &guild,
+                &actor,
+                &row.name,
+                message.id.get(),
+                (arrived, &arrived_at),
+                &mut lookup,
+            )
             .await
             .map_err(|_| CustomCommandError::Storage)?
         {
-            // The stored attempt holds the window that applies.
-            self.text_cooldowns.lock().await.release(
-                guild_id,
-                message.author.id.get(),
-                message.id.get(),
-            );
+            self.release_text_cooldown(guild_id, message).await;
             return Ok(refusal);
         }
+        drop(lookup);
         let user_mention = format!("<@{}>", message.author.id);
         let channel_mention = format!("<#{}>", message.channel_id);
         // Remainder after the trigger token is the `{args}` input verbatim.
-        // The attempt is already claimed, so over-long input refuses before
-        // any send with a definitive failed result — no channel correction,
-        // mirroring render failures.
+        // Over-long input refuses before any send with a definitive failed
+        // result — no channel correction, mirroring render failures.
         let args = capture_prefix_args(&message.content);
-        if validate_args(args).is_err() {
-            let record =
-                AuditRecord::run(&guild, &actor, &row.name, false, Some(ARGS_TOO_LONG_REASON));
-            self.audit(&record, &format!("custom:text:result:{}", message.id))
-                .await?;
-            return Err(CustomCommandError::Render);
+        let rendered = if validate_args(args).is_err() {
+            Err((CustomCommandError::Render, ARGS_TOO_LONG_REASON))
+        } else {
+            render_prefix_response(
+                guild_name,
+                &row.template,
+                args,
+                &user_mention,
+                &message.author.name,
+                &channel_mention,
+            )
+            .map_err(|refusal| match refusal {
+                PrefixRenderRefusal::Context => {
+                    (CustomCommandError::Context, "context_unavailable")
+                }
+                PrefixRenderRefusal::Render => (CustomCommandError::Render, "render_failed"),
+            })
+        };
+        // An answer still in line when its member may ask again is not sent.
+        let turn = match rendered {
+            Ok(_) => tokio::time::timeout(COOLDOWN, self.answer_turn.lock())
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        if turn.is_some() {
+            // Pause before the attempt starts: a stop that cancels one answer hands its
+            // turn to the next, which is then cancelled here while still `queued`.
+            tokio::time::sleep(ANSWER_GAP).await;
         }
-        let rendered = render_prefix_response(
-            guild_name,
-            &row.template,
-            args,
-            &user_mention,
-            &message.author.name,
-            &channel_mention,
-        )
-        .map_err(|refusal| match refusal {
-            PrefixRenderRefusal::Context => CustomCommandError::Context,
-            PrefixRenderRefusal::Render => CustomCommandError::Render,
-        });
-        let (result, reason) = match rendered {
-            Ok(content) => {
+        // Nothing was sent so far, so a repeat of this message after a restart may wait
+        // again. From here on the outcome is unknown until there is a result.
+        if !store::start_text_attempt(&self.pool, message.id.get())
+            .await
+            .map_err(|_| CustomCommandError::Storage)?
+        {
+            self.release_text_cooldown(guild_id, message).await;
+            return Ok(TextCommandOutcome::AlreadyAttempted);
+        }
+        let (result, reason) = match (rendered, turn) {
+            (Err((error, reason)), _) => (Err(error), Some(reason)),
+            (Ok(_), None) => (Err(CustomCommandError::NotSent), Some("not_sent")),
+            (Ok(content), Some(_turn)) => {
                 match self
                     .executor
                     .post_message(
@@ -603,7 +690,10 @@ impl CustomCommandRuntime {
                     )
                     .await
                 {
-                    Ok(_) => (Ok(()), None),
+                    Ok(id) => {
+                        *answer = id.parse().ok();
+                        (Ok(()), None)
+                    }
                     Err(error) if error.is_admission_blocked() => {
                         (Err(CustomCommandError::NotSent), Some("not_sent"))
                     }
@@ -613,11 +703,6 @@ impl CustomCommandRuntime {
                     Err(_) => return Err(CustomCommandError::DeliveryUnknown),
                 }
             }
-            Err(CustomCommandError::Context) => (
-                Err(CustomCommandError::Context),
-                Some("context_unavailable"),
-            ),
-            Err(error) => (Err(error), Some("render_failed")),
         };
         self.audit(
             &AuditRecord::run(&guild, &actor, &row.name, result.is_ok(), reason),
@@ -628,26 +713,61 @@ impl CustomCommandRuntime {
         Ok(TextCommandOutcome::Delivered)
     }
 
-    /// Commit the attempt that permits one send, or say why there is none.
-    async fn claim_text_attempt(
+    /// Wait until no other message of this member is being looked up, in the order in
+    /// which their tasks get here. `None` if too many wait, or after a whole cooldown.
+    async fn text_lookup_turn(&self, actor: u64) -> Option<OwnedMutexGuard<LastRefusal>> {
+        let turn = {
+            let mut lookups = self.text_lookups.lock().await;
+            lookups.retain(|_, turn| Arc::strong_count(turn) > 1);
+            let turn = lookups.entry(actor).or_default();
+            if let Ok(free) = Arc::clone(turn).try_lock_owned() {
+                return Some(free);
+            }
+            // The map and the lookup itself have one each.
+            if Arc::strong_count(turn) >= 2 + WAITING_LOOKUPS_PER_MEMBER {
+                return None;
+            }
+            Arc::clone(turn)
+        };
+        let _waiting = self.waiting_lookups.try_acquire().ok()?;
+        tokio::time::timeout(COOLDOWN, turn.lock_owned()).await.ok()
+    }
+
+    /// The stored attempt of a refused message holds the window that applies.
+    async fn release_text_cooldown(&self, guild_id: u64, message: &Message) {
+        self.text_cooldowns.lock().await.release(
+            guild_id,
+            message.author.id.get(),
+            message.id.get(),
+        );
+    }
+
+    /// Commit the attempt that waits for its turn, or say why there is none.
+    async fn queue_text_attempt(
         &self,
         guild: &str,
         actor: &str,
         name: &str,
         message: u64,
-        at: &str,
+        (arrived, at): (tokio::time::Instant, &str),
+        last_refusal: &mut LastRefusal,
     ) -> Result<Option<TextCommandOutcome>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        let refusal =
-            if store::text_attempt_is_cooling_down(&mut tx, guild, actor, message, at, COOLDOWN)
+        let refusal = if let Some((holder, left)) =
+            store::text_attempt_holding_cooldown(&mut tx, guild, actor, message, at, COOLDOWN)
                 .await?
-            {
-                Some(TextCommandOutcome::CoolingDown)
-            } else if store::claim_text_attempt(&mut *tx, guild, actor, name, message, at).await? {
-                None
-            } else {
-                Some(TextCommandOutcome::AlreadyAttempted)
-            };
+        {
+            *last_refusal = Some(Refusal {
+                holder,
+                decided: tokio::time::Instant::now(),
+                cooldown_ends: arrived + left,
+            });
+            Some(TextCommandOutcome::CoolingDown)
+        } else if store::queue_text_attempt(&mut *tx, guild, actor, name, message, at).await? {
+            None
+        } else {
+            Some(TextCommandOutcome::AlreadyAttempted)
+        };
         tx.commit().await?;
         Ok(refusal)
     }

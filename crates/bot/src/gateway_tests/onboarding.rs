@@ -23,6 +23,7 @@ use crate::onboarding::{OnboardingJob, OnboardingRuntime};
 
 mod failure_cause;
 mod ingress;
+mod queue_recovery;
 mod recipient_acceptance;
 
 const SESSION: &str = "onboarding-session";
@@ -217,9 +218,11 @@ async fn discord(paused: Arc<AtomicBool>, pause_at: PauseAt) -> MockRest {
                 };
                 ScriptedResponse::json(200, json!({"user":{"id":"999"},"roles":roles}))
             }
-            ("GET", "/guilds/2222/members/77") => {
-                ScriptedResponse::json(200, json!({"user":{"id":"77","bot":false},"roles":[GAME_PICKS[0].role_id],"pending":false}))
-            }
+            ("GET", "/guilds/2222/members/77") => ScriptedResponse::json(
+                200,
+                json!({"user":{"id":"77","bot":false},"roles":[GAME_PICKS[0].role_id],
+                        "pending":false,"joined_at":joined_at_wire(RECEIPT_AT)}),
+            ),
             ("GET", "/channels/10" | "/channels/11" | "/channels/12" | "/channels/13") => {
                 let id = path.strip_prefix("/channels/").unwrap();
                 let mut channel = json!({
@@ -465,8 +468,12 @@ async fn repoint_resume(db: &TestDb, mock: &MockGateway) {
 }
 
 async fn bounded(future: impl Future<Output = ()>) -> std::thread::Result<()> {
+    bounded_by(DEADLINE, future).await
+}
+
+async fn bounded_by(limit: Duration, future: impl Future<Output = ()>) -> std::thread::Result<()> {
     AssertUnwindSafe(async {
-        tokio::time::timeout(DEADLINE, future)
+        tokio::time::timeout(limit, future)
             .await
             .expect("bounded onboarding gateway test");
     })
@@ -1008,7 +1015,7 @@ fn durable_welcome() -> GatewayJob {
 }
 
 #[tokio::test]
-async fn onboarding_gateway_outbox_transaction_rollback_duplicate_and_capacity_32() {
+async fn onboarding_gateway_outbox_transaction_rollback_duplicate_and_no_capacity() {
     let db = TestDb::new().await;
     let result = bounded(async {
         db.store
@@ -1084,7 +1091,7 @@ async fn onboarding_gateway_outbox_transaction_rollback_duplicate_and_capacity_3
         }
         assert_eq!(db.count().await, 1);
         assert_eq!(count_jobs(&db).await, 1);
-        for seq in 3..=33 {
+        for seq in 3..=34 {
             assert_eq!(
                 db.store
                     .commit_dispatch_with_job(
@@ -1102,46 +1109,14 @@ async fn onboarding_gateway_outbox_transaction_rollback_duplicate_and_capacity_3
         assert_eq!(claimed.id, id);
         assert_eq!(claimed.payload, durable_welcome().payload);
         assert_eq!(claimed.occurred_at_ms, RECEIPT_AT);
-        assert_eq!(count_jobs(&db).await, 32);
-        assert!(
-            db.store
-                .commit_dispatch_with_job(
-                    &checkpoint(SESSION, 34, RESUME_URL),
-                    FunnelBatch {
-                        events: vec![event(EventType::SecondMessage, "2026-09-29T12:00:01.000Z")],
-                        ..Default::default()
-                    },
-                    Some(durable_welcome()),
-                )
-                .await
-                .is_err(),
-            "running jobs also occupy the 32-slot bound"
-        );
-        assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 33);
-        assert_eq!(db.count().await, 1);
-        assert_eq!(count_jobs(&db).await, 32);
+        assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 34);
+        assert_eq!(count_jobs(&db).await, 33, "no number of jobs is refused");
         db.store.finish_onboarding_job(id, false).await.unwrap();
         assert!(receipt(&db, 2).await.2.is_none());
         assert!(
             db.store.finish_onboarding_job(id, false).await.is_err(),
             "a receipt can finish only a running job"
         );
-        let result = db
-            .store
-            .commit_dispatch_with_job(
-                &checkpoint(SESSION, 34, RESUME_URL),
-                FunnelBatch::default(),
-                Some(durable_welcome()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            result.0,
-            DispatchAction::Apply,
-            "terminal receipts release capacity"
-        );
-        assert!(result.1.is_some());
-        assert_eq!(count_jobs(&db).await, 33);
     })
     .await;
     cleanup(db, None, result).await;

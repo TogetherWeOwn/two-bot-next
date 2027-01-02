@@ -67,26 +67,17 @@ async fn seed_opening(case: &Case, url: &str, resume: bool) {
     seed(case, url, 2).await;
     if !resume {
         case.store().clear().await.unwrap();
-        assert!(case.store().load().await.unwrap().is_none());
+        let left = case.store().load().await.unwrap();
+        assert_eq!(left.unwrap().resume_url, "", "no start can resume it");
     }
     assert_eq!(
         row(case, 2).await,
-        (
-            "pending".into(),
-            0,
-            Some(queued_welcome().durable_payload().unwrap()),
-            RECEIPT_AT,
-        )
+        ("pending".into(), 0, Some(stored_welcome()), RECEIPT_AT)
     );
 }
 
 async fn assert_opening_quiet(case: &Case, mock: &MockRest, runner: &Runner) {
-    let original = (
-        "pending".into(),
-        0,
-        Some(queued_welcome().durable_payload().unwrap()),
-        RECEIPT_AT,
-    );
+    let original = ("pending".into(), 0, Some(stored_welcome()), RECEIPT_AT);
     let until = tokio::time::Instant::now() + QUIET_WINDOW;
     loop {
         assert_eq!(
@@ -154,10 +145,7 @@ async fn opening_requires_dispatch(authentication: Authentication) {
             (saved.0.as_str(), saved.1, saved.3),
             ("running", 1, RECEIPT_AT)
         );
-        assert_eq!(
-            saved.2.as_deref(),
-            Some(queued_welcome().durable_payload().unwrap().as_str())
-        );
+        assert_eq!(saved.2.as_deref(), Some(stored_welcome().as_str()));
         let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway_onboarding_jobs")
             .fetch_one(case.pool())
             .await

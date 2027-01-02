@@ -85,6 +85,11 @@ pub enum LanePolicy {
     /// Wait up to [`RECEIPT_ADMISSION_BUDGET_MS`] (20 ms poll) for a busy lane
     /// before starting; once admitted, the attempt keeps its full wire timeout.
     Receipt,
+    /// Wait until an explicit deadline (20 ms poll) for a busy lane before
+    /// starting; an attempt admitted at or after the deadline gives the lane
+    /// back unused without sending, while an attempt admitted in time keeps its
+    /// full wire timeout.
+    ReceiptUntil(Instant),
     /// Wait up to [`RECEIPT_ADMISSION_BUDGET_MS`] (20 ms poll) with waiting and
     /// wire I/O sharing that single budget.
     ReceiptBounded,
@@ -92,7 +97,8 @@ pub enum LanePolicy {
     /// budget, recovering an already-ready claim at cutoff.
     InteractionCallback,
     /// Interaction callback bounded by [`RECEIPT_ADMISSION_BUDGET_MS`] from the
-    /// gateway receipt instant, stopping at cutoff without recovering late claims.
+    /// gateway receipt instant: limits when an attempt may start without
+    /// cutting off an admitted callback on the wire.
     InteractionCallbackSince(Instant),
     /// Interaction callback bounded by an explicit absolute deadline, recovering
     /// an already-ready claim at cutoff.
@@ -167,6 +173,18 @@ impl LanePolicy {
                 )
                 .await
             }
+            Self::ReceiptUntil(deadline) => {
+                retry_blocked_until(
+                    deadline,
+                    Duration::from_millis(BLOCKED_RETRY_SLEEP_MS),
+                    |_| {
+                        attempt(AttemptBudget::FullAttempt {
+                            start_by: Some(deadline),
+                        })
+                    },
+                )
+                .await
+            }
             Self::ReceiptBounded => {
                 let deadline = Instant::now() + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
                 retry_blocked_until(
@@ -194,11 +212,14 @@ impl LanePolicy {
             }
             Self::InteractionCallbackSince(received) => {
                 let deadline = received + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
-                retry_callback_until(
+                retry_blocked_until(
                     deadline,
-                    moderation_timeout,
-                    CallbackAdmission::StopAtCutoff,
-                    attempt,
+                    Duration::from_millis(BLOCKED_RETRY_SLEEP_MS),
+                    |_| {
+                        attempt(AttemptBudget::FullAttempt {
+                            start_by: Some(deadline),
+                        })
+                    },
                 )
                 .await
             }
@@ -322,7 +343,7 @@ where
     .await
 }
 
-async fn retry_blocked_until<T, F, Fut>(
+pub(crate) async fn retry_blocked_until<T, F, Fut>(
     deadline: Instant,
     sleep: Duration,
     mut attempt: F,

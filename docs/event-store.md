@@ -54,13 +54,67 @@ by guild and entry ID. Later slices
 add columns with `ADD COLUMN IF NOT EXISTS` and reuse that index rather than
 adding a second unique constraint.
 
+Discord can also send an event again under a new sequence, or to a second
+connection. Those have a different delivery key, so the key also ends in two short
+hashes: what the event is about, and what it says. No text from a message is in them,
+and neither are inviters. The hash of a message edit covers only the edit time in
+microseconds, whether the message is pinned, its flags and its number of embeds. The
+hash of a new poll covers only the IDs of the message and its author, and that of an
+AutoMod action only its IDs and action type. For other compared events, the writer hashes
+the original dispatch payload before the Discord library can discard unfamiliar fields.
+For a thread membership batch, it hashes each added member's full entry or each removed
+member's ID separately. Changes to a neighbor in the batch do not affect that hash.
+The order of the JSON
+fields makes no difference. The hashes are deleted with the row. An invite whose inviter
+is unknown or opted out gets no hashes, because one would be made from its code.
+
+Before an insert, the writer looks at the events about the same thing. An event equal to
+the one right before it, within 300 seconds, is the same event and is not stored again.
+A real second time has something different in between: a member who is banned twice
+was unbanned first.
+
+That is only true if nothing in between is missing. So an event that can happen twice,
+such as a ban, a reaction or a leave, repeats only an event that the running bot got in
+the same session and saved, with no break since. A break is a restart, a new session,
+a hole in the sequence, an outage of the server, a full queue, a failed save, or an event
+that the bot passes over because it catches up after an erasure or a restore. After a
+break the event counts again, because the bot may have missed the unban. A copy then
+counts again too, and so does the copy that a second connection gets. An event with an
+ID or time of its own, such as a new channel, a deletion or an edit, is known after a
+break and from another connection as well. Nothing is compared with rows from before
+the last change of the server's analytics settings.
+
+A role or guild change or a bot member update can hide an unban, a reaction removal
+or a withdrawn vote. These events restart the comparison for bans, reactions and
+poll votes. Channel updates also restart reaction and vote comparisons across the
+guild because a category can affect other channels. This can let a late copy through
+even if access stayed the same. A thread update restarts the comparison for that
+thread’s membership updates because reopening it can repeat the original join time.
+
+Reaction clears are stored with the gateway commit, which can be later than the
+reactions around them. So the reaction writer notes a clear when it arrives, and a
+reaction on that message counts again after it.
+
+For some kinds a repeat and a real second event look the same with nothing recorded in
+between. They count for each delivery, so a real one is never lost:
+webhook and integration list changes, pin changes, voice effects, thread list
+syncs, server snapshots, removals of the bot from the server, automod actions without a
+message ID, message updates without an edit time or an author, invites without hashes,
+and reaction clears. A server snapshot lies between two removals, but a restart records
+one too, so it cannot tell them apart.
+
+Discord sends the old edit time again when something else about a message changes. So
+two updates in a row count as one if they have the same edit time, pinned state, flags
+and number of embeds, as when only the text of a link preview changed.
+
 Live voice and presence capture requires `TWO_VOICE_PRESENCE_CAPTURE=1` and
 `TWO_RETENTION_MODE=execute`.
 Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped writer
-deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
+deduplicates as described above, queuing 2,048 rows and writing 256 per five seconds.
 
 Capture also covers `room_created`, `room_renamed`, `room_deleted` and `room_peak`.
-Peaks count up to 256 eligible occupants. Opt-out removes rows attributed to the
+Peaks count up to 256 occupants. A larger room stores no peak row, and `/readyz` stops reporting
+`statbot_capture_active` until the next restart. Opt-out removes rows attributed to the
 creator or joiner. Other members' past counts remain anonymous. Room names and
 occupant lists stay out of storage, and rollbacks must preserve the 30-day sweep.
 The gated `two-bot analytics-rollup <hour|day> <RFC3339 instant>` reads one UTC
@@ -139,7 +193,9 @@ One dispatch can reach several captures:
   the lifecycle capture, or from channel activity while the lifecycle flag is off.
 - If the `TWO_EVENT_STORE_CAPTURE` writer and a raw family above ever claim the
   same dispatch, only the writer's row is stored. No dispatch does this today.
-- Poll votes that wait for a checkpoint are stored in every case.
+- Poll votes that wait for a checkpoint are stored in every case. The store
+  accepts votes only through the activity batch. A commit that offers one as a
+  direct capture fails and leaves the cursor unchanged.
 
 ### Reading `action_type`
 
@@ -179,6 +235,84 @@ The [projection test](../crates/cutover/tests/guild_dispatch_capture.rs) and
 [gateway fixture](../crates/bot/src/gateway_tests/guild_dispatch_capture.rs)
 pin these rows and the cursor effects.
 
+### What vote and reaction-clear rows can show
+
+A vote or reaction clear must name its message to be stored, but the message ID
+itself is not kept. `message_id` and `dispatch_ids` stay null on these rows.
+
+| `event_type` | Columns set besides `id`, `guild_id`, `event_time`, `received_at` and `dedup_key` |
+| --- | --- |
+| `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE` | `channel_id`, `user_id` (the voter), `dispatch_answer_id` |
+| `MESSAGE_REACTION_REMOVE_ALL`, `MESSAGE_REACTION_REMOVE_EMOJI` | `channel_id` |
+
+`event_time` is when the bot received the event, not when the member acted. `roles`
+is `[]` by default and says nothing about the member.
+
+These rows can show how many votes were added or removed per channel, member and
+period, how many different members voted in a channel, and how often reactions
+were cleared there. Opted-out and erased members are missing from the votes.
+
+They cannot show:
+
+- **Results, turnout or the leading answer of a poll.** `dispatch_answer_id` is only
+  the answer's number within its poll, so votes from different polls share the same
+  numbers. `MESSAGE_POLL_CREATE` keeps its message ID in `dispatch_ids` and its number
+  of answers in `dispatch_count`, but a vote has nothing to join to them.
+- **Which vote a removal takes back.** The same member can pick the same answer number
+  in two polls of one channel.
+- **Which message lost its reactions, which emoji, how many, or who cleared them.**
+  Live reaction rows have no message ID either, so a clear cannot be subtracted from them.
+
+For one known poll, the [`poll-voters` snapshot](backfill-runbook.md) reads the current
+voters of one answer from Discord. Its `SNAPSHOT_POLL_VOTER` rows keep the poll's
+`message_id` and the answer number in `entity_type`. They leave out members who
+ever opted out or asked for deletion.
+
+### Poll votes waiting when the bot stops
+
+Votes wait in memory until the next ordinary checkpoint, the 128th vote or
+five seconds after the first vote, whichever comes first. A presence update
+normally leaves votes waiting. Rows and the resume cursor commit together, so
+the saved cursor never passes a vote that still waits.
+
+Stopping does not save the votes that still wait. A clean stop only finishes the
+saves already queued, for up to 30 seconds. The next start decides what happens
+to the rest:
+
+| Next start | Votes that were not saved |
+| --- | --- |
+| Discord accepts the RESUME | The bot stores each eligible vote once if Discord replays it before the first `RESUMED`. `event_time` is when the bot receives the replayed vote. |
+| Fresh IDENTIFY | **Lost.** The new session does not replay the old one, and `two_bot_gateway_missed_events_total` does not count them. |
+
+The bot starts with a fresh IDENTIFY when it has no usable checkpoint, when the
+checkpoint was last refreshed more than 15 minutes ago, or when the one-shot
+directive is armed. It also does so when Discord refuses the RESUME.
+
+The counter also misses two kinds of loss after an accepted RESUME.
+
+- **Every restart.** A new process needs a new session to learn which servers the
+  bot is in. After the bot commits `RESUMED`, it reads what Discord still sends on that
+  session, for at most 2.5 seconds, and then sends IDENTIFY. It stores the votes that
+  it reads. Votes that it does not get to in that time are lost, and so are votes cast
+  before the new session starts.
+- **A changed record.** If an erasure, a restore or an import changed the record, the bot
+  passes over replayed events that name anyone without a `members` row, and the cursor
+  moves past them. When the bot skips a presence update this way, it immediately
+  queues a save of the waiting votes and that update's cursor.
+
+When the next start does not resume, three groups of votes are lost:
+
+- **Waiting in memory:** at most 127, normally from the last five seconds.
+- **Queued but not committed:** normally one save or none. With a slow database, the queue
+  holds up to 64 saves of at most 128 votes each. Two more can be outside it: the one
+  being written and the one that did not fit. Reading pauses when the queue is full.
+  While a restart opens its new session, up to 1,024 more wait in memory before that.
+- **Cast while the bot had no session:** these never arrived. Only the length of the
+  outage limits them.
+
+If Discord ends the session while the bot runs, the waiting votes are saved before
+the session is cleared.
+
 ## Retention and erasure wiring
 
 The supervised retention job uses `event_time` for every family.
@@ -210,6 +344,44 @@ The replay covers the message, edit and delete, voice, presence, member-update a
 
 The backup restorer refuses archives whose analytics rows conflict with
 their own suppression entries. It rolls back the restore.
+
+## Server index
+
+The count of [servers whose removal was missed](runbook.md#alert-retention-unqueued-servers)
+reads this table only with a usable
+[server index](../crates/cutover/migration-candidates/event_store_guild_index.sql). It must
+be valid, cover every row, and be a B-tree that starts with `guild_id` in its default order.
+An index that only has the name does not count. No migration builds it. Without it the count
+is unknown or at least N, never 0.
+
+| Measured on 43 million synthetic rows, 10 GB | Result |
+| --- | --- |
+| Read without the index | 13.3 s cold, 6.8 s warm. The limit is 5 s. |
+| Read with the index | 8 ms cold, 0.4 ms warm |
+| Index size and WAL of the build | 292 MB and 266 MB |
+| `CREATE INDEX CONCURRENTLY` beside 100 captures per second | 20 s. The slowest capture took 0.24 s. |
+| `CREATE INDEX` | 15 s, and no capture is written meanwhile |
+
+Build it as a standalone operation under the protected release procedure:
+
+1. Wait for a `retention_run` line in the log, then start at once. A retention run that
+   starts during the build gives up after 5 seconds. Captures wait behind it for as long,
+   and the voice and presence writer drops what it cannot store within 3 seconds.
+2. Make sure that no long transaction is open, such as a backup. The build waits for it.
+3. Run the query below. It is the check that the bot makes before each count. `false` means
+   that the bot does not read this table. Follow the
+   [interrupted index recovery procedure](migrations.md#risky-statement-lint-required-with-one-advisory-rule).
+
+```sql
+SELECT EXISTS (SELECT FROM pg_index
+    WHERE indexrelid = to_regclass('idx_event_store_guild_id')
+      AND indrelid = to_regclass('event_store') AND indisvalid AND indpred IS NULL
+      AND pg_get_indexdef(indexrelid) ~ ' USING btree [(]guild_id[,)]');
+```
+
+`true` means that PostgreSQL can use the index, not that it always does. If it scans the
+table instead, the count is slower but right. A read that takes over 5 seconds fails, and
+the count is unknown.
 
 ## Daily channel counts
 

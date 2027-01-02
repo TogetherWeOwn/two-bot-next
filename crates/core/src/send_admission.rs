@@ -97,14 +97,29 @@ pub trait SendAdmission: Send + Sync + fmt::Debug {
     fn token_key(&self) -> &TokenKey;
     fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>>;
 
-    /// Bounded ordinary claim. At cutoff, recover only a ready permit without
-    /// polling any work that may still write.
+    /// Bounded claim for a read, which [`Self::admit_reply`] may take over. At
+    /// cutoff, recover only a ready permit without polling any work that may
+    /// still write.
     fn admit_until(&self, at: tokio::time::Instant) -> ClaimFuture<'_> {
         Box::pin(async move { before_claim_cutoff(at, self.admit()).await? })
     }
 
+    /// Claim for a reply to a member, who loses it if Discord has no answer in
+    /// three seconds. A read may take longer, so a reply does not wait for one
+    /// that this process has on the wire. Everything else still blocks it.
+    fn admit_reply(&self) -> ClaimFuture<'_> {
+        self.admit()
+    }
+
     /// Strict admission must never fall back to an ordinary, lease-reclaimable claim.
     fn admit_strict(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        Box::pin(async { Err(AdmissionError::Configuration) })
+    }
+
+    /// Admit a call whenever a claim would, and take nothing. So other calls can go out
+    /// next to it, and nothing stays behind if its process dies. The permit can only
+    /// install the hold of a 429. Use it for a call that can be sent twice without harm.
+    fn check_until(&self, _at: tokio::time::Instant) -> ClaimFuture<'_> {
         Box::pin(async { Err(AdmissionError::Configuration) })
     }
 }
@@ -152,6 +167,9 @@ pub enum LaneOutcome {
 pub struct LaneFinished(());
 
 pub trait SendCompletion: Send {
+    /// Only for a call without the lane. Otherwise the lane holds other calls back.
+    fn limited(&mut self, _header: SendCooldown) {}
+
     fn complete(
         self: Box<Self>,
         cooldown: Option<SendCooldown>,
@@ -188,6 +206,12 @@ impl AdmissionPermit {
             }
             LaneOutcome::Unknown => Ok(LaneFinished(())),
         }
+    }
+
+    /// The headers of a 429 are here. Its body, and with it [`Self::complete`], can take
+    /// seconds more.
+    pub fn limited(&mut self, header: SendCooldown) {
+        self.0.limited(header);
     }
 }
 

@@ -309,15 +309,15 @@ pub fn season_id_for_ms(ms: i64) -> String {
 /// but leaves level, rank and member count ungrouped.
 #[must_use]
 pub fn grouped_number(n: u64) -> String {
-    let digits = n.to_string().into_bytes();
-    let mut out = Vec::with_capacity(digits.len() + digits.len() / 3);
-    for (i, b) in digits.iter().enumerate() {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(b',');
+            out.push(',');
         }
-        out.push(*b);
+        out.push(ch);
     }
-    String::from_utf8(out).expect("grouped digits are ASCII")
+    out
 }
 
 /// Rendered display-name bound for the `/rank` reply, in characters. Par with

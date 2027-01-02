@@ -100,8 +100,8 @@ jobs:
     runs-on: &boat-main-or-heavy-pr >-
       ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
       && github.run_attempt == '1'
-      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
-      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-agent-2[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-agent-2[bot]')
       && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main' && github.ref_protected
       || github.event_name == 'pull_request'
@@ -130,9 +130,7 @@ jobs:
         shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends python3 cmake >/dev/null
-          rm -rf /var/lib/apt/lists/*
+          bash scripts/ci/apt_install.sh python3 cmake
 
       # A test that starts to read a file on the list fails here, before a later pull request that
       # changes only that file skips it.
@@ -170,7 +168,8 @@ jobs:
       # Each half mostly waits for one large crate at a time, so together they use idle cores.
       # Cargo locks its target folder, so the build has its own. The Test job builds every
       # package at once, which can hide a dependency feature that two-bot forgot to declare,
-      # so this also checks two-bot's test code alone.
+      # so this also checks two-bot's test code alone and two-bot-cutover's operator bins
+      # without pulling in db features from other workspace members.
       - name: Start the build beside the lints
         shell: bash
         run: |
@@ -178,13 +177,26 @@ jobs:
             export CARGO_TARGET_DIR=target/build
             cargo build --workspace --locked --all-features
             cargo check --profile test -p two-bot --lib --bins --features two-bot-core/db --locked
+            cargo check -p two-bot-cutover --bins --locked
           '
 
       - name: Check lints
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: |
+          cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings
+          cargo clippy --workspace --tests --examples --benches --all-features --locked -- \
+            -D warnings \
+            -A clippy::unwrap_used \
+            -A clippy::expect_used \
+            -A unfulfilled_lint_expectations
 
       - name: Check lints (two-bot-core with db only)
-        run: cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy -p two-bot-core --features db --lib --bins --locked -- -D warnings
+          cargo clippy -p two-bot-core --features db --tests --examples --benches --locked -- \
+            -D warnings \
+            -A clippy::unwrap_used \
+            -A clippy::expect_used \
+            -A unfulfilled_lint_expectations
 
       - name: Check rustdoc
         env:
@@ -248,9 +260,7 @@ jobs:
           # On hosted/overflow runners the job container's root does not own the
           # runner-owned checkout, so Git refuses it as dubious ownership.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends python3 python3-pip postgresql-client socat cmake >/dev/null
-          rm -rf /var/lib/apt/lists/*
+          bash scripts/ci/apt_install.sh python3 python3-pip postgresql-client socat cmake
           set -e
           # /etc/hosts is mounted in the job container; sed -i cannot rename over it.
           hosts_tmp="${RUNNER_TEMP:?RUNNER_TEMP must be set}/hosts"
@@ -444,7 +454,8 @@ jobs:
           export SIDE_BY_SIDE_DIR="$RUNNER_TEMP/side-by-side"
           tests() { cargo test --workspace --features two-bot-core/db --locked "$@"; }
 
-          tests --lib voice_rooms::tests::name_filter_acceptance -- --test-threads=1
+          name_filter=voice_rooms::tests::name_filter_acceptance
+          tests --lib "$name_filter" -- --test-threads=1
           tests --bin two-bot ticket_runtime::cursor_budget -- --test-threads=1
 
           # A test may skip itself and still pass when its variable is missing.
@@ -456,20 +467,36 @@ jobs:
           # mostly wait too, so more of them run at once than there are cores.
           renewals=self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals
           tests --bin two-bot "$renewals"
-          RUST_TEST_THREADS=16 tests --lib --bins -- --skip "$renewals" \
-            --skip ticket_runtime::cursor_budget --skip settings_jobs::tests::ops_overrides_acceptance_tests::
+          # Voice takeovers can push the shared program past its 900-second limit.
+          visits=gateway_tests::voice_visits::
+          tests --bin two-bot "$visits"
+          # These wait real seconds and fail when the processor is too busy.
+          resumes=gateway_tests::cold_resume_buffer::
+          tests --bin two-bot "$resumes"
+          gateway=gateway_tests::
+          RUST_TEST_THREADS=16 tests --lib --bins -- --skip "$renewals" --skip "$gateway" \
+            --skip "$name_filter" --skip ticket_runtime::cursor_budget --skip settings_jobs::tests::ops_overrides_acceptance_tests::
           tests --bin two-bot settings_jobs::tests::ops_overrides_acceptance_tests:: -- --test-threads=1
 
-          export TWO_RSVP_RUNTIME_TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
-          export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_ci"
-          export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-backup-tests"
-          publication=cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump
-          tests --exclude two-bot-testsupport --test '*' -- --skip "$publication"
+          # Keep the integration databases and scratch directories local to these runs.
+          (
+            export TWO_RSVP_RUNTIME_TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
+            export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_ci"
+            export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-backup-tests"
+            publication=cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump
+            tests --exclude two-bot-testsupport --test '*' -- --skip "$publication"
 
-          # This test drops tables that the backup round trip also uses.
-          export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_publication_ci"
-          export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-publication-tests"
-          tests --exclude two-bot-testsupport --test '*' "$publication"
+            # This test drops tables that the backup round trip also uses.
+            export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_publication_ci"
+            export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-publication-tests"
+            tests --exclude two-bot-testsupport --test '*' "$publication"
+          )
+
+          # Queue these last so the long integration programs get slots early. Give retention
+          # its own 900-second budget because its return scenarios take turns on one lock.
+          retention=gateway_tests::voice::retention::
+          RUST_TEST_THREADS=16 tests --bin two-bot "$gateway" -- --skip "$visits" --skip "$resumes" --skip "$retention"
+          RUST_TEST_THREADS=16 tests --bin two-bot "$retention"
 
           python3 scripts/ci/side_by_side.py finish
 
@@ -532,8 +559,8 @@ jobs:
     runs-on: >-
       ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
       && github.run_attempt == '1'
-      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
-      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-agent-2[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-agent-2[bot]')
       && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main' && github.ref_protected
       || github.event_name == 'pull_request'
@@ -707,6 +734,10 @@ jobs:
         run: python3 scripts/check-migrations.py --base-ref "$BASE_SHA"
       - name: Offline fixtures for the migration safety check
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_migration_rollback_safe.py
+      - name: Offline fixtures for the migration lock check
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-check-migrations.py
+      - name: Fixtures for the SQL lint
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_lint_migrations.py
 
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.

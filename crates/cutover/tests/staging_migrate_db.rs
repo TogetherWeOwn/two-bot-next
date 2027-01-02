@@ -1335,6 +1335,169 @@ async fn applies_missing_0475_after_0481_and_reads_back_both_ledgers() -> TestRe
     fx.finish().await
 }
 
+/// Everything that a migration leaves in the schema, without the order of columns.
+async fn schema(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT line FROM (
+             SELECT 'column ' || c.relname || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+                    || ' ' || a.attnotnull || ' ' || COALESCE(pg_get_expr(d.adbin, d.adrelid), '') AS line
+             FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+             WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v', 'p')
+               AND a.attnum > 0 AND NOT a.attisdropped
+             UNION ALL SELECT 'constraint ' || conrelid::regclass || ' ' || conname || ' ' || pg_get_constraintdef(oid)
+             FROM pg_constraint WHERE connamespace = 'public'::regnamespace
+             UNION ALL SELECT 'view ' || schemaname || '.' || viewname || ' ' || definition
+             FROM pg_views WHERE schemaname IN ('public', 'web_v1')
+             UNION ALL SELECT 'index ' || indexdef FROM pg_indexes WHERE schemaname = 'public'
+             UNION ALL SELECT 'trigger ' || pg_get_triggerdef(t.oid) FROM pg_trigger t
+             JOIN pg_class c ON c.oid = t.tgrelid
+             WHERE c.relnamespace = 'public'::regnamespace AND NOT t.tgisinternal
+             UNION ALL SELECT 'function ' || pg_get_functiondef(oid) || COALESCE(proacl::text, '')
+             FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prokind = 'f'
+             UNION ALL SELECT 'version ' || version || ' ' || encode(checksum, 'hex') FROM _sqlx_migrations
+         ) AS lines ORDER BY line",
+    )
+    .fetch_all(conn)
+    .await
+}
+
+/// Both ledgers and the website views, for which the role may create a schema.
+async fn migrate_with_views(fx: &Fixture, cutover: &Migrator) -> TestResult {
+    let pool = fx.migrator_pool().await?;
+    cutover.run(&pool).await?;
+    two_bot_store::migrate(&pool).await?;
+    let mut admin = fx.scratch().await?;
+    let on = format!("CREATE ON DATABASE {}", fx.database);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT {on} TO two_bot_migrator"
+    )))
+    .execute(&mut admin)
+    .await?;
+    two_bot_store::apply_web_contract(&pool).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "REVOKE {on} FROM two_bot_migrator"
+    )))
+    .execute(&mut admin)
+    .await?;
+    admin.close().await?;
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn applies_0509_after_0513_to_0515() -> TestResult {
+    use two_bot_cutover::staging_migrate::MIGRATOR;
+
+    let fx = Fixture::new().await?;
+    let seed: Vec<_> = MIGRATOR
+        .iter()
+        .filter(|m| m.version != 509)
+        .cloned()
+        .collect();
+    let newest: Vec<_> = seed
+        .iter()
+        .map(|m| m.version)
+        .filter(|v| *v > 508)
+        .collect();
+    assert_eq!(newest, [511, 513, 514, 515, 516, 517, 518, 519, 520, 521]);
+    migrate_with_views(&fx, &Migrator::with_migrations(seed)).await?;
+    let mut conn = fx.scratch().await?;
+    conn.execute(
+        "GRANT SELECT ON public._sqlx_migrations, public._two_bot_migrations TO two_bot_migrator_ro",
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO members (guild_id, member_id, joined_at) VALUES ('1', '2', '2026-12-01T00:00:00.000Z');
+         INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
+         VALUES ('1', 0, 'before', 7, 'wss://made-up.invalid', now());
+         INSERT INTO retention_deletion_requests
+             (request_id, guild_id, user_id, status, requested_at, completed_at, receipt_id)
+         VALUES ('r', '1', '3', 'completed', now() - interval '1 day', now(), 'done')",
+    )
+    .await?;
+    let rows = "SELECT (SELECT jsonb_agg(to_jsonb(m) - 'stay_proven') FROM members m)
+                    || (SELECT jsonb_agg(to_jsonb(g) - 'verified_checkpoint') FROM gateway_sessions g)
+                    || (SELECT jsonb_agg(to_jsonb(r)) FROM retention_deletion_requests r)";
+    let before: Value = sqlx::query_scalar(rows).fetch_one(&mut conn).await?;
+    assert_eq!(before.as_array().unwrap().len(), 3);
+
+    let (host, db) = (&fx.host, &fx.database);
+    let plan = || {
+        fx.run(
+            "--plan",
+            Some(fx.url(&fx.rologin, db)),
+            host,
+            db,
+            RunExpect::default(),
+        )
+    };
+    let (code, planned, err) = plan().await;
+    assert_eq!(code, 0, "{err}");
+    let value = manifest(&planned);
+    assert_eq!(pending_list(&value["pending_before"]), [509]);
+    assert!(pending_list(&value["pending_store_before"]).is_empty());
+    let artifact = snapshot_plan_manifest(&planned);
+    let binding = (
+        value["plan_manifest_sha256"].as_str().unwrap(),
+        value["store_plan_manifest_sha256"].as_str().unwrap(),
+        "123456789",
+        artifact.as_str(),
+    );
+    let expect = RunExpect::bound(Some("509"), Some(""), binding);
+    let (code, applied, err) = fx
+        .run("--apply", Some(fx.url(&fx.mlogin, db)), host, db, expect)
+        .await;
+    assert_eq!(code, 0, "{err}");
+    let applied = manifest(&applied);
+    assert_eq!(applied["applied_count"], 1);
+    assert_eq!(applied["applied_store_count"], 0);
+    let mut ledger = applied["ledger_after"].as_array().unwrap().clone();
+    let late = ledger.iter().position(|row| row["version"] == 509).unwrap();
+    assert_eq!(ledger.remove(late)["success"], true);
+    assert_eq!(
+        json!(ledger),
+        value["ledger_before"],
+        "only 0509 was added to the ledger"
+    );
+    let (code, planned, err) = plan().await;
+    assert_eq!(code, 0, "{err}");
+    assert!(pending_list(&manifest(&planned)["pending_before"]).is_empty());
+
+    let after: Value = sqlx::query_scalar(rows).fetch_one(&mut conn).await?;
+    assert_eq!(after, before, "no row changed");
+    let nothing_proven: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM members WHERE stay_proven IS NOT NULL)
+            AND NOT EXISTS (SELECT FROM gateway_sessions
+                            WHERE verified_checkpoint IS NOT NULL)",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    assert!(nothing_proven, "no backfill");
+
+    let in_order = Fixture::new().await?;
+    migrate_with_views(&in_order, &MIGRATOR).await?;
+    let mut other = in_order.scratch().await?;
+    let (late, in_order_schema) = (schema(&mut conn).await?, schema(&mut other).await?);
+    assert!(late
+        .iter()
+        .any(|line| line.contains("gateway_sessions.verified_checkpoint")));
+    assert_eq!(late, in_order_schema);
+    let order: Vec<i64> = sqlx::query_scalar(
+        "SELECT version FROM _sqlx_migrations WHERE version > 508 ORDER BY installed_on",
+    )
+    .fetch_all(&mut conn)
+    .await?;
+    assert_eq!(
+        order,
+        [511, 513, 514, 515, 516, 517, 518, 519, 520, 521, 509]
+    );
+    conn.close().await?;
+    other.close().await?;
+    in_order.finish().await?;
+    fx.finish().await
+}
+
 async fn recovery_inventory(
     reader: &mut PgConnection,
     query: &str,
@@ -2576,7 +2739,10 @@ async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResul
 /// each class's own limit, name nobody, and never read a failure as zero.
 #[tokio::test]
 async fn community_facts_census_counts_what_the_first_expiry_deletes() -> TestResult {
-    use two_bot_cutover::staging_migrate::{community_facts_census, RunError, Target};
+    use two_bot_cutover::{
+        retention::{run_retention_with_cutover, RetentionMode, V12Cutover},
+        staging_migrate::{community_facts_census, RunError, Target},
+    };
 
     const FACTS: &str = "
         INSERT INTO community_facts (guild_id, event_type, source_event_id, actor_id, occurred_at,
@@ -2670,6 +2836,17 @@ async fn community_facts_census_counts_what_the_first_expiry_deletes() -> TestRe
         assert_eq!(report["v12_effective_at"], "2026-12-02T10:21:42Z");
         assert_eq!(report["classes"]["message_created"], counts(3, 2, 0));
         assert_eq!(report["classes"]["event_attended"], counts(4, 2, 0));
+        // A real run with the same v12 date deletes the counted rows and no others.
+        let v12 = V12Cutover::from_setting(report["v12_effective_at"].as_str());
+        let writer = login("agent_test").await?;
+        let sweep = run_retention_with_cutover(&writer, RetentionMode::Execute, v12, |_| HashSet::new())
+            .await
+            .map_err(|failure| format!("{failure:?}"))?;
+        writer.close().await;
+        assert_eq!((sweep.community_facts_expired, sweep.total_deleted()), (4, 4));
+        let after = community_facts_census(&reader, Target::Production, SHA).await?;
+        assert_eq!(after["classes"]["message_created"], counts(1, 0, 0));
+        assert_eq!(after["classes"]["event_attended"], counts(2, 0, 0));
         // deletion-status.yml pads to 1024 bytes. A longer report would show in the public size.
         for class in report["classes"].as_object_mut().expect("classes").values_mut() {
             *class = counts(i64::MAX as u64, i64::MAX as u64, i64::MAX as u64);
@@ -2698,7 +2875,7 @@ async fn community_facts_census_counts_what_the_first_expiry_deletes() -> TestRe
         assert_eq!(code, 2);
         assert!(err.contains("can write"), "{err}");
         let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM community_facts").fetch_one(&mut admin).await?;
-        assert_eq!(kept, 7);
+        assert_eq!(kept, 3);
         admin.close().await?;
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     }

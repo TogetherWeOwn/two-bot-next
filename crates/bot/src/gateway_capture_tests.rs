@@ -75,7 +75,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
                 &tokio::runtime::Handle::current(),
                 &RwLock::new(GatewayState::Connected),
                 &AtomicU64::new(0),
-                &AtomicU64::new(0),
+                &Default::default(),
                 &pipeline,
                 &store,
                 None,
@@ -147,7 +147,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
         .expect("checkpoint read")
         .expect("checkpoint");
     session.sequence += 1;
-    let commit = async |session: &GatewaySession| {
+    let commit = async |store: &GatewaySessionStore, session: &GatewaySession| {
         store
             .commit_dispatch_with_captures(
                 session,
@@ -159,8 +159,8 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
             .await
             .expect("lifecycle commit");
     };
-    commit(&session).await;
-    commit(&session).await;
+    commit(&store, &session).await;
+    commit(&store, &session).await;
     let stored = rows().await.expect("read lifecycle capture");
     assert_eq!(stored.len(), 3);
     assert_eq!(stored[2]["message_edited"], true);
@@ -171,14 +171,17 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
         .await
         .expect("apply erasure");
     assert!(rows().await.expect("read after erasure").is_empty());
+    // The running bot stops at its next save after an erasure. This is the next start.
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.to_string(), 1);
+    store.load_for_boot().await.expect("read at the start");
     session.sequence += 1;
-    commit(&session).await;
+    commit(&store, &session).await;
     assert_eq!(rows().await.expect("read before opt-out").len(), 1);
     opt_out_member(&privacy, &GUILD.to_string(), MEMBER, "self")
         .await
         .expect("apply opt-out");
     session.sequence += 1;
-    commit(&session).await;
+    commit(&store, &session).await;
     assert!(rows().await.expect("read after opt-out").is_empty());
     assert_eq!(
         store
@@ -225,13 +228,14 @@ async fn lifecycle_capture_persists_metadata_and_blanks_invites() {
     let write = async |sequence, kind: &str, mut payload: Value| {
         payload["guild_id"] = json!(guild.to_string());
         let packet = json!({"op": 0, "t":kind, "s":sequence, "d":payload}).to_string();
+        let mut ids = crate::gateway_lifecycle_capture::Identities::read(kind, &packet);
         let event = Event::from(
             twilight_gateway::parse(packet, EventTypeFlags::all())
                 .expect("Discord dispatch shape")
                 .expect("supported dispatch"),
         );
         let captured =
-            crate::gateway_capture::translate(guild, &event, pipeline.cache(), snapshots)
+            crate::gateway_capture::translate(guild, &event, pipeline.cache(), snapshots, &mut ids)
                 .expect("allowed event");
         store
             .commit_dispatch_with_capture(
@@ -312,6 +316,11 @@ async fn lifecycle_capture_persists_metadata_and_blanks_invites() {
     let stored = rows().await.expect("lifecycle rows");
     assert_eq!(stored.len(), 12);
     assert!(!json!(stored).to_string().contains("_sentinel"));
+    // Two more parts in a key are hashes, and one of them is made from the code.
+    let key_parts = |row: &Value| row["dedup_key"].as_str().map(|key| key.split(':').count());
+    let parts: Vec<_> = stored[..3].iter().map(key_parts).collect();
+    assert_eq!(parts, [Some(4); 3], "keys of invites without an inviter");
+    assert_eq!(key_parts(&before[0]), Some(6));
     for invite in &stored[..3] {
         assert!(invite["invite_code_hash"].is_null());
         assert!(invite["inviter_id"].is_null());
@@ -390,7 +399,7 @@ async fn legacy_capture_replaces_the_raw_projection_but_not_votes_or_lifecycle()
                 &tokio::runtime::Handle::current(),
                 &RwLock::new(GatewayState::Connected),
                 &AtomicU64::new(0),
-                &AtomicU64::new(0),
+                &Default::default(),
                 &pipeline,
                 &store,
                 None,
@@ -401,7 +410,7 @@ async fn legacy_capture_replaces_the_raw_projection_but_not_votes_or_lifecycle()
                 Arc::new(tokio::sync::Notify::new()),
                 Some(Box::new(dispatch)),
                 None,
-                Some((guild, edit.expect("message edit"))),
+                Some(Box::new((guild, edit.expect("message edit")))),
                 Some(Box::new(extra)),
                 session(sequence),
                 CHECKPOINT_IO_MAX,

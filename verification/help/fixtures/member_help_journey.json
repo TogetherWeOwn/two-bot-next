@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "mode": "offline-replay",
+  "build_sha": "6832dbf97059518f6eda2142beb3502eea870f60",
+  "guild_id": "1545644954272137297",
+  "application_id": "1469137636663758888",
+  "actor": {
+    "alias": "synthetic-member-01",
+    "role": "member",
+    "permissions_bitmask": 0
+  },
+  "steps": [
+    {
+      "step_id": "invoke_help",
+      "command": "help",
+      "duration_ms": 12,
+      "replies": [
+        {
+          "ephemeral": true,
+          "allowed_mentions": {
+            "parse": []
+          },
+          "content": "[Terms of Use](<https://togetherweown.com/terms>) · [Privacy Policy](<https://togetherweown.com/privacy>)",
+          "embeds": [
+            {
+              "type": "rich",
+              "title": "Together We Own help",
+              "description": "**Server commands** (7 live)\nThis is the last confirmed command list. Your picker hides gated commands you cannot use.\n\n**Check your progress** · Run `/rank` to see your XP, level, and server rank.",
+              "color": 16751670,
+              "footer": {
+                "text": "Together We Own · Help",
+                "icon_url": "https://imagedelivery.net/cNVnKlHCCMxI9vqDkwBbUQ/two-icon1-dark512-4469ca165f03/public"
+              },
+              "fields": [
+                {
+                  "name": "Leveling",
+                  "value": "/rank · /leaderboard",
+                  "inline": false
+                },
+                {
+                  "name": "Discovery",
+                  "value": "/help",
+                  "inline": false
+                },
+                {
+                  "name": "Privacy",
+                  "value": "/privacy",
+                  "inline": false
+                },
+                {
+                  "name": "Pickers",
+                  "value": "/reopen",
+                  "inline": false
+                },
+                {
+                  "name": "Welcome preview",
+                  "value": "Needs Manage Server\n/welcome-preview",
+                  "inline": false
+                },
+                {
+                  "name": "Game activity (private, live guild unavailable)",
+                  "value": "Needs Manage Server\n/game-mix",
+                  "inline": false
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "step_id": "follow_listed_command",
+      "command": "rank",
+      "duration_ms": 9,
+      "replies": [
+        {
+          "ephemeral": true,
+          "allowed_mentions": {
+            "parse": []
+          },
+          "content": "**Synthetic Member**\nLevel **5** · Rank **#1** of **1**\nXP **1,500** · 350/475 this level · **125** to level 6",
+          "embeds": []
+        }
+      ]
+    }
+  ]
+}

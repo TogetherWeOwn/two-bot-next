@@ -33,20 +33,23 @@
 //! concurrent write cannot slip between count and delete, with a 5-second
 //! lock timeout and a 15-second statement timeout. Opt-out and opt-in share
 //! a transaction-scoped advisory lock per pair. An already-suppressed pair
-//! skips the purge locks and writes no new receipt; a first opt-out still
+//! skips the purge locks and writes no new receipt, but its suppression row
+//! takes the time of the new request: a rollback import must not end an opt-out
+//! that the member or an operator has just confirmed. A first opt-out still
 //! writes a receipt even when there are no stored rows to purge.
 
+pub mod restored;
 pub mod steam_import;
 
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{Acquire, PgConnection, Postgres, Transaction};
 use two_bot_core::privacy::lock_member_change;
 
 use crate::db::CutoverDb;
-use crate::member_erasure::{plan, TableCount};
+use crate::member_erasure::{plan, TableCount, TablePlan};
 use crate::retention::CAPTURE_AUDIT;
 
 /// The tables an opt-out purges, in count/delete order. Predicates are the
-/// reviewed erasure-plan entries, narrowed in `opt_out` where an opt-out
+/// reviewed erasure-plan entries, narrowed in `purge_predicates` where an opt-out
 /// keeps rows that an erasure deletes. `member_ranks` is not here: it mirrors
 /// Discord roles, including Member roles that staff granted.
 const PURGE_TABLES: [&str; 19] = [
@@ -71,6 +74,9 @@ const PURGE_TABLES: [&str; 19] = [
     "xp_cooldowns",
 ];
 
+/// Who is opted out, and the receipts.
+pub(crate) const CHOICE_TABLES: [&str; 2] = ["privacy_opt_out_audit", "privacy_opt_outs"];
+
 fn valid_identity(guild: &str, member: &str) -> bool {
     crate::is_snowflake(guild)
         && crate::is_snowflake(member)
@@ -84,6 +90,16 @@ fn valid_actor(actor: &str) -> bool {
 
 const SUPPRESSED_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)";
+/// Does nothing if the pair is not suppressed. Whatever the clock says, the time is later
+/// than before, than every receipt of the pair and than the last position that the bot
+/// saved. A rollback import and `repeat-privacy` know a confirmed opt-out by it, and that
+/// it was confirmed here and not before the backup.
+const CONFIRM_SQL: &str = "UPDATE privacy_opt_outs SET opted_out_at = GREATEST(clock_timestamp(),
+         interval '1 microsecond' + GREATEST(opted_out_at,
+             (SELECT max(opted_out_at) FROM privacy_opt_out_audit
+              WHERE guild_id = $1 AND member_id = $2),
+             (SELECT max(updated_at) FROM gateway_sessions)))
+     WHERE guild_id = $1 AND member_id = $2";
 const RECENT_OPT_OUT_SQL: &str = "SELECT EXISTS(SELECT 1 FROM privacy_opt_out_audit
       WHERE guild_id = $1 AND member_id = $2
       AND opted_out_at > clock_timestamp() - make_interval(mins => $3))";
@@ -98,9 +114,10 @@ pub enum OptOutOutcome {
 
 /// Purge the member's analytics rows for the guild, install guild-scoped
 /// suppression, and write exactly one audit receipt — all in one
-/// transaction. Already-suppressed pairs return zero per-table counts and
-/// write no receipt. Operator calls have no cooldown. Never puts the subject
-/// ID, counts or content into the audit actor label: `actor` is
+/// transaction. Already-suppressed pairs return zero per-table counts, write no
+/// receipt and only renew the time of the suppression. Operator calls have no
+/// cooldown. Never puts the subject ID, counts or content into the audit actor
+/// label: `actor` is
 /// operator-supplied attribution (nonempty, at most 128 characters, no
 /// control characters, never a secret).
 pub async fn opt_out_member(
@@ -173,6 +190,20 @@ pub async fn lock_analytics_settings(
     Ok(())
 }
 
+/// What an opt-out deletes, in this order, with the columns of the erasure plan.
+pub(crate) fn purge_plan() -> Result<Vec<TablePlan>, sqlx::Error> {
+    let mut reviewed = plan().tables;
+    let predicates = purge_predicates()?;
+    let entries = predicates.into_iter().filter_map(|(table, predicate)| {
+        let at = reviewed.iter().position(|entry| entry.table == table)?;
+        Some(TablePlan {
+            predicate,
+            ..reviewed.swap_remove(at)
+        })
+    });
+    Ok(entries.collect())
+}
+
 async fn opt_out(
     db: &CutoverDb,
     guild: &str,
@@ -188,6 +219,42 @@ async fn opt_out(
     if !valid_actor(actor) {
         return Err(sqlx::Error::InvalidArgument("invalid opt-out actor".into()));
     }
+    let mut tx = begin_member_change(db, guild, member).await?;
+    let mut asked_again = tx.begin().await?;
+    if confirm(&mut asked_again, guild, member).await? {
+        asked_again.commit().await?;
+        tx.commit().await?;
+        return Ok(OptOutOutcome::AlreadyOptedOut);
+    }
+    // Also lets go of `privacy_opt_outs`, which `purge` must not have before its other tables.
+    asked_again.rollback().await?;
+    if let Some(minutes) = cooldown_minutes {
+        let recent: bool = sqlx::query_scalar(RECENT_OPT_OUT_SQL)
+            .bind(guild)
+            .bind(member)
+            .bind(minutes)
+            .fetch_one(&mut *tx)
+            .await?;
+        if recent {
+            tx.commit().await?;
+            return Ok(OptOutOutcome::Cooldown);
+        }
+    }
+    let counts = purge(&mut tx, guild, member, &purge_predicates()?).await?;
+    sqlx::query(
+        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(guild)
+    .bind(member)
+    .execute(&mut *tx)
+    .await?;
+    write_receipt(&mut tx, guild, member, actor).await?;
+    tx.commit().await?;
+    Ok(OptOutOutcome::OptedOut(counts))
+}
+
+/// Each purge table with the reviewed erasure predicate for `(guild, member)`.
+fn purge_predicates() -> Result<Vec<(&'static str, String)>, sqlx::Error> {
     let reviewed = plan();
     let mut predicates = Vec::with_capacity(PURGE_TABLES.len());
     for table in PURGE_TABLES {
@@ -205,47 +272,49 @@ async fn opt_out(
         };
         predicates.push((table, predicate));
     }
-    let mut tx = begin_member_change(db, guild, member).await?;
-    let suppressed: bool = sqlx::query_scalar(SUPPRESSED_SQL)
-        .bind(guild)
-        .bind(member)
-        .fetch_one(&mut *tx)
-        .await?;
-    if suppressed {
-        tx.commit().await?;
-        return Ok(OptOutOutcome::AlreadyOptedOut);
-    }
-    if let Some(minutes) = cooldown_minutes {
-        let recent: bool = sqlx::query_scalar(RECENT_OPT_OUT_SQL)
-            .bind(guild)
-            .bind(member)
-            .bind(minutes)
-            .fetch_one(&mut *tx)
-            .await?;
-        if recent {
-            tx.commit().await?;
-            return Ok(OptOutOutcome::Cooldown);
-        }
-    }
-    let mut locked: Vec<&str> = Vec::with_capacity(PURGE_TABLES.len() + 2);
-    locked.extend(PURGE_TABLES.iter().copied());
-    locked.push("privacy_opt_outs");
-    locked.push("privacy_opt_out_audit");
-    locked.sort_unstable();
+    Ok(predicates)
+}
+
+/// Keep new rows out of these tables until the transaction ends, `last` after the others.
+///
+/// Whatever deletes a member's rows takes its tables in the order of their names, and a bot
+/// saves its position in `gateway_sessions` after the rows that go with it. While everybody
+/// keeps to that order, no two can wait for each other. So hold no other table before this.
+pub(crate) async fn lock_tables<'a>(
+    conn: &mut PgConnection,
+    tables: impl IntoIterator<Item = &'a str>,
+    last: &[&'a str],
+) -> Result<(), sqlx::Error> {
+    let mut tables: Vec<&str> = tables
+        .into_iter()
+        .filter(|table| !last.contains(table))
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables.extend(last);
     let lock = format!(
         "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
-        locked.join(", ")
+        tables.join(", ")
     );
-    sqlx::query(sqlx::AssertSqlSafe(lock))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(lock)).execute(conn).await?;
+    Ok(())
+}
+
+/// Delete what an opt-out deletes, under the locks that keep new rows out.
+async fn purge(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    member: &str,
+    predicates: &[(&str, String)],
+) -> Result<Vec<TableCount>, sqlx::Error> {
+    lock_tables(tx, PURGE_TABLES.into_iter().chain(CHOICE_TABLES), &[]).await?;
     let mut counts = Vec::with_capacity(predicates.len());
-    for (table, predicate) in &predicates {
+    for (table, predicate) in predicates {
         let sql = format!("SELECT count(*) FROM {table} WHERE {predicate}");
         let rows = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
             .bind(guild)
             .bind(member)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         counts.push(TableCount {
             table: (*table).to_owned(),
@@ -257,7 +326,7 @@ async fn opt_out(
         let deleted = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(guild)
             .bind(member)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
         if deleted != count.rows as u64 {
@@ -266,13 +335,15 @@ async fn opt_out(
             ));
         }
     }
-    sqlx::query(
-        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(guild)
-    .bind(member)
-    .execute(&mut *tx)
-    .await?;
+    Ok(counts)
+}
+
+async fn write_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    member: &str,
+    actor: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor, opted_out_at)
          VALUES ($1, $2, $3, clock_timestamp())",
@@ -280,10 +351,9 @@ async fn opt_out(
     .bind(guild)
     .bind(member)
     .bind(actor)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
-    Ok(OptOutOutcome::OptedOut(counts))
+    Ok(())
 }
 
 /// Remove the guild-scoped suppression row (opt-back-in). Returns true when
@@ -323,6 +393,34 @@ pub async fn is_opted_out(db: &CutoverDb, guild: &str, member: &str) -> Result<b
         .fetch_one(db.pool())
         .await?;
     Ok(exists)
+}
+
+/// Renew the opt-out of a suppressed pair. Returns false, with nothing written, when
+/// the pair is not suppressed. For a request that cannot start an opt-out by itself.
+pub async fn confirm_opt_out(
+    db: &CutoverDb,
+    guild: &str,
+    member: &str,
+) -> Result<bool, sqlx::Error> {
+    if !valid_identity(guild, member) {
+        return Err(sqlx::Error::InvalidArgument(
+            "invalid opt-out identity".into(),
+        ));
+    }
+    let mut tx = begin_member_change(db, guild, member).await?;
+    let suppressed = confirm(&mut tx, guild, member).await?;
+    tx.commit().await?;
+    Ok(suppressed)
+}
+
+/// The caller holds the pair lock.
+async fn confirm(conn: &mut PgConnection, guild: &str, member: &str) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(CONFIRM_SQL)
+        .bind(guild)
+        .bind(member)
+        .execute(conn)
+        .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 /// The guild's analytics switches as `(presence, activity, voice)`. A guild

@@ -931,17 +931,15 @@ async fn missing_nonce_or_claim_storage_prevents_any_effect() {
     db.close().await.unwrap();
 }
 
-fn unknown_persist_failures(start: usize) -> Vec<String> {
-    crate::tracing_capture::global().text()[start..]
-        .lines()
+fn unknown_persist_failures(logs: &str) -> Vec<String> {
+    logs.lines()
         .filter(|line| line.contains(r#"msg="internal_action_unknown_state_persist_failed""#))
         .map(str::to_owned)
         .collect()
 }
 
-fn terminal_persist_failures(start: usize) -> Vec<String> {
-    crate::tracing_capture::global().text()[start..]
-        .lines()
+fn terminal_persist_failures(logs: &str) -> Vec<String> {
+    logs.lines()
         .filter(|line| line.contains(r#"msg="internal_action_terminal_persist_failed""#))
         .map(str::to_owned)
         .collect()
@@ -954,7 +952,7 @@ async fn member_preclaim_malformed_emits_no_terminal_diagnostic() {
     let _tracing = TRACING_DIAGNOSTIC_LOCK.lock().await;
     let _flag = ADD_MEMBER_FLAG_LOCK.lock().await;
     set_add_member_flag(true);
-    let start = crate::tracing_capture::global().text().len();
+    let mark = crate::tracing_capture::global().mark();
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     let app = router(state(db.pool().clone(), effect.clone()));
     for (raw, intent) in [
@@ -973,8 +971,9 @@ async fn member_preclaim_malformed_emits_no_terminal_diagnostic() {
         assert!(!body.to_string().contains("fixture-oauth"));
     }
     assert_eq!(effect.calls(), 0);
-    assert_eq!(terminal_persist_failures(start).len(), 0);
-    assert_eq!(unknown_persist_failures(start).len(), 0);
+    let logs = mark.text();
+    assert_eq!(terminal_persist_failures(&logs).len(), 0);
+    assert_eq!(unknown_persist_failures(&logs).len(), 0);
     let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM internal_idempotency")
         .fetch_one(db.pool())
         .await
@@ -1416,8 +1415,26 @@ async fn web_jobs_receiver_authenticates_and_only_mutates_events_in_its_guild() 
     .await;
     assert_eq!(replay["error"]["code"], "replayed");
     let cancel = r#"{"action":"event.cancel","event_key":"web-jobs-fixture"}"#;
-    let (status, _, _) = answer(app, request(cancel, &nonce(), "scope-cancel", now)).await;
+    let (status, _, _) = answer(app.clone(), request(cancel, &nonce(), "scope-cancel", now)).await;
     assert_eq!(status, StatusCode::OK);
+    for (guild, expected) in [
+        (live, StatusCode::OK),
+        (staging_guild(), StatusCode::FORBIDDEN),
+    ] {
+        let hides = json!({"action": LEADERBOARD_HIDES_SYNC_ACTION, "guild_id": guild,
+            "as_of": two_bot_core::format_iso_millis(now_ms() as i64), "member_ids": []});
+        let (status, _, _) = answer(
+            app.clone(),
+            request(
+                &hides.to_string(),
+                &nonce(),
+                "unused-for-a-keyless-action",
+                now,
+            ),
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
     let store = InternalActionStore::new(db.pool().clone());
     assert!(store
         .event_id_for_key(staging_guild(), "web-jobs-fixture")

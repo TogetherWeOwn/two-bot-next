@@ -335,10 +335,11 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
     );
     expire_actor_window(&pool).await;
     assert!(
-        store::claim_text_attempt(&pool, "2222", "3333", "faq", 61, &two_bot_core::now_iso())
+        store::queue_text_attempt(&pool, "2222", "3333", "faq", 61, &two_bot_core::now_iso())
             .await
             .unwrap()
     );
+    assert!(store::start_text_attempt(&pool, 61).await.unwrap());
     assert_eq!(
         restarted
             .handle_message(&message(61, "!faq"), Unmatched, true, Some("Test guild"))
@@ -347,6 +348,24 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
         TextCommandOutcome::AlreadyAttempted
     );
     assert_eq!(mock.requests().len(), 1);
+
+    // A process that stopped while the member waited for a turn sent nothing.
+    expire_actor_window(&pool).await;
+    assert!(
+        store::queue_text_attempt(&pool, "2222", "3333", "faq", 62, &two_bot_core::now_iso())
+            .await
+            .unwrap()
+    );
+    let repeated = message(62, "!faq");
+    let another = runtime(pool.clone(), &mock, true);
+    let (a, b) = tokio::join!(
+        restarted.handle_message(&repeated, Unmatched, true, Some("Test guild")),
+        another.handle_message(&repeated, Unmatched, true, Some("Test guild")),
+    );
+    let outcomes = [a.unwrap(), b.unwrap()];
+    assert!(outcomes.contains(&TextCommandOutcome::Delivered));
+    assert!(outcomes.contains(&TextCommandOutcome::AlreadyAttempted));
+    assert_eq!(mock.requests().len(), 2);
     mock.shutdown().await;
     pool.close().await;
 }
@@ -448,6 +467,405 @@ async fn two_processes_answer_an_actor_once_per_cooldown() {
 
     mock.shutdown().await;
     other_pool.close().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// `message` as a process left it that stopped `age` seconds ago while it waited.
+async fn left_queued(pool: &sqlx::PgPool, message: u64, age: i32) {
+    let now = two_bot_core::now_iso();
+    assert!(
+        store::queue_text_attempt(pool, "2222", "3333", "faq", message, &now)
+            .await
+            .unwrap()
+    );
+    sqlx::query(
+        "UPDATE automation_audit_log SET created_at = created_at - make_interval(secs => $2)
+         WHERE id = $1",
+    )
+    .bind(format!("custom:text:attempt:{message}"))
+    .bind(f64::from(age))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// When the window of a stored attempt started, and how far the attempt got.
+async fn stored_attempt(pool: &sqlx::PgPool, message: u64) -> (String, String) {
+    sqlx::query_as("SELECT created_at::text, reason FROM automation_audit_log WHERE id = $1")
+        .bind(format!("custom:text:attempt:{message}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A repeat that comes after a restart is a new use of the command, so it takes the
+/// member's window in every process.
+#[tokio::test]
+async fn a_repeat_of_a_queued_command_shares_the_cooldown_with_other_processes() {
+    use TextCommandOutcome::{AlreadyAttempted, CoolingDown, Delivered};
+    let db = lane_database().await;
+    let pool = db.pool();
+    let other_pool = db.independent_pool().await.expect("second process pool");
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    let mut wrong = Vec::new();
+    for (round, age) in [60, 4, 60, 4, 60, 4].into_iter().enumerate() {
+        let id = 7000 + round as u64 * 10;
+        let start = || {
+            (
+                runtime(pool.clone(), &mock, true),
+                runtime(other_pool.clone(), &mock, true),
+            )
+        };
+
+        // The repeat first, then another message to the other process. The old window
+        // of the 4 second old attempt would end before the new one does.
+        left_queued(pool, id, age).await;
+        let (a, b) = start();
+        let sent = mock.requests().len();
+        let first = say(&a, message(id, "!faq")).await;
+        if age == 4 {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+        }
+        let second = say(&b, message(id + 1, "!faq")).await;
+        if (&first, &second) != (&Ok(Delivered), &Ok(CoolingDown))
+            || mock.requests().len() != sent + 1
+        {
+            wrong.push(format!("repeat first, {age} s: {first:?}, {second:?}"));
+        }
+
+        // The other way around. The refused repeat stays unsent and takes no window.
+        age_stored_attempts(pool).await;
+        left_queued(pool, id + 2, age + 5).await;
+        let before = stored_attempt(pool, id + 2).await;
+        let (a, b) = start();
+        let sent = mock.requests().len();
+        let first = say(&b, message(id + 3, "!faq")).await;
+        let second = say(&a, message(id + 2, "!faq")).await;
+        if (&first, &second) != (&Ok(Delivered), &Ok(CoolingDown))
+            || mock.requests().len() != sent + 1
+            || stored_attempt(pool, id + 2).await != before
+        {
+            wrong.push(format!("repeat second, {age} s: {first:?}, {second:?}"));
+        }
+
+        // Both at the same moment.
+        age_stored_attempts(pool).await;
+        left_queued(pool, id + 4, age + 5).await;
+        let (a, b) = start();
+        let sent = mock.requests().len();
+        let (first, second) = tokio::join!(
+            say(&a, message(id + 4, "!faq")),
+            say(&b, message(id + 5, "!faq")),
+        );
+        let outcomes = [first, second];
+        if !outcomes.contains(&Ok(Delivered))
+            || !outcomes.contains(&Ok(CoolingDown))
+            || mock.requests().len() != sent + 1
+        {
+            wrong.push(format!("same moment, {age} s: {outcomes:?}"));
+        }
+
+        // The same repeat to both processes: one answer, then one window.
+        age_stored_attempts(pool).await;
+        left_queued(pool, id + 6, age + 5).await;
+        let (a, b) = start();
+        let sent = mock.requests().len();
+        let (first, second) = tokio::join!(
+            say(&a, message(id + 6, "!faq")),
+            say(&b, message(id + 6, "!faq")),
+        );
+        let outcomes = [first, second];
+        let started = stored_attempt(pool, id + 6).await;
+        let third = say(&start().1, message(id + 7, "!faq")).await;
+        let again = say(&start().0, message(id + 6, "!faq")).await;
+        if !outcomes.contains(&Ok(Delivered))
+            || !outcomes.contains(&Ok(AlreadyAttempted))
+            || (&third, &again) != (&Ok(CoolingDown), &Ok(AlreadyAttempted))
+            || mock.requests().len() != sent + 1
+            || stored_attempt(pool, id + 6).await != started
+        {
+            wrong.push(format!(
+                "one repeat to both, {age} s: {outcomes:?}, {third:?}, {again:?}"
+            ));
+        }
+
+        // The window ends.
+        age_stored_attempts(pool).await;
+        let (_, b) = start();
+        assert_eq!(say(&b, message(id + 8, "!faq")).await, Ok(Delivered));
+        age_stored_attempts(pool).await;
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    mock.shutdown().await;
+    other_pool.close().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// After a restart Discord repeats a member's messages: one that may already have been
+/// answered, one that still waits, and one that the cooldown refused.
+#[tokio::test]
+async fn a_repeat_of_a_started_command_leaves_the_waiting_one_its_turn() {
+    use TextCommandOutcome::{AlreadyAttempted, CoolingDown, Delivered};
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    // Seconds since the waiting command took the stored window: it ended, or it still
+    // refuses the member's other messages.
+    for (started, age, refusal) in [(8000, 60, AlreadyAttempted), (8010, 1, CoolingDown)] {
+        let (waiting, refused) = (started + 1, started + 2);
+        left_queued(pool, started, age + 6).await;
+        assert!(store::start_text_attempt(pool, started).await.unwrap());
+        left_queued(pool, waiting, age).await;
+        let bot_pool = db.independent_pool().await.expect("restarted bot pool");
+        let bot = runtime(bot_pool.clone(), &mock, true);
+        let sent = mock.requests().len();
+
+        // The first repeat is still being looked up when the others arrive.
+        let mut slow = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE automation_audit_log IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *slow)
+            .await
+            .unwrap();
+        let (first, (second, third, ())) =
+            tokio::join!(say(&bot, message(started, "!faq")), async {
+                until_a_lookup_waits(&mut slow).await;
+                tokio::join!(
+                    say(&bot, message(waiting, "!faq")),
+                    say(&bot, message(refused, "!faq")),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        slow.commit().await.unwrap();
+                    },
+                )
+            });
+        assert_eq!(
+            [first, second, third],
+            [Ok(refusal), Ok(Delivered), Ok(CoolingDown)],
+            "the started, the waiting and the refused command, {age} s"
+        );
+        let answers = bodies(&mock);
+        assert_eq!(answers.len(), sent + 1);
+        assert_eq!(answers[sent]["nonce"], waiting);
+
+        // The answer takes the member's window in every process, and this one refuses
+        // without its database.
+        let other = runtime(pool.clone(), &mock, true);
+        assert_eq!(
+            say(&other, message(started + 3, "!faq")).await,
+            Ok(CoolingDown)
+        );
+        bot_pool.close().await;
+        for id in [started, refused, started + 4] {
+            assert_eq!(say(&bot, message(id, "!faq")).await, Ok(CoolingDown));
+        }
+        assert_eq!(mock.requests().len(), sent + 1);
+        age_stored_attempts(pool).await;
+    }
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// Messages that wait for a lookup of their member are refused with it, without lookups of
+/// their own.
+#[tokio::test]
+async fn a_refused_lookup_answers_for_the_messages_that_waited_for_it() {
+    use TextCommandOutcome::CoolingDown;
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    left_queued(pool, 8100, 1).await;
+    let bot = runtime(pool.clone(), &mock, true);
+
+    let mut slow = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE automation_audit_log IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *slow)
+        .await
+        .unwrap();
+    let (first, (second, third, ())) = tokio::join!(say(&bot, message(8101, "!faq")), async {
+        until_a_lookup_waits(&mut slow).await;
+        // A lookup of its own would find no command and ignore the message.
+        sqlx::query("UPDATE automation_commands SET enabled = FALSE")
+            .execute(&mut *slow)
+            .await
+            .unwrap();
+        tokio::join!(
+            say(&bot, message(8102, "!faq")),
+            say(&bot, message(8103, "!faq")),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                slow.commit().await.unwrap();
+            },
+        )
+    });
+    assert_eq!([first, second, third], [const { Ok(CoolingDown) }; 3]);
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// The lookup of one message is stuck for longer than the cooldown. What is sent
+/// meanwhile counts from when it was sent.
+#[tokio::test]
+async fn messages_behind_a_stuck_lookup_count_from_when_they_were_sent() {
+    use TextCommandOutcome::{CoolingDown, Delivered};
+    let db = lane_database().await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    let (refused, answered) = tokio::join!(
+        // An attempt from a second ago refuses the stuck lookup. Its window ends 4 s
+        // from now, so it covers the message after 2 s and not the one after 6.5 s.
+        behind_a_stuck_lookup(&db, &mock, 3333, 8201, Some(8200)),
+        // Nothing refuses the stuck lookup. Its own window ends after 5 s.
+        behind_a_stuck_lookup(&db, &mock, 4444, 8301, None),
+    );
+    assert_eq!(
+        (refused, answered),
+        (
+            [Ok(CoolingDown), Ok(CoolingDown), Ok(Delivered)],
+            [Ok(Delivered), Ok(CoolingDown), Ok(Delivered)],
+        ),
+        "behind a refused lookup, and behind an answered one"
+    );
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// An unknown `!word` takes the member's window in memory only. The message that waits
+/// behind its slow lookup was sent inside that window, also if another member's message
+/// comes after the window ended and before the wait does.
+#[tokio::test]
+async fn another_member_does_not_end_the_window_of_a_waiting_message() {
+    use TextCommandOutcome::{CoolingDown, Delivered, Ignored};
+    let db = lane_database().await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    left_queued(db.pool(), 8400, 60).await;
+    let bot_pool = patient_pool(&db).await;
+    let bot = runtime(bot_pool.clone(), &mock, true);
+    let mut slow = db.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE automation_commands IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *slow)
+        .await
+        .unwrap();
+    let send = |id: u64, member: u64, content: &str, after: u64| {
+        let (bot, mut input) = (bot.clone(), message(id, content));
+        input.author.id = Id::new(member);
+        async move {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            say(&bot, input).await
+        }
+    };
+    let (unknown, waiting, other, ()) = tokio::join!(
+        send(8401, 3333, "!nothing", 0),
+        send(8402, 3333, "!faq", 500),
+        send(8403, 4444, "!faq", 5_100),
+        async {
+            tokio::time::sleep(Duration::from_millis(5_300)).await;
+            slow.commit().await.unwrap();
+        },
+    );
+    assert_eq!(
+        (unknown, waiting, other),
+        (Ok(Ignored), Ok(CoolingDown), Ok(Delivered))
+    );
+    bot_pool.close().await;
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// A pool whose statements may take as long as the bot's own.
+async fn patient_pool(db: &two_bot_testsupport::TestDatabase) -> sqlx::PgPool {
+    let options = db.pool().connect_options().as_ref().clone();
+    PgPoolOptions::new()
+        .connect_with(options.options([("statement_timeout", "15000ms")]))
+        .await
+        .unwrap()
+}
+
+/// Messages of one member at once, after 2 s and after 6.5 s. The first lookup is stuck
+/// for 6.8 s.
+async fn behind_a_stuck_lookup(
+    db: &two_bot_testsupport::TestDatabase,
+    mock: &MockRest,
+    member: u64,
+    first: u64,
+    prior: Option<u64>,
+) -> [Result<TextCommandOutcome, String>; 3] {
+    let bot_pool = patient_pool(db).await;
+    let bot = runtime(bot_pool.clone(), mock, true);
+    let mut stuck = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("custom:text:attempt:2222:{member}"))
+        .execute(&mut *stuck)
+        .await
+        .unwrap();
+    // Queue the prior attempt only after setup finishes so pool connect and
+    // lock acquisition do not consume the remaining 4 s cooldown window.
+    if let Some(prior) = prior {
+        left_queued(db.pool(), prior, 1).await;
+    }
+    let send = |id: u64, after: u64| {
+        let (bot, mut input) = (bot.clone(), message(id, "!faq"));
+        input.author.id = Id::new(member);
+        async move {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            say(&bot, input).await
+        }
+    };
+    let (a, b, c, ()) = tokio::join!(
+        send(first, 0),
+        send(first + 1, 2_000),
+        send(first + 2, 6_500),
+        async {
+            tokio::time::sleep(Duration::from_millis(6_800)).await;
+            stuck.commit().await.unwrap();
+        },
+    );
+    bot_pool.close().await;
+    [a, b, c]
+}
+
+/// Returns once another connection waits for the attempts that `holder` has locked.
+async fn until_a_lookup_waits(holder: &mut sqlx::PgConnection) {
+    let waits = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks
+             WHERE relation = 'automation_audit_log'::regclass AND NOT granted)",
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), waits)
+        .await
+        .expect("a lookup waits");
+}
+
+/// The window moves only to a later repeat, and only until the send may start.
+#[tokio::test]
+async fn repeats_stop_moving_the_window_once_the_send_may_start() {
+    let db = lane_database().await;
+    let pool = db.pool();
+    let at = |second: u32| format!("2026-10-01T00:00:{second:02}Z");
+    let queue = |second| {
+        let at = at(second);
+        async move {
+            store::queue_text_attempt(pool, "2222", "3333", "faq", 90, &at)
+                .await
+                .unwrap()
+        }
+    };
+    let window = || async move { stored_attempt(pool, 90).await.0[17..19].to_owned() };
+    assert!(queue(10).await);
+    assert!(queue(20).await);
+    assert_eq!(window().await, "20");
+    assert!(queue(15).await, "a late writer may still wait");
+    assert_eq!(window().await, "20", "but moves nothing back");
+    assert!(store::start_text_attempt(pool, 90).await.unwrap());
+    assert!(!queue(30).await);
+    assert!(!store::start_text_attempt(pool, 90).await.unwrap());
+    assert_eq!(window().await, "20");
     db.close().await.expect("drop only the owned test database");
 }
 

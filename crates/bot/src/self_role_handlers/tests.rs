@@ -317,8 +317,8 @@ async fn selects_accept_empty_but_refuse_duplicate_unknown_or_excess_options() {
 async fn reaction_partials_mint_unique_identity_before_work_and_match_deleted_custom_emoji() {
     let mut service = service(PanelMode::Reaction);
     let event = reaction();
-    let first = service.reaction_input(&event, false).unwrap();
-    let second = service.reaction_input(&event, true).unwrap();
+    let first = service.reaction_input(&event, false, "session", 1).unwrap();
+    let second = service.reaction_input(&event, true, "session", 2).unwrap();
     assert_ne!(first.request.event_id, second.request.event_id);
     assert_ne!(first.request.event_order, second.request.event_order);
     assert!(matches!(
@@ -327,10 +327,10 @@ async fn reaction_partials_mint_unique_identity_before_work_and_match_deleted_cu
     ));
     let mut bad = event.clone();
     bad.guild_id = None;
-    assert!(service.reaction_input(&bad, false).is_none());
+    assert!(service.reaction_input(&bad, false, "session", 1).is_none());
     bad = event.clone();
     bad.user_id = Id::new(BOT);
-    assert!(service.reaction_input(&bad, false).is_none());
+    assert!(service.reaction_input(&bad, false, "session", 1).is_none());
     service.panels[0].options[0].emoji = Some("<:chess:100000000000000010>".into());
     let mut custom = event;
     custom.emoji = EmojiReactionType::Custom {
@@ -338,7 +338,9 @@ async fn reaction_partials_mint_unique_identity_before_work_and_match_deleted_cu
         id: Id::new(100_000_000_000_000_010),
         name: None,
     };
-    assert!(service.reaction_input(&custom, false).is_some());
+    assert!(service
+        .reaction_input(&custom, false, "session", 1)
+        .is_some());
 }
 
 /// Run one admission outcome in its component flow with the production log

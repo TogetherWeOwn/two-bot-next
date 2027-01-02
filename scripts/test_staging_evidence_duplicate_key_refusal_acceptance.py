@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import io
 import json
 import socket
 import struct
@@ -8,7 +7,6 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 

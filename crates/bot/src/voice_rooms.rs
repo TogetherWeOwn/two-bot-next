@@ -25,6 +25,7 @@ use crate::event_capture::{Capture, RoomEvent};
 use crate::voice_room_plan::{
     category_room_ids, plan_room_diagnosed, RoomPlanError, RoomPlanInput, BOT_ROOM_ACCESS,
 };
+use futures_util::FutureExt;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tracing::{debug, error, info, warn};
@@ -54,6 +55,7 @@ use twilight_model::{
     },
     util::Timestamp,
 };
+use two_bot_core::temporal::Span;
 use two_bot_core::voice_presence::MemberPresence;
 use two_bot_core::{
     evaluate_permissions as evaluate_health,
@@ -5831,6 +5833,10 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     /// Executes at most one write, releasing the guild lane on every outcome.
     /// `now_ms` is a monotonic actor clock, not a wall-clock timestamp.
     pub async fn dispatch_one(&mut self, now_ms: u64) -> bool {
+        self.dispatch_at(now_ms, tokio::time::Instant::now()).await
+    }
+
+    async fn dispatch_at(&mut self, now_ms: u64, started: tokio::time::Instant) -> bool {
         if self.halted {
             self.finish_pending_joins();
             return false;
@@ -5877,7 +5883,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             }
             return self.dispatch_voice_status(now_ms).await;
         };
-        let started = tokio::time::Instant::now();
         match action.action.clone() {
             RoomAction::CreateRoom {
                 name,
@@ -7465,7 +7470,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
 /// a paused-time test advances it only with virtual time: a std instant leaks
 /// real wall time into the retry deadline and makes a slow runner miss it.
 fn elapsed_ms(now_ms: u64, started: tokio::time::Instant) -> u64 {
-    now_ms.saturating_add(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    now_ms.saturating_add(Span::from(started.elapsed()).ceil_millis())
 }
 
 /// Gateway-loop sink for voice events. The shard runner calls [`VoiceEventSink::handle`]
@@ -9425,17 +9430,197 @@ async fn load_actor_worker<S: RoomPersistence, H: RoomWrites>(
     }
 }
 
-/// Fair-scheduling bound for the per-guild actor loop: at most this many
-/// consecutive inbox turns before a ready dispatch, timer or maintenance
-/// branch runs. The inbox branch is parked once the count is reached, so
-/// sustained benign churn cannot starve already-ready dispatch or due
-/// maintenance; the count resets on any timer or maintenance turn, or on
-/// a dispatch turn that neither progresses nor leaves maintenance due,
-/// while a progressing dispatch keeps the inbox parked so a create runs
-/// with its priority move. Exposed as the
-/// `two_bot_voice_actor_inbox_turn_bound` gauge; the inbox/dispatch turn
-/// counters beside it tell inbox activity apart from dispatch progress.
+/// Fair-scheduling cap for the per-guild actor loop: at most this many
+/// consecutive inbox turns before the round advances to ready dispatch,
+/// maintenance, or timer work. Exposed as the
+/// `two_bot_voice_actor_inbox_turn_bound` gauge.
 const VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS: u8 = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ActorBranch {
+    Inbox,
+    Dispatch,
+    Maintenance,
+    Timer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ActorScheduler {
+    next_branch: ActorBranch,
+    inbox_turns: u8,
+    dispatch_ready: bool,
+    maintenance_ready: bool,
+    complete_join_pair: bool,
+}
+
+impl ActorScheduler {
+    const fn new() -> Self {
+        Self {
+            next_branch: ActorBranch::Inbox,
+            inbox_turns: 0,
+            dispatch_ready: false,
+            maintenance_ready: false,
+            complete_join_pair: false,
+        }
+    }
+
+    const fn turn_order(&self) -> [ActorBranch; 4] {
+        match self.next_branch {
+            ActorBranch::Inbox => [
+                ActorBranch::Inbox,
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+            ],
+            ActorBranch::Dispatch => [
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+                ActorBranch::Inbox,
+            ],
+            ActorBranch::Maintenance => [
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+                ActorBranch::Inbox,
+                ActorBranch::Dispatch,
+            ],
+            ActorBranch::Timer if self.drain_before_timer() => [
+                ActorBranch::Inbox,
+                ActorBranch::Timer,
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+            ],
+            ActorBranch::Timer => [
+                ActorBranch::Timer,
+                ActorBranch::Dispatch,
+                ActorBranch::Inbox,
+                ActorBranch::Maintenance,
+            ],
+        }
+    }
+
+    // When writes are backlogged, give commands a bounded turn between
+    // maintenance and the next tick. An empty inbox never delays either.
+    const fn drain_before_timer(&self) -> bool {
+        self.dispatch_ready && self.inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS
+    }
+
+    fn end_drain(&mut self) {
+        self.inbox_turns = VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS;
+    }
+
+    #[cfg(test)]
+    fn next_turn(&self, inbox_ready: bool, timer_ready: bool) -> Option<ActorBranch> {
+        for branch in self.turn_order() {
+            let ready = match branch {
+                ActorBranch::Inbox => inbox_ready,
+                ActorBranch::Dispatch => self.dispatch_ready,
+                ActorBranch::Maintenance => self.maintenance_ready,
+                ActorBranch::Timer => timer_ready,
+            };
+            if ready {
+                return Some(branch);
+            }
+        }
+        None
+    }
+
+    fn record_inbox(&mut self, accepted: bool) -> bool {
+        if self.next_branch == ActorBranch::Timer && self.drain_before_timer() {
+            self.inbox_turns += 1;
+            return self.inbox_turns == VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS;
+        }
+        self.dispatch_ready |= accepted;
+        self.inbox_turns += 1;
+        if self.inbox_turns >= VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS {
+            self.inbox_turns = 0;
+            self.next_branch = ActorBranch::Dispatch;
+            true
+        } else {
+            self.next_branch = ActorBranch::Inbox;
+            false
+        }
+    }
+
+    fn record_dispatch(&mut self, progressed: bool, join_pair_queued: bool) -> bool {
+        self.dispatch_ready = progressed;
+        self.inbox_turns = 0;
+        // Allow one bounded inbox drain before a priority move. Only that
+        // move can defer housekeeping, never a chain of unrelated creates.
+        self.complete_join_pair = progressed && join_pair_queued && !self.complete_join_pair;
+        self.next_branch = if self.complete_join_pair {
+            ActorBranch::Inbox
+        } else {
+            ActorBranch::Maintenance
+        };
+        progressed && !self.complete_join_pair
+    }
+
+    fn record_maintenance(&mut self) {
+        self.maintenance_ready = false;
+        self.inbox_turns = 0;
+        self.next_branch = ActorBranch::Timer;
+    }
+
+    fn record_timer(&mut self, has_pending_dispatch: bool) {
+        self.dispatch_ready = has_pending_dispatch;
+        self.maintenance_ready = true;
+        self.inbox_turns = 0;
+        self.next_branch = ActorBranch::Inbox;
+    }
+}
+
+struct PolledActorTurn {
+    branch: ActorBranch,
+    command: Option<ActorCommand>,
+}
+
+async fn next_actor_turn(
+    scheduler: &ActorScheduler,
+    inbox: &mut mpsc::UnboundedReceiver<ActorCommand>,
+    timer: &mut tokio::time::Interval,
+) -> PolledActorTurn {
+    std::future::poll_fn(|cx| {
+        for branch in scheduler.turn_order() {
+            match branch {
+                ActorBranch::Inbox => {
+                    if let std::task::Poll::Ready(command) = inbox.poll_recv(cx) {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Inbox,
+                            command,
+                        });
+                    }
+                }
+                ActorBranch::Dispatch => {
+                    if scheduler.dispatch_ready {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Dispatch,
+                            command: None,
+                        });
+                    }
+                }
+                ActorBranch::Maintenance => {
+                    if scheduler.maintenance_ready {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Maintenance,
+                            command: None,
+                        });
+                    }
+                }
+                ActorBranch::Timer => {
+                    if timer.poll_tick(cx).is_ready() {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Timer,
+                            command: None,
+                        });
+                    }
+                }
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
 
 #[cfg(test)]
 async fn run_actor<S: RoomPersistence, H: RoomWrites + 'static>(
@@ -9785,12 +9970,8 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     let start = tokio::time::Instant::now();
     let mut timer = tokio::time::interval(tick);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut dispatch_ready = false;
-    let mut maintenance_ready = false;
+    let mut scheduler = ActorScheduler::new();
     let mut ev_repair_due_ms: u64 = 0;
-    let mut dispatch_budget = 8u8;
-    let mut consecutive_inbox_turns = 0u8;
-    let mut complete_join_pair = false;
     let mut last_progress = tokio::time::Instant::now();
     let mut last_halt_probe = tokio::time::Instant::now();
     let stall = Arc::new(StallShared {
@@ -9869,7 +10050,7 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
         if accepted {
             last_progress = tokio::time::Instant::now();
         }
-        dispatch_ready |= accepted;
+        scheduler.dispatch_ready |= accepted;
     }
     let snapshot_occupants: Vec<(Snowflake, Snowflake)> = {
         let live = worker.live.read_state();
@@ -9887,20 +10068,25 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     )
     .await;
     stall.snapshot(worker, last_progress);
+    let mut drain_started: Option<tokio::time::Instant> = None;
     loop {
-        tokio::select! {
-            biased;
-            command = inbox.recv(), if consecutive_inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS => {
-                let Some(command) = command else { break };
+        let turn = next_actor_turn(&scheduler, &mut inbox, &mut timer).await;
+        match turn.branch {
+            ActorBranch::Inbox => {
+                let Some(command) = turn.command else { break };
+                let draining =
+                    scheduler.next_branch == ActorBranch::Timer && scheduler.drain_before_timer();
+                if draining {
+                    drain_started.get_or_insert_with(tokio::time::Instant::now);
+                } else {
+                    drain_started = None;
+                }
                 backpressure.release_for(&command);
                 last_active = tokio::time::Instant::now();
                 if resting.send_replace(false) {
                     timer.reset_immediately();
                 }
-                let now_ms = start
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64;
+                let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 if let ActorCommand::Join { ticket, .. } = &command {
                     worker.revalidate_creator(ticket.creator_id).await;
                 }
@@ -9921,19 +10107,30 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 }
                 let accepted = apply_command(worker, command, now_ms, backpressure);
                 worker.drive_staged_ownership(now_ms).await;
-                consecutive_inbox_turns = consecutive_inbox_turns.saturating_add(1);
                 metrics::global().voice_actor_inbox_turn();
                 if accepted {
                     last_progress = tokio::time::Instant::now();
                 }
                 stall.snapshot(worker, last_progress);
-                dispatch_ready |= accepted;
+                let mut yield_turn = scheduler.record_inbox(accepted);
+                if draining && drain_started.is_some_and(|at| at.elapsed() >= tick) {
+                    scheduler.end_drain();
+                    drain_started = None;
+                    yield_turn = true;
+                }
+                if yield_turn {
+                    tokio::task::yield_now().await;
+                }
             }
-            _ = std::future::ready(()), if dispatch_ready && (dispatch_budget > 0 || complete_join_pair) => {
-                let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            ActorBranch::Dispatch => {
                 let pending_moves = worker.moves.len();
                 let dispatch_started = tokio::time::Instant::now();
-                let progressed = worker.dispatch_one(now_ms).await;
+                let now_ms = Span::from(dispatch_started.duration_since(start)).floor_millis();
+                // Poll the queue at the last completed tick. Include the rest of
+                // that millisecond when timing the response for Retry-After.
+                let progressed = worker
+                    .dispatch_at(now_ms, start + Duration::from_millis(now_ms))
+                    .await;
                 if dispatch_started.elapsed() >= limits.dispatch_observe_after {
                     metrics::global().voice_dispatch_timeout();
                     warn!(
@@ -9946,21 +10143,19 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     last_progress = tokio::time::Instant::now();
                 }
                 stall.snapshot(worker, last_progress);
-                dispatch_ready = progressed;
-                complete_join_pair = worker.moves.len() > pending_moves;
-                dispatch_budget = dispatch_budget.saturating_sub(1);
                 metrics::global().voice_actor_dispatch_turn();
-                if !progressed && !maintenance_ready {
-                    consecutive_inbox_turns = 0;
+                if scheduler.record_dispatch(progressed, worker.moves.len() > pending_moves) {
+                    tokio::task::yield_now().await;
                 }
             }
-            _ = timer.tick() => {
+            ActorBranch::Timer => {
                 resting.send_replace(false);
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 publish_voice_gauges(worker, generation, now_ms);
                 let now = tokio::time::Instant::now();
                 if worker.halted()
-                    && now.saturating_duration_since(last_halt_probe) >= limits.halt_reprobe_interval
+                    && now.saturating_duration_since(last_halt_probe)
+                        >= limits.halt_reprobe_interval
                 {
                     last_halt_probe = now;
                     let guild = worker.live.guild_id;
@@ -9971,50 +10166,42 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                         );
                     } else {
                         match tokio::time::timeout(
-                        limits.halt_probe_timeout,
-                        worker.store.creators(guild),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {
-                            worker.clear_halt();
-                            metrics::global().voice_halt_recovered();
-                            info!(
-                                guild = guild.to_string(),
-                                "voice worker halt cleared: store credentials healthy"
-                            );
-                            last_progress = tokio::time::Instant::now();
-                        }
-                        Ok(Err(error)) => {
-                            debug!(
-                                guild = guild.to_string(),
-                                ?error,
-                                "voice halt re-probe: store still refusing"
-                            );
-                        }
-                        Err(_) => {
-                            debug!(
-                                guild = guild.to_string(),
-                                "voice halt re-probe timed out"
-                            );
-                        }
+                            limits.halt_probe_timeout,
+                            worker.store.creators(guild),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                worker.clear_halt();
+                                metrics::global().voice_halt_recovered();
+                                info!(
+                                    guild = guild.to_string(),
+                                    "voice worker halt cleared: store credentials healthy"
+                                );
+                                last_progress = tokio::time::Instant::now();
+                            }
+                            Ok(Err(error)) => {
+                                debug!(
+                                    guild = guild.to_string(),
+                                    ?error,
+                                    "voice halt re-probe: store still refusing"
+                                );
+                            }
+                            Err(_) => {
+                                debug!(guild = guild.to_string(), "voice halt re-probe timed out");
+                            }
                         }
                     }
                 }
                 worker.reconcile();
-                let now_ms = start
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64;
+                let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 worker.kick_refresh(now_ms);
                 worker.refresh_template_names(now_ms);
                 stall.snapshot(worker, last_progress);
-                dispatch_ready = worker.has_pending_dispatch();
-                maintenance_ready = true;
-                consecutive_inbox_turns = 0;
+                scheduler.record_timer(worker.has_pending_dispatch());
+                drain_started = None;
             }
-            _ = std::future::ready(()), if maintenance_ready => {
-                maintenance_ready = false;
+            ActorBranch::Maintenance => {
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 worker.reload_creators(now_ms).await;
                 stall.snapshot(worker, last_progress);
@@ -10042,8 +10229,8 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     )
                     .await;
                 }
-                dispatch_budget = 8;
-                consecutive_inbox_turns = 0;
+                scheduler.record_maintenance();
+                drain_started = None;
                 let now = tokio::time::Instant::now();
                 if !worker.is_resting() {
                     last_active = now;
@@ -10053,9 +10240,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     timer.reset_at(repair_due.min(now + limits.resting_tick));
                     resting.send_replace(true);
                 }
-            }
-            _ = tokio::task::yield_now(), if dispatch_ready => {
-                dispatch_budget = 8;
             }
         }
     }
@@ -15231,6 +15415,12 @@ impl InteractionReplies for RoomHttp {
     }
 }
 
+/// How many of the [`VOICE_RESPONDER_MAX_IN_FLIGHT`] permits lobby controls may
+/// hold at once. A lobby control keeps its permit while it waits for the shared
+/// send lane, so a burst could otherwise hold them all and shut out voice
+/// controls, which never wait there.
+const LOBBY_MAX_IN_FLIGHT: usize = 12;
+
 /// Maximum outstanding voice interaction responder tasks, including queued tasks.
 ///
 /// Recognized voice interactions bypass the shared command router's admission
@@ -15238,9 +15428,9 @@ impl InteractionReplies for RoomHttp {
 /// the responder reserves a permit synchronously after recognition, before
 /// cloning the interaction, building cache snapshots, or spawning any task.
 /// The owned permit moves into the task and covers the whole `respond_named`
-/// future. Excess interactions are dropped without acknowledgement (counted,
-/// log-sampled), never queued, so even an unpolled burst cannot accumulate
-/// unbounded responder tasks or snapshots.
+/// future. Excess interactions never run and are never queued, so even an
+/// unpolled burst cannot accumulate unbounded responder tasks or snapshots.
+/// Each gets one busy reply from [`VOICE_BUSY_MAX_IN_FLIGHT`].
 ///
 /// The value matches the shared router's 16-slot interaction lane: a saturated
 /// voice responder sheds the same pressure the router would. Permits release
@@ -15249,38 +15439,187 @@ impl InteractionReplies for RoomHttp {
 /// interactions can always run once in-flight executions settle.
 const VOICE_RESPONDER_MAX_IN_FLIGHT: usize = 16;
 
+/// Busy replies in flight at once. They need their own permits: the responder's
+/// are all held when one is due, possibly past Discord's three-second deadline.
+/// Each is a single callback bounded by [`RoomHttp::respond_interaction`]. An
+/// interaction above this limit too gets no reply. The value matches the shared
+/// router's busy lane.
+const VOICE_BUSY_MAX_IN_FLIGHT: usize = 8;
+
+/// Refused lobby controls that may hold or wait for a busy reply at once.
+const LOBBY_REFUSED_MAX: usize = VOICE_BUSY_MAX_IN_FLIGHT;
+
+/// A lobby control's busy reply waits until no voice control was refused for
+/// this long. Voice controls in the same burst then take the places first.
+const LOBBY_BUSY_YIELD: Duration = Duration::from_millis(150);
+
+/// It waits as long for other lobby controls, because voice controls may be
+/// queued behind them, but only until its press is this old.
+const LOBBY_BUSY_BURST: Duration = Duration::from_millis(500);
+
+/// Busy places a lobby control leaves free for voice controls, until its press
+/// is [`LOBBY_BUSY_LAST_CALL`] old and may use any idle one.
+const LOBBY_BUSY_LEAVES: usize = 4;
+const LOBBY_BUSY_LAST_CALL: Duration = Duration::from_secs(2);
+
+/// How often a waiting lobby control looks for a busy place.
+const BUSY_PLACE_POLL: Duration = Duration::from_millis(10);
+
+/// No busy reply starts later than this after its press.
+const REPLY_START_LIMIT: Duration =
+    Duration::from_millis(two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS);
+
+/// Reply to an interaction refused because its lane is full.
+pub const BUSY_REPLY: &str = "The bot is busy right now. Try again in a few seconds.";
+
 /// Seconds between saturation `warn!` lines per responder. The drop counter
-/// increments on every refused interaction; the log samples the first drop in
-/// each window so a burst is O(1) lines.
+/// increments on every [`ResponderAdmission::record_drop`] call; the warning
+/// samples the first one in each window.
 const VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS: u64 = 60;
 
 /// Non-waiting admission state shared by a responder's spawned tasks: one
-/// execution bound plus a counted, log-sampled saturation drop path.
+/// execution bound, one busy-reply bound, and a counted, log-sampled
+/// saturation drop path.
 struct ResponderAdmission {
     permits: Arc<Semaphore>,
+    busy: Arc<Semaphore>,
     drops: AtomicU64,
     drop_warn_last_secs: AtomicU64,
+    lobby: Arc<Semaphore>,
+    lobby_refused: Arc<Semaphore>,
+    last_refused: Mutex<LastRefused>,
+}
+
+/// When a control of each kind was last refused.
+#[derive(Default)]
+struct LastRefused {
+    voice: Option<tokio::time::Instant>,
+    lobby: Option<tokio::time::Instant>,
 }
 
 impl Default for ResponderAdmission {
     fn default() -> Self {
         Self {
             permits: Arc::new(Semaphore::new(VOICE_RESPONDER_MAX_IN_FLIGHT)),
+            busy: Arc::new(Semaphore::new(VOICE_BUSY_MAX_IN_FLIGHT)),
             drops: AtomicU64::new(0),
             drop_warn_last_secs: AtomicU64::new(0),
+            lobby: Arc::new(Semaphore::new(LOBBY_MAX_IN_FLIGHT)),
+            lobby_refused: Arc::new(Semaphore::new(LOBBY_REFUSED_MAX)),
+            last_refused: Mutex::default(),
         }
     }
 }
 
 impl ResponderAdmission {
+    /// A lobby control's permits: one of the lobby's share and one of the responder's.
+    fn admit_lobby(&self) -> Option<[tokio::sync::OwnedSemaphorePermit; 2]> {
+        let share = Arc::clone(&self.lobby).try_acquire_owned().ok()?;
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        Some([share, permit])
+    }
+
+    /// Answer a voice control refused at saturation, without running it. It
+    /// finishes as one failed flow whether or not a busy reply can be sent.
+    fn refuse_voice<R: InteractionReplies + 'static>(
+        &self,
+        replies: &Arc<R>,
+        interaction: &Interaction,
+        received: tokio::time::Instant,
+    ) {
+        let place = {
+            let mut last = self.last_refused.lock().expect("last refusal lock");
+            last.voice = Some(tokio::time::Instant::now());
+            Arc::clone(&self.busy).try_acquire_owned()
+        };
+        let Ok(place) = place else {
+            self.drop_refused(interaction, "voice_dropped");
+            return;
+        };
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        let (replies, interaction) = (Arc::clone(replies), interaction.clone());
+        tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
+            let classes = ["voice_busy", "voice_unsent"];
+            reply_busy(&*replies, &interaction, received, Some(place), classes).await;
+        }));
+    }
+
+    /// The same for a lobby control, which lets refused voice controls go first.
+    fn refuse_lobby<R: InteractionReplies + 'static>(
+        self: &Arc<Self>,
+        replies: &Arc<R>,
+        interaction: &Interaction,
+        received: tokio::time::Instant,
+    ) {
+        self.last_refused.lock().expect("last refusal lock").lobby =
+            Some(tokio::time::Instant::now());
+        let Ok(waiting) = Arc::clone(&self.lobby_refused).try_acquire_owned() else {
+            self.drop_refused(interaction, "lobby_dropped");
+            return;
+        };
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        let (replies, interaction) = (Arc::clone(replies), interaction.clone());
+        let admission = Arc::clone(self);
+        tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
+            let _waiting = waiting;
+            let place = admission.lobby_busy_place(received).await;
+            let classes = ["lobby_full", "lobby_unsent"];
+            reply_busy(&*replies, &interaction, received, place, classes).await;
+        }));
+    }
+
+    /// A busy place for a lobby control once voice controls leave one idle, or
+    /// none by the last moment a reply may start.
+    async fn lobby_busy_place(
+        &self,
+        received: tokio::time::Instant,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let start_by = received + REPLY_START_LIMIT;
+        loop {
+            {
+                // Held while taking a place, so a voice control refused meanwhile goes first.
+                let last = self.last_refused.lock().expect("last refusal lock");
+                let quiet = |at: Option<tokio::time::Instant>| {
+                    at.is_none_or(|at| at.elapsed() >= LOBBY_BUSY_YIELD)
+                };
+                let age = received.elapsed();
+                let leaves = if age < LOBBY_BUSY_LAST_CALL {
+                    LOBBY_BUSY_LEAVES
+                } else {
+                    0
+                };
+                if quiet(last.voice)
+                    && (quiet(last.lobby) || age >= LOBBY_BUSY_BURST)
+                    && self.busy.available_permits() > leaves
+                {
+                    if let Ok(place) = Arc::clone(&self.busy).try_acquire_owned() {
+                        return Some(place);
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= start_by {
+                return None;
+            }
+            tokio::time::sleep_until(start_by.min(now + BUSY_PLACE_POLL)).await;
+        }
+    }
+
+    /// Record a refused interaction that gets no reply.
+    fn drop_refused(&self, interaction: &Interaction, error_class: &'static str) {
+        self.record_drop(interaction.id.get());
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        // Ready on its first poll, so the record needs no task.
+        let dropped = async { record_failure(error_class) };
+        let _ = two_bot_discord::flow::in_flow(flow, dropped).now_or_never();
+    }
+
     fn new() -> Self {
         Self::default()
     }
 
-    /// Record a refused interaction: count every drop, warn at most once per
-    /// [`VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS`]. The refused interaction
-    /// sends no callback at all: a busy acknowledgement per refusal would be
-    /// a second detached-task flood under the same burst.
+    /// Record an interaction that gets no callback: count every drop, warn at
+    /// most once per [`VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS`].
     fn record_drop(&self, interaction_id: u64) {
         let dropped = self.drops.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let now_secs = SystemTime::now()
@@ -15300,6 +15639,28 @@ impl ResponderAdmission {
                 "voice responder saturated; interaction dropped without acknowledgement (sampled)"
             );
         }
+    }
+}
+
+/// One busy reply from `place`, never retried, for an interaction that will not
+/// run. It finishes as `unsent` when it has no place, or when it could only
+/// start past the limit, and then nothing is sent.
+async fn reply_busy<R: InteractionReplies>(
+    replies: &R,
+    interaction: &Interaction,
+    received: tokio::time::Instant,
+    place: Option<tokio::sync::OwnedSemaphorePermit>,
+    [busy, unsent]: [&'static str; 2],
+) {
+    if place.is_none() || received.elapsed() >= REPLY_START_LIMIT {
+        record_failure(unsent);
+        return;
+    }
+    record_failure(busy);
+    let response = with_failure_reference(ephemeral_response(BUSY_REPLY));
+    if let Err(error) = replies.respond(interaction, response).await {
+        warn!(interaction_id = interaction.id.get().to_string(), %error,
+            "voice busy reply failed; not retried");
     }
 }
 
@@ -15606,7 +15967,13 @@ where
             });
             if let Event::InteractionCreate(created) = event {
                 if let Ok(identities) = self.runtime.command_identities.read() {
-                    if beacon.dispatch(&created.0, &identities, &self.admission) {
+                    if beacon.dispatch(
+                        &created.0,
+                        &identities,
+                        &self.admission,
+                        &self.replies,
+                        received,
+                    ) {
                         return;
                     }
                 }
@@ -15628,7 +15995,8 @@ where
                 return;
             }
             let Ok(permit) = Arc::clone(&self.admission.permits).try_acquire_owned() else {
-                self.admission.record_drop(created.0.id.get());
+                self.admission
+                    .refuse_voice(&self.replies, &created.0, received);
                 return;
             };
             let interaction = created.0.clone();

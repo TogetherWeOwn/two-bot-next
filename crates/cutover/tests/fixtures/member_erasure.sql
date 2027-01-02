@@ -49,6 +49,10 @@ BEGIN
         VALUES ('PRESENCE_UPDATE', g, u, presence_at::timestamptz,
         'PRESENCE_UPDATE:' || g || ':' || u || ':' || presence_at,
         'online', 0, NULL, FALSE, '[]', 'c-' || k, 'm-' || k);
+      INSERT INTO gateway_onboarding_jobs
+        (guild_id, shard_id, session_id, seq, occurred_at_ms, payload)
+        VALUES (g, 0, k, 1, 0, '{"Goodbye":{"guild_id":' || g || ',"member_id":' || u ||
+          ',"username":"fixture","bot":false,"joined_at_ms":null}}');
       INSERT INTO invite_snapshots (guild_id, code, uses, inviter_id, updated_at)
         VALUES (g, u, 1, u, now());
       INSERT INTO member_levels (guild_id, member_id, xp, message_xp, updated_at)
@@ -75,7 +79,7 @@ BEGIN
         (id, guild_id, voice_channel_id, text_channel_id, message_id, starter_id, status, closed_at)
         VALUES (k, g, '101', '102', k, u, 'closed', now());
       INSERT INTO member_beacon_opt_outs (guild_id, member_id) VALUES (g, u);
-      INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES (g, u);
+      INSERT INTO leaderboard_hides (guild_id, member_id) VALUES (g, u);
       INSERT INTO moderation_audit
         (request_id, guild_id, actor_id, action, target_id, reason, outcome, idempotency_key, metadata_json, created_at)
         VALUES (k, g, u, 'warn', u, 'fixture', 'ok', k, '{}', '2026-10-01T00:00:00Z');
@@ -125,7 +129,8 @@ BEGIN
       INSERT INTO community_facts
         (guild_id, event_type, source_event_id, actor_id, occurred_at, source, classifier_version,
          classification, matched_rule, metadata, idempotency_key)
-        VALUES (g, 'member_joined', k, u, '2026-10-01T00:00:00Z', 'fixture', 'fixture',
+        VALUES (g, 'member_joined', k, u,
+          to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), 'fixture', 'fixture',
           'eligible_human', 'fixture', '{}', k);
       INSERT INTO community_scorecard_runs
         (guild_id, week_start, week_end, classifier_version, watermark, input_count, input_hash,

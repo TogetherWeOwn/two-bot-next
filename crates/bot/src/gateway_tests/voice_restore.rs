@@ -90,6 +90,50 @@ async fn a_stalled_or_failed_room_lookup_does_not_stop_a_start() {
     }
 }
 
+/// Without the rooms, the first frame of someone can be a mute, or a return that nobody
+/// saw.
+#[tokio::test]
+async fn a_start_without_the_saved_rooms_measures_no_visit() {
+    let db = stopped_during_a_visit().await;
+    obstruct_voice_rows(&db, "event_type::int > 0").await;
+    let cache = crate::voice_snapshot::new_shared_cache();
+    let started = build_persistent_pipeline(&db.store, HOME, TOKEN.into(), None, cache).await;
+    let pipeline = started.unwrap();
+    sqlx::raw_sql("DROP VIEW events; ALTER TABLE saved_events RENAME TO events")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let user = event(EventType::MemberLeave, "").member_id.unwrap();
+    for (sequence, room) in [(2, Some(500)), (3, None)] {
+        let frame = voice_capture::voice(sequence, user, false, room, false).to_string();
+        let frame = twilight_gateway::parse(frame, twilight_gateway::EventTypeFlags::all());
+        let frame = frame.unwrap().unwrap().into();
+        let now = two_bot_core::now_iso();
+        pipeline
+            .handle_at(&frame, &now, MessageEligibility::default())
+            .await
+            .unwrap();
+        let batch = pipeline.handlers().store().take_batch();
+        db.store
+            .commit_dispatch(&checkpoint("before", sequence, RESUME_URL), batch)
+            .await
+            .unwrap();
+    }
+    let rows: Vec<(String, Option<bool>)> = sqlx::query_as(
+        "SELECT event_type, (metadata::jsonb->>'startKnown')::boolean FROM events
+         WHERE event_type LIKE 'voice_session_%' ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let expected = [
+        ("voice_session_start", None),
+        ("voice_session_end", Some(false)),
+    ];
+    assert_eq!(rows, expected.map(|(kind, known)| (kind.to_owned(), known)));
+    db.close().await;
+}
+
 #[tokio::test]
 async fn a_stalled_or_failed_mandatory_read_still_stops_a_start() {
     let db = stopped_during_a_visit().await;

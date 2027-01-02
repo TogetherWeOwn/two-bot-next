@@ -17,9 +17,22 @@ and the [README](../../README.md#architecture) has the crate map.
   (expand/contract), because `deploy-production.yml` applies it before the new code serves.
 - **Secrets** are held in `two_bot_core::Secret<T>` and exposed only at the transport
   boundary ([SECURITY.md](../../SECURITY.md)).
-- **Deploys.** Every merge to `main` deploys production: `wrangler deploy` builds the
+- **Deploys.** A maintainer starts each production deploy: `wrangler deploy` builds the
   image from the Dockerfile at that commit ([production deploy reference](../production-deploy.md)).
   A labeled PR preview is the only staging deploy.
+
+## Music starts
+
+For a member-requested start, GuildMusic checks voice presence and room permissions
+with the selected player's token before taking a new lease. It repeats the check
+after waiting for an expired player to stop. MusicBot checks presence and View
+Channel, Connect and Use Application Commands again before dispatch. If Discord cannot verify access, playback does not
+start. A member can still move or lose access between Discord's last reply and
+dispatch. Pause, Skip and Stop remain available to members in the room.
+
+Automatic recovery checks for a listener in the room before leasing a player.
+It restores the saved session without checking an individual requester's permissions.
+An unpaused queue can resume playing as soon as the player restores it.
 
 ## Trust boundaries
 

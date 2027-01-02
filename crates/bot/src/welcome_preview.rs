@@ -46,7 +46,7 @@ impl OnboardingRuntime {
     async fn preview_delivery_status(&self, config: &OnboardingConfig) -> String {
         match tokio::time::timeout(
             DELIVERY_CHECK_BUDGET,
-            self.first_postable(config, welcome_channels(config)),
+            self.first_postable(config, welcome_channels(config), None),
         )
         .await
         {
@@ -62,7 +62,7 @@ impl OnboardingRuntime {
         }
     }
 
-    fn preview_banner(&self) -> String {
+    pub(super) fn preview_banner(&self) -> String {
         let mode = match self
             .deployment
             .get("TWO_ONBOARDING_MODE")
@@ -164,26 +164,9 @@ impl OnboardingRuntime {
         }
         let components = picker_components(picker, &[], &config.session_picks);
         if components.is_empty() {
-            return self
-                .executor
-                .edit_interaction_response(
-                    interaction.application_id.get(),
-                    &interaction.token,
-                    &content,
-                    two_bot_discord::LanePolicy::Receipt,
-                )
-                .await
-                .map_err(|_| RuntimeError::Discord);
+            return self.reply(interaction, &content).await;
         }
-        self.executor
-            .edit_interaction_response_with_components(
-                interaction.application_id.get(),
-                &interaction.token,
-                &content,
-                &components,
-                two_bot_discord::LanePolicy::ReceiptBounded,
-            )
+        self.reply_with_menu(interaction, &content, &components)
             .await
-            .map_err(|_| RuntimeError::Discord)
     }
 }
