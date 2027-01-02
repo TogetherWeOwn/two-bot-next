@@ -643,11 +643,11 @@ impl OnboardingRuntime {
         // timeout finish it instead of cutting it off on the wire with the lane
         // still held; never retry an attempt that may have reached Discord.
         self.executor
-            .answer_interaction_since_receipt(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &defer_ephemeral(),
-                received,
+                two_bot_discord::LanePolicy::InteractionCallbackSince(received),
             )
             .await
             .is_ok()
@@ -662,11 +662,11 @@ impl OnboardingRuntime {
         start_by: tokio::time::Instant,
     ) -> bool {
         self.executor
-            .answer_interaction_with_blocked_retry_before(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &defer_ephemeral(),
-                start_by,
+                two_bot_discord::LanePolicy::ReceiptUntil(start_by),
             )
             .await
             .is_ok()
@@ -680,11 +680,11 @@ impl OnboardingRuntime {
         });
         let told = self
             .executor
-            .answer_interaction_since_receipt(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &reply,
-                received,
+                two_bot_discord::LanePolicy::InteractionCallbackSince(received),
             )
             .await
             .is_ok();
@@ -997,7 +997,11 @@ impl OnboardingRuntime {
     ) -> Result<Option<serde_json::Value>, RuntimeError> {
         let path = format!("/guilds/{guild_id}/members/{member_id}");
         loop {
-            match self.executor.get_json_strict(&path).await {
+            match self
+                .executor
+                .get_json_strict(&path, two_bot_discord::LanePolicy::FailFast)
+                .await
+            {
                 Ok(body) => {
                     lane_wait.reset();
                     return Ok(body);
@@ -1330,10 +1334,11 @@ impl OnboardingRuntime {
                 // so do not wait for that.
                 return self
                     .executor
-                    .edit_interaction_response_with_blocked_retry(
+                    .edit_interaction_response(
                         interaction.application_id.get(),
                         &interaction.token,
                         content,
+                        two_bot_discord::LanePolicy::Receipt,
                     )
                     .await
                     .map_err(|_| RuntimeError::Discord);
@@ -1935,11 +1940,11 @@ impl OnboardingRuntime {
 
     async fn reply(&self, interaction: &Interaction, content: &str) -> Result<(), RuntimeError> {
         self.executor
-            .edit_interaction_response_waiting_until(
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 content,
-                Instant::now() + LANE_WAIT_MAX,
+                two_bot_discord::LanePolicy::ReceiptUntil(Instant::now() + LANE_WAIT_MAX),
             )
             .await
             .map_err(answer_error)
@@ -1953,11 +1958,11 @@ impl OnboardingRuntime {
     ) -> Result<(), RuntimeError> {
         self.executor
             .recording_dispatch(dispatched)
-            .edit_interaction_response_waiting_until(
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 content,
-                Instant::now() + LANE_WAIT_MAX,
+                two_bot_discord::LanePolicy::ReceiptUntil(Instant::now() + LANE_WAIT_MAX),
             )
             .await
             .map_err(answer_error)
@@ -1972,10 +1977,11 @@ impl OnboardingRuntime {
         content: &str,
     ) -> Result<bool, RuntimeError> {
         self.executor
-            .edit_unconfirmed_interaction_response_with_blocked_retry(
+            .edit_unconfirmed_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 content,
+                two_bot_discord::LanePolicy::Receipt,
             )
             .await
             .map_err(answer_error)
@@ -1988,12 +1994,12 @@ impl OnboardingRuntime {
         components: &[twilight_model::channel::message::Component],
     ) -> Result<(), RuntimeError> {
         self.executor
-            .edit_interaction_response_with_components_waiting_until(
+            .edit_interaction_response_with_components(
                 interaction.application_id.get(),
                 &interaction.token,
                 content,
                 components,
-                Instant::now() + LANE_WAIT_MAX,
+                two_bot_discord::LanePolicy::ReceiptUntil(Instant::now() + LANE_WAIT_MAX),
             )
             .await
             .map_err(answer_error)

@@ -956,7 +956,10 @@ async fn an_item_that_was_never_sent_is_posted_by_the_next_poll() {
     assert_eq!(post_count(&mock), 0);
     assert_eq!(states(db.pool()).await, (0, 0), "nothing waits for staff");
 
-    other_job.complete(None).await.expect("release the lane");
+    other_job
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .expect("release the lane");
     run_once(db.pool(), &rest, GUILD, &http).await.unwrap();
     assert_eq!(post_count(&mock), 1);
     assert_eq!(states(db.pool()).await, (1, 0));

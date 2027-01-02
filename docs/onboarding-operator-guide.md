@@ -515,16 +515,34 @@ Before the gateway starts on the restored database:
    Two `staging-migrate` refusals exit with status `2` and change nothing:
    - With `--target production --apply`, it refuses with
      `"production expansion requires the exact protected bundle"` whenever an
-     expansion migration (`483`–`502` cutover or `490` store) is pending unless
-     `--expected-pending` and `--expected-store-pending` match that exact bundle
-     (so partial ranges such as `0499` or `0482` with post-`0502` versions
-     included are refused, while `0502` and later proceed). `--plan` is not
-     refused by this check. For a pre-`0502` production backup, test the exact
-     protected bundle (or staging path) on a disposable database first before
-     running against production.
-   - On a new database server, it refuses until the database roles and both migration
-     logins (`two_bot_migrator_ro_plan` and `two_bot_migrator_apply`) exist. Create
-     the roles following [Database roles](database-roles.md) and the logins following
+     expansion migration (`483, 484, 485, 486, 488, 489, 491, 492, 495, 496, 497,
+     499, 502` cutover or `490` store) is pending unless `--expected-pending` and
+     `--expected-store-pending` match that exact bundle. Databases between `0483`
+     and `0499` (inclusive, such as `0499`) have only a subset pending and are
+     always refused. At `0482` (with store `0478` and `web_v1` contract `1.1`),
+     passing post-`0502` versions is refused by the bundle check, while passing only
+     the exact bundle scopes `--apply` to `<= 502` / `<= 490` so a `--plan` from
+     current `main` (which hashes post-`0502` versions too) fails
+     `plan_manifest_sha256` binding; pair the protected bundle with a `--plan` from
+     the expansion-scoped source at `0502`/`0490`, then run current `main` for
+     versions after `0502`. `--plan` is not refused by the expansion check, and
+     databases already at `0502` or later (with store `0490` applied) proceed.
+     `--target staging` skips the expansion guard and runs `apply_chain` without
+     `apply_expansion`'s `web_v1` contract delta (`1.3`) or
+     `sql/release_schema_0502_grants.sql`; test any pre-`0502` production recovery
+     on a disposable database first, and if you use `--target staging` instead of
+     the protected bundle, apply and verify the reviewed roles and `web_v1`
+     contract before starting the bot.
+   - On a new database server, it connects with the logins in its plan and apply
+     URL bindings and runs `SET ROLE two_bot_migrator_ro` (`--plan`) or
+     `SET ROLE two_bot_migrator` (`--apply`), refusing with
+     `"could not connect and SET ROLE ..."` until those group roles and two logins
+     with those memberships exist. `--plan` also refuses if its login holds
+     `two_bot_migrator` (directly, by inheritance, or as a superuser). The runbook
+     names those logins `two_bot_migrator_ro_plan` and `two_bot_migrator_apply`
+     (`--plan`'s `audit.memberships` readout reports `exists: false` for either
+     missing name without refusing). Create the roles following
+     [Database roles](database-roles.md) and the logins following
      [Runbook](runbook.md).
 
    After a native PostgreSQL restore (both `pg_dump` and `pg_restore` must end with

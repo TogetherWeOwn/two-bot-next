@@ -172,7 +172,10 @@ async fn hold_lane(pool: &PgPool, time: Duration) -> tokio::task::JoinHandle<Ins
     let permit = lane(pool).admit().await.expect("the lane is free");
     tokio::spawn(async move {
         tokio::time::sleep(time).await;
-        permit.complete(None).await.expect("the lane is given back");
+        permit
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .expect("the lane is given back");
         Instant::now()
     })
 }
@@ -480,7 +483,10 @@ async fn a_sticky_gives_up_on_a_lane_that_stays_busy_and_the_next_message_moves_
         [("post_failed".to_owned(), Some(refusal))]
     );
 
-    other_call.complete(None).await.unwrap();
+    other_call
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     assert_eq!(say(&bot, 2).await, ActivityOutcome::Reposted);
     assert_eq!(discord.texts_in(CHANNEL), ["rules"]);
     assert_eq!(sticky_posts(&rest), 1);

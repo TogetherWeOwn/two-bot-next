@@ -210,7 +210,12 @@ async fn voice_patch_revalidates_after_admission_before_dispatch() {
             drop(sending);
             release_check.add_permits(1);
             drop(timeout(WAIT, gate.lane.acquire()).await.unwrap().unwrap());
-            gate.admit().await.unwrap().complete(None).await.unwrap();
+            gate.admit()
+                .await
+                .unwrap()
+                .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+                .await
+                .unwrap();
             assert_no_socket(&listener).await;
             continue;
         };
@@ -238,7 +243,12 @@ async fn voice_patch_revalidates_after_admission_before_dispatch() {
         };
         assert_eq!(actual.unwrap(), expected);
         assert_no_socket(&listener).await;
-        gate.admit().await.unwrap().complete(None).await.unwrap();
+        gate.admit()
+            .await
+            .unwrap()
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .unwrap();
         if answer.is_none() {
             tokio::time::resume();
         }
@@ -262,7 +272,12 @@ async fn voice_patch_settles_a_strict_acknowledgement_at_cutoff() {
         .await
         .unwrap();
     assert_eq!(result, NotSent(Deadline));
-    gate.admit().await.unwrap().complete(None).await.unwrap();
+    gate.admit()
+        .await
+        .unwrap()
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     tokio::time::resume();
     assert_no_socket(&listener).await;
 }
@@ -317,7 +332,10 @@ mod postgres {
             Box::pin(async move {
                 self.1.entered.notify_one();
                 self.1.resume.notified().await;
-                self.0.complete(cooldown).await
+                self.0
+                    .finish(two_bot_core::send_admission::LaneOutcome::Refused(cooldown))
+                    .await
+                    .map(|_| ())
             })
         }
     }
@@ -380,7 +398,7 @@ mod postgres {
             .admit_strict()
             .await
             .unwrap()
-            .complete(None)
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
             .await
             .unwrap();
         assert_eq!(lane(&db).await, (armed.0 + 1, false, None, false));

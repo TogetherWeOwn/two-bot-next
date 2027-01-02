@@ -112,19 +112,13 @@ fn connection_options(text: &str, tls: TlsPolicy) -> Result<PgConnectOptions, &'
     {
         return Err("URL must specify a PostgreSQL host, username and database (only sslmode query is supported)");
     }
-    two_bot_core::database_url::validate(text)?;
-    database_tls::enforce(text, tls)?;
-    let mut options =
-        two_bot_core::database_url::connect_options(text).map_err(|_| "invalid database URL")?;
+    let mut options = database_tls::connect_options(text, tls)?;
     if url.password().is_none() {
         options = options.password("");
     }
-    Ok(database_tls::apply(
-        options
-            .application_name("legacy_verify")
-            .disable_statement_logging(),
-        tls,
-    ))
+    Ok(options
+        .application_name("legacy_verify")
+        .disable_statement_logging())
 }
 
 async fn run(args: Args) -> Result<bool, String> {

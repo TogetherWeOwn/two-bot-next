@@ -2281,7 +2281,10 @@ async fn a_press_that_waited_uses_the_lane_only_until_discord_forgets_it() {
             })
             .await;
         tokio::time::advance(Duration::from_millis(free_at) - made.elapsed()).await;
-        held.unwrap().complete(None).await.unwrap();
+        held.unwrap()
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .unwrap();
         let callbacks = || {
             answering(&down.rest)
                 .into_iter()
