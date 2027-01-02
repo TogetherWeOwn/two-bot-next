@@ -627,11 +627,8 @@ export class MusicBot extends Container<MusicEnv> {
       if (!result.ok || signal.aborted) return refused();
       const { attempt_id, show_name } = await result.json<{ attempt_id: unknown; show_name: unknown }>();
       if (attempt_id !== confirmation.attempt_id || typeof show_name !== "boolean") return refused();
-      const member = voice.member;
-      const display_name = show_name ? [member?.nick, member?.user?.global_name, member?.user?.username]
-        .find((name) => typeof name === "string" && name.trim() && name.length <= 128) : undefined;
       this.ctx.waitUntil(settle());
-      return privateJson({ attempt_id, show_name, display_name });
+      return privateJson({ attempt_id, show_name });
     } catch { }
     return refused();
   }

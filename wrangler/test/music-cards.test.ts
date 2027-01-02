@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { cardUpdate, emojiInventory } from "../src/music/card.ts";
+import { SESSION_ROUTE } from "../src/music/control.ts";
 import emojis from "../src/music/emojis.json" with { type: "json" };
 import { ENDED, ENDED_CARD_MS, GuildMusic, NOT_IN_VOICE, notPermitted, SETTLED_MS, STAFF_ONLY, UNAVAILABLE, type MusicEnv } from "../src/music/guild.ts";
 import { deny, discordAnswer } from "./fixtures/music-discord.ts";
@@ -123,6 +125,113 @@ test("the next card edit clears erased requester and radio tags without pinging"
   assert.equal((await music.publishCard(1, 1, update())).status, 204);
   assert.ok(!/<@\d/.test(JSON.stringify(calls[2]?.body)), "an unavailable check hides every tag");
   assert.deepEqual(calls.map(({ body }) => body?.allowed_mentions), [{ parse: [] }, { parse: [] }, { parse: [] }]);
+});
+
+test("queue replies attach only allowed requesters and hide tags on failure, mismatch, or timeout", async (t) => {
+  const key = Buffer.alloc(32, 7);
+  const memberA = "300000000000000001";
+  const memberB = "300000000000000002";
+  const songs = Array.from({ length: 3 }, (_, index) => `10000000-0000-4000-8000-00000000000${index}`);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.isOpen && db.close());
+  const realNow = Date.now;
+  const startReal = realNow();
+  const baseNow = 1_800_000_000_000;
+  const now = () => baseNow + (realNow() - startReal);
+  t.mock.method(Date, "now", now);
+  t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+    const mbid = new URL(input).pathname.split("/").at(-1)!;
+    return Response.json({ mbid, title: `Song ${mbid.at(-1)}`, artist: "Artist", duration_ms: 1000 });
+  });
+  let statusRequesters: (string | null)[] = [memberA, memberB, null];
+  let requesterCalls = 0;
+  let lookup: (req: Request) => Promise<Response> = async () => Response.json([memberA]);
+  const storage = {
+    sql: { exec: (query: string, ...args: (string | number | null)[]) => {
+      const rows = db.prepare(query).all(...args);
+      return { toArray: () => rows, one: () => rows[0] };
+    } },
+    transactionSync: <T>(run: () => T) => run(),
+    getAlarm: async () => null,
+    setAlarm: async () => {},
+  };
+  const env = {
+    MUSIC_POOL_SIZE: "1", MUSIC_GUILD_ID: GUILD, MUSIC_CONTROL_HMAC: key.toString("hex"),
+    NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture",
+    GUILD_MUSIC: { idFromName: (name: string) => ({ name }) },
+    MUSIC_BOT: { getByName: () => ({
+      command: async () => Response.json({ current: songs[0], position_ms: 0, upcoming: songs, requesters: statusRequesters, opened_ms: baseNow }),
+    }) },
+    TWO_BOT: { fetch: async (req: Request) => {
+      assert.equal(new URL(req.url).pathname, "/internal/music/requesters");
+      requesterCalls++;
+      return lookup(req);
+    } },
+  } as unknown as MusicEnv;
+  const music = new GuildMusic({ storage, id: { equals: (other: { name: string }) => other.name === GUILD } } as unknown as DurableObjectState, env);
+  await music.lease(GUILD, CHANNEL);
+  const queue = (windowMs = 8_000) => {
+    const body = JSON.stringify({ guild_id: GUILD, channel_id: CHANNEL, member_id: memberA, action: "queue", page: 1, expires_at_ms: now() + windowMs });
+    const time = Math.floor(now() / 1000);
+    const nonce = randomBytes(16);
+    const u64 = (value: number) => {
+      const bytes = Buffer.alloc(8);
+      bytes.writeBigUInt64BE(BigInt(value));
+      return bytes;
+    };
+    const mac = createHmac("sha256", key).update("two-music-control-v1\x01");
+    for (const field of ["POST", SESSION_ROUTE]) mac.update(u64(Buffer.byteLength(field))).update(field);
+    mac.update(createHash("sha256").update(body).digest()).update(u64(time)).update(nonce);
+    return music.fetch(new Request(`https://two-music.internal${SESSION_ROUTE}`, {
+      method: "POST", body,
+      headers: { "x-music-timestamp": String(time), "x-music-nonce": nonce.toString("hex"), "x-music-signature": mac.digest("hex") },
+    }));
+  };
+  const expected = songs.map((mbid, index) => ({ mbid, title: `Song ${index}`, artist: "Artist" }));
+
+  const allowed = await queue();
+  assert.equal(allowed.status, 200);
+  assert.deepEqual(await allowed.json(), {
+    kind: "queue", page: 1, pages: 1, songs: [{ ...expected[0]!, requester: memberA }, expected[1]!, expected[2]!],
+  });
+  assert.equal(requesterCalls, 1);
+
+  lookup = async () => new Response(null, { status: 503 });
+  const failed = await queue();
+  assert.equal(failed.status, 200);
+  assert.deepEqual(await failed.json(), { kind: "queue", page: 1, pages: 1, songs: expected });
+  assert.equal(requesterCalls, 2);
+
+  statusRequesters = [memberA];
+  const mismatched = await queue();
+  assert.equal(mismatched.status, 200);
+  assert.deepEqual(await mismatched.json(), { kind: "queue", page: 1, pages: 1, songs: expected });
+  assert.equal(requesterCalls, 2, "mismatched requester lengths skip the deletion check");
+
+  // Keep the event loop ref'd while AbortSignal.timeout fires (Node 22 unrefs it).
+  const pendingTimers: ReturnType<typeof setTimeout>[] = [];
+  const pendingLookups: (() => void)[] = [];
+  t.after(() => {
+    for (const timer of pendingTimers) clearTimeout(timer);
+    for (const done of pendingLookups) done();
+  });
+  statusRequesters = [memberA, memberB, null];
+  lookup = () => new Promise<Response>((resolve) => {
+    const settle = () => resolve(new Response(null, { status: 503 }));
+    pendingLookups.push(settle);
+    pendingTimers.push(setTimeout(settle, 5_000));
+  });
+  const tightStart = realNow();
+  const tight = await queue(650);
+  assert.equal(tight.status, 200);
+  assert.ok(realNow() - tightStart < 550, "lookup stops with time left before the request deadline");
+  assert.deepEqual(await tight.json(), { kind: "queue", page: 1, pages: 1, songs: expected });
+
+  const cappedStart = realNow();
+  const capped = await queue(8_000);
+  assert.equal(capped.status, 200);
+  assert.ok(realNow() - cappedStart < 2_500, "lookup is capped near 1.5s rather than waiting for the full request window");
+  assert.deepEqual(await capped.json(), { kind: "queue", page: 1, pages: 1, songs: expected });
 });
 
 test("an ended card keeps its buttons and restores once, only for a member in voice who may use music there", async (t) => {

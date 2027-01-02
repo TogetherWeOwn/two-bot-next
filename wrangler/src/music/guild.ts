@@ -1019,7 +1019,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       : { kind: "queue", page, pages, songs: await Promise.all(upcoming.slice(start, end).map(song)) };
     if (result.songs) {
       const ids = requesters.slice(start, end);
-      const visible = await visibleRequesters(this.env, guild, opened_ms, ids.flatMap((id) => id ?? []), expires);
+      const visible = await visibleRequesters(
+        this.env, guild, opened_ms, ids.flatMap((id) => id ?? []), Math.min(expires - 500, Date.now() + 1_500),
+      );
       Object.assign(result, { songs: result.songs.map((row, i) => {
         const requester = ids[i];
         return requester && visible.has(requester) ? { ...row, requester } : row;

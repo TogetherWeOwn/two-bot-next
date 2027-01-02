@@ -329,7 +329,7 @@ test("autoplay rechecks voice after guild admission and returns a name only on c
   assert.deepEqual(await (await pick("04".repeat(16))).json(), { attempt_id: "04".repeat(16), show_name: false });
   assert.deepEqual(calls.splice(0), ["admit", "voice", "confirm", "settle"]);
   show_name = true;
-  assert.deepEqual(await (await pick("05".repeat(16))).json(), { attempt_id: "05".repeat(16), show_name: true, display_name: "Name canary" });
+  assert.deepEqual(await (await pick("05".repeat(16))).json(), { attempt_id: "05".repeat(16), show_name: true });
 });
 
 test("similar autoplay uses the private catalogue and holds admission through the actor commit", async () => {
