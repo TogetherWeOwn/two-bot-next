@@ -1543,10 +1543,18 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     forwardedHeaders.set(REQUEST_ID_HEADER, requestId);
     let upstream: Response;
     try {
-      upstream = await deadlineFetch(
-        this.containerFetch(new Request(containerUrl, { headers: forwardedHeaders, signal: fetchSignal })),
-        fetchSignal,
-      );
+      upstream = headers
+        ? await deadlineFetch(
+          this.containerFetch(new Request(containerUrl, { headers: forwardedHeaders, signal: fetchSignal })),
+          fetchSignal,
+        )
+        : await deadlineFetch(
+          this.containerFetch(containerUrl, {
+            headers: { [REQUEST_ID_HEADER]: requestId },
+            signal: fetchSignal,
+          }),
+          fetchSignal,
+        );
     } catch {
       return unavailable(504, fetchSignal.aborted ? "timeout" : "fetch_failed");
     }
