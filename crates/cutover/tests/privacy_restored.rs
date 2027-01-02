@@ -1683,6 +1683,113 @@ async fn later_removal(counted: Counted, native: bool) {
     restored.close().await;
 }
 
+/// When two servers share an enqueue time in a native copy and the first removal is
+/// already settled in the previous database, the second server's uncounted late return
+/// must not raise a second overdue alert for the first server (#3963).
+#[tokio::test]
+async fn a_settled_removal_does_not_inherit_another_servers_late_marker() {
+    let previous = Database::new().await;
+    for guild in [GUILD, OTHER_GUILD] {
+        previous.joins(guild, SETTLED[0].member).await;
+    }
+    // Queue both servers in one run so they share the enqueue time.
+    let empty = Database::new().await;
+    assert_eq!(
+        repeat_after_restore(&previous.db, &empty.db, EXECUTE)
+            .await
+            .unwrap()
+            .servers,
+        2
+    );
+    empty.close().await;
+    sqlx::raw_sql(
+        "UPDATE retention_guild_purge_queue SET enqueued_at = enqueued_at - interval '80 hours'",
+    )
+    .execute(previous.pool())
+    .await
+    .unwrap();
+    let shared: Vec<String> = sqlx::query_scalar(
+        "SELECT enqueued_at::text FROM retention_guild_purge_queue ORDER BY guild_id",
+    )
+    .fetch_all(previous.pool())
+    .await
+    .unwrap();
+    assert_eq!(shared.len(), 2);
+    assert_eq!(shared[0], shared[1]);
+
+    let restored = Database::new().await;
+    restored.bring_back(&Archive::of(&previous).await).await;
+    let ids: Vec<(String, String)> =
+        sqlx::query_as("SELECT guild_id, removal_id::text FROM retention_guild_purge_queue")
+            .fetch_all(previous.pool())
+            .await
+            .unwrap();
+    for (guild, id) in ids {
+        sqlx::query(
+            "UPDATE retention_guild_purge_queue SET removal_id = $1::uuid WHERE guild_id = $2",
+        )
+        .bind(id)
+        .bind(guild)
+        .execute(restored.pool())
+        .await
+        .unwrap();
+    }
+
+    // Settle the first server in time so its removal ID leaves the previous database.
+    let in_time: sqlx::types::time::OffsetDateTime = sqlx::query_scalar(
+        "SELECT enqueued_at + interval '1 hour' FROM retention_guild_purge_queue
+         WHERE guild_id = $1",
+    )
+    .bind(GUILD)
+    .fetch_one(previous.pool())
+    .await
+    .unwrap();
+    assert!(cancel_guild_purge(previous.pool(), GUILD, Some(in_time))
+        .await
+        .unwrap());
+    let cutover = V12Cutover::default();
+    run_retention_with_membership(
+        previous.pool(),
+        RetentionMode::Execute,
+        cutover,
+        |servers| Whereabouts {
+            out: HashSet::new(),
+            inside: servers.iter().cloned().collect(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(overdue(&previous).await, 0);
+
+    // Have the first server leave again, and leave an uncounted late return for the second.
+    handle_guild_delete(previous.pool(), GUILD, None)
+        .await
+        .unwrap();
+    assert!(cancel_guild_purge(previous.pool(), OTHER_GUILD, None)
+        .await
+        .unwrap());
+    assert_eq!(overdue(&previous).await, 0);
+
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap().servers, 1);
+    let queued = queue(&restored).await;
+    assert_eq!(queued[..2], [GUILD, OTHER_GUILD]);
+    assert!(queued[2].starts_with("returned:in-time:"), "{queued:?}");
+
+    run_retention(restored.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert!(restored.joined(GUILD, SETTLED[0].member).await.is_empty());
+    assert!(restored
+        .joined(OTHER_GUILD, SETTLED[0].member)
+        .await
+        .is_empty());
+    assert_eq!((overdue(&previous).await, overdue(&restored).await), (0, 1));
+
+    previous.close().await;
+    restored.close().await;
+}
+
 /// Only the bot writes captures, so it was in that server. One in the previous database
 /// can be from after the purge. A sticky message says nothing
 /// about the bot, so that server is not touched.
