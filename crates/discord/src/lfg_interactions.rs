@@ -100,6 +100,9 @@ pub const LFG_MAX_WAITING: usize = 8;
 pub const LFG_EXPIRY_GRACE: time::Duration = time::Duration::minutes(15);
 pub const LFG_ORPHAN_AGE: time::Duration = time::Duration::minutes(5);
 pub const LFG_SWEEP_MAX_ROWS: usize = 20;
+/// Maximum sweep repair attempts when Discord keeps refusing an edit with 403
+/// before settling the pending flag until the post changes again.
+pub const LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS: i32 = 6;
 
 const TRY_LOCK: &str = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))";
 
@@ -1013,8 +1016,9 @@ impl LfgInteractions {
     /// Retry one durable message edit under the runtime lock already held by
     /// [`Self::sweep_lifecycle_row`]. Repairs only the exact saved message of a
     /// still-pending post, with the status and roster saved now: a confirmed
-    /// edit or a definitive Unknown Message outcome settles the intent, and
-    /// after any other outcome it stays pending. Never recreates a message,
+    /// edit, a definitive Unknown Message outcome, or a 403 refusal that
+    /// reaches [`LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS`] settles the intent,
+    /// and after any other outcome it stays pending. Never recreates a message,
     /// sends, deletes or reopens. Returns `true` when an attempt ran.
     async fn repair_message(
         &self,
@@ -1081,21 +1085,34 @@ impl LfgInteractions {
                 Ok(true)
             }
             CloseRefreshEdit::Retryable(error) => {
-                let attempts = attempts.saturating_add(1);
-                store::defer_lfg_close_refresh(
-                    &self.pool,
-                    guild_id,
-                    &post.id,
-                    attempts,
-                    now.saturating_add(close_refresh_backoff(attempts)),
-                )
-                .await?;
-                tracing::warn!(
-                    outcome = "retry_scheduled",
-                    error_class = error.cause(),
-                    post_id = %post.id,
-                    "lfg message repair deferred; retry stays bounded"
-                );
+                match repair_failure_action(attempts, &error) {
+                    RepairFailureAction::Stop { attempts } => {
+                        store::clear_lfg_close_refresh(&self.pool, guild_id, &post.id).await?;
+                        tracing::warn!(
+                            outcome = "settled_refused",
+                            error_class = error.cause(),
+                            attempts,
+                            post_id = %post.id,
+                            "lfg message repair stopped after repeated 403 refusals"
+                        );
+                    }
+                    RepairFailureAction::Defer { attempts, delay } => {
+                        store::defer_lfg_close_refresh(
+                            &self.pool,
+                            guild_id,
+                            &post.id,
+                            attempts,
+                            now.saturating_add(delay),
+                        )
+                        .await?;
+                        tracing::warn!(
+                            outcome = "retry_scheduled",
+                            error_class = error.cause(),
+                            post_id = %post.id,
+                            "lfg message repair deferred; retry stays bounded"
+                        );
+                    }
+                }
                 Ok(true)
             }
         }
@@ -1235,6 +1252,33 @@ fn close_refresh_backoff(attempts: i32) -> time::Duration {
     time::Duration::minutes(minutes).min(time::Duration::hours(6))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RepairFailureAction {
+    Defer {
+        attempts: i32,
+        delay: time::Duration,
+    },
+    Stop {
+        attempts: i32,
+    },
+}
+
+fn is_forbidden_refusal(error: &DiscordError) -> bool {
+    matches!(error, DiscordError::Rejected(detail) if detail == "Discord refused the request with 403")
+}
+
+fn repair_failure_action(attempts: i32, error: &DiscordError) -> RepairFailureAction {
+    let attempts = attempts.saturating_add(1);
+    if is_forbidden_refusal(error) && attempts >= LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS {
+        RepairFailureAction::Stop { attempts }
+    } else {
+        RepairFailureAction::Defer {
+            attempts,
+            delay: close_refresh_backoff(attempts),
+        }
+    }
+}
+
 /// Versioned, length-delimited request binding. Hashing keeps the audit reason
 /// bounded and avoids copying member-controlled role text into the audit trail.
 fn select_fingerprint(select: &LfgSelectAction, guild: &str, actor: &str) -> String {
@@ -1364,5 +1408,46 @@ mod tests {
             0,
             "gateway shutdown cancels queued work without leaking places"
         );
+    }
+
+    #[test]
+    fn forbidden_repair_stops_at_ceiling_and_other_errors_keep_retrying() {
+        let forbidden = DiscordError::Rejected("Discord refused the request with 403".into());
+        for attempts in 0..(LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS - 1) {
+            assert_eq!(
+                repair_failure_action(attempts, &forbidden),
+                RepairFailureAction::Defer {
+                    attempts: attempts + 1,
+                    delay: close_refresh_backoff(attempts + 1),
+                },
+                "attempts={attempts} stays retryable so restored permissions recover"
+            );
+        }
+        assert_eq!(
+            repair_failure_action(LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS - 1, &forbidden),
+            RepairFailureAction::Stop {
+                attempts: LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS,
+            }
+        );
+        assert_eq!(
+            repair_failure_action(i32::MAX, &forbidden),
+            RepairFailureAction::Stop { attempts: i32::MAX }
+        );
+
+        let non_forbidden = [
+            DiscordError::Rejected("Discord refused the request with 404".into()),
+            DiscordError::Unavailable("Discord returned 503".into()),
+            DiscordError::RateLimited,
+        ];
+        for error in non_forbidden {
+            assert_eq!(
+                repair_failure_action(LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS, &error),
+                RepairFailureAction::Defer {
+                    attempts: LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS + 1,
+                    delay: close_refresh_backoff(LFG_CLOSE_REFRESH_MAX_REFUSED_ATTEMPTS + 1),
+                },
+                "{error:?} must keep retrying"
+            );
+        }
     }
 }
