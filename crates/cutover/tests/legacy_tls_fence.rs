@@ -24,8 +24,11 @@
 //! synthetic Neon-shaped hostnames that a fenced binary refuses before DNS,
 //! and socket-level cases use a loopback spy listener.
 
+#[path = "support/bounded_command.rs"]
+mod bounded_command;
+
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,42 +41,90 @@ const REMOTE_REFUSED: &str = "remote database host is refused under the local-on
 /// an unfenced binary dials the silent spy and hangs in startup, so a timeout
 /// is a test failure, never a stuck suite.
 fn run_bounded(command: &mut Command, label: &str) -> Output {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        match child.try_wait().unwrap() {
-            Some(status) => break status,
-            None if Instant::now() > deadline => {
-                child.kill().ok();
-                let _ = child.wait();
-                panic!("{label}: binary did not refuse within 20s (dialed instead?)");
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
+    match bounded_command::run_bounded(command, Duration::from_secs(20)) {
+        Ok(output) => output,
+        Err(bounded_command::BoundedError::TimedOut) => {
+            panic!("{label}: binary did not refuse within 20s (dialed instead?)");
         }
-    };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut stdout)
-        .unwrap();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_end(&mut stderr)
-        .unwrap();
-    Output {
-        status,
-        stdout,
-        stderr,
+        Err(bounded_command::BoundedError::Io(error)) => {
+            panic!("{label}: bounded command failed: {error}");
+        }
     }
+}
+
+const LARGE_STREAM_BYTES: usize = 128 * 1024;
+
+#[test]
+fn run_bounded_large_output_child() {
+    if std::env::var_os("RUN_BOUNDED_LARGE_OUTPUT_PROBE").is_none() {
+        return;
+    }
+    let stdout_chunk = [b'#'; 8 * 1024];
+    let stderr_chunk = [b'!'; 8 * 1024];
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    for _ in 0..(LARGE_STREAM_BYTES / stdout_chunk.len()) {
+        stdout.write_all(&stdout_chunk).unwrap();
+        stdout.flush().unwrap();
+        stderr.write_all(&stderr_chunk).unwrap();
+        stderr.flush().unwrap();
+    }
+}
+
+#[test]
+fn run_bounded_hanging_child() {
+    if std::env::var_os("RUN_BOUNDED_HANG_PROBE").is_none() {
+        return;
+    }
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn run_bounded_drains_large_stdout_and_stderr() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .env_clear()
+        .args(["run_bounded_large_output_child", "--exact", "--nocapture"])
+        .env("RUN_BOUNDED_LARGE_OUTPUT_PROBE", "1");
+    let output = run_bounded(&mut command, "large stdout and stderr");
+    assert!(
+        output.status.success(),
+        "large output child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout.iter().filter(|&&b| b == b'#').count(),
+        LARGE_STREAM_BYTES
+    );
+    assert_eq!(
+        output.stderr.iter().filter(|&&b| b == b'!').count(),
+        LARGE_STREAM_BYTES
+    );
+}
+
+#[test]
+fn run_bounded_kills_hanging_child_at_timeout() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .env_clear()
+        .args(["run_bounded_hanging_child", "--exact", "--nocapture"])
+        .env("RUN_BOUNDED_HANG_PROBE", "1");
+    let timeout = Duration::from_millis(250);
+    let started = Instant::now();
+    let result = bounded_command::run_bounded(&mut command, timeout);
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(bounded_command::BoundedError::TimedOut)),
+        "expected timeout, got {result:?}"
+    );
+    assert!(
+        elapsed >= timeout,
+        "timed out early after {elapsed:?} (limit {timeout:?})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "timed out late after {elapsed:?} (limit {timeout:?})"
+    );
 }
 
 fn legacy_copy(source: &str, target: &str, tls: Option<&str>) -> Command {
