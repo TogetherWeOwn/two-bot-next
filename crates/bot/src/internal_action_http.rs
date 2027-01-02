@@ -70,8 +70,9 @@ use two_bot_core::{
         canonical_snowflake_id, require_field_str, require_snowflake, unmapped_event_key,
         validate_announcement, validate_event_input, validate_event_key, validate_idempotency_key,
         ActionError, AuthDecision, AuthHeaders, AuthenticatedRequest, ErrorCode,
-        GuildAddMemberRequest, InternalFlags, LeaderboardOptOutRequest, LeaderboardOptOutResult,
-        RoleAssignRequest, TokenBuckets, ACTIONS_PATH, LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES,
+        GuildAddMemberRequest, InternalFlags, LeaderboardHidesSyncRequest,
+        LeaderboardOptOutRequest, LeaderboardOptOutResult, RoleAssignRequest, TokenBuckets,
+        ACTIONS_PATH, LEADERBOARD_HIDES_SYNC_ACTION, LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES,
         SKEW_SECONDS, SUPPORTER_ROLE_SYNC_ACTION,
     },
     internal_settings::SettingsCommand,
@@ -1610,12 +1611,15 @@ async fn receive(
     }
     if state.config.leaderboard_opt_out_guild().is_some() {
         flags.enabled.insert(LEADERBOARD_OPT_OUT_ACTION.to_owned());
+        flags
+            .enabled
+            .insert(LEADERBOARD_HIDES_SYNC_ACTION.to_owned());
     }
     if state.config.supporter_role().is_some() {
         flags.enabled.insert(SUPPORTER_ROLE_SYNC_ACTION.to_owned());
     }
     let flags = if state.config.web_jobs_guild().is_some() {
-        InternalFlags::web_jobs_event_sync()
+        InternalFlags::web_jobs()
     } else {
         flags
     };
@@ -1706,6 +1710,9 @@ async fn receive(
     if decision.action == LEADERBOARD_OPT_OUT_ACTION {
         return write_leaderboard_opt_out(state, &decision, headers.idempotency, &raw, id, key)
             .await;
+    }
+    if decision.action == LEADERBOARD_HIDES_SYNC_ACTION {
+        return sync_leaderboard_hides(state, &decision, id, key, action).await;
     }
     if decision.action == "automations.export" {
         return export_automations(state, &decision, id, key, action).await;
@@ -2631,13 +2638,20 @@ async fn write_leaderboard_opt_out(
     if state.draining.load(Ordering::SeqCst) {
         return reject(Failure::code(ErrorCode::InProgress));
     }
+    use two_bot_core::internal_action_store::LeaderboardOptOutWrite;
     let replayed = match state
         .store
         .write_leaderboard_opt_out(&identity, request)
         .await
     {
-        Ok(Some(replayed)) => replayed,
-        Ok(None) => return reject(Failure::code(ErrorCode::VersionConflict)),
+        Ok(LeaderboardOptOutWrite::Stored { replayed }) => replayed,
+        Ok(LeaderboardOptOutWrite::KeyReused) => {
+            return reject(Failure::code(ErrorCode::VersionConflict))
+        }
+        // The bot holds no preference for this guild, and the website needs no retry.
+        Ok(LeaderboardOptOutWrite::GuildPurged) => {
+            return event_read_response(json!({"opted_out": false, "skipped": "guild_purged"}), id)
+        }
         Err(InternalStoreError::TransitionRefused) => return reject(Failure::reconciliation()),
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
@@ -2651,6 +2665,55 @@ async fn write_leaderboard_opt_out(
             .insert("idempotent-replay", HeaderValue::from_static("true"));
     }
     wire
+}
+
+/// Replace the website's hides. `applied` is true only when this list was stored.
+/// `skipped` tells the website that nothing is wrong (`superseded`) or that this
+/// database refuses the guild for good (`guild_purged`).
+async fn sync_leaderboard_hides(
+    state: &ReceiverState,
+    decision: &AuthDecision,
+    id: &str,
+    key: KeyLabel,
+    action: ActionLabel,
+) -> Response {
+    let reject = |failure| state.reject(failure, key.clone(), action, id);
+    let request = match LeaderboardHidesSyncRequest::validate(&decision.body) {
+        Ok(request) => request,
+        Err(error) => return reject(Failure::from_action(error)),
+    };
+    let guild = match state.config.web_jobs_guild() {
+        Some(guild) => guild.parse().ok(),
+        None => state.config.leaderboard_opt_out_guild(),
+    };
+    if guild != Some(request.guild_id) {
+        return reject(Failure::code(ErrorCode::ActionNotAllowed));
+    }
+    if state.draining.load(Ordering::SeqCst) {
+        return reject(Failure::code(ErrorCode::InProgress));
+    }
+    use two_bot_core::voice_seeding_store::{replace_web_hides, WebHides};
+    let outcome = match replace_web_hides(
+        state.store.pool(),
+        request.guild_id,
+        request.as_of_ms,
+        &request.member_ids,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => return reject(Failure::code(ErrorCode::Internal)),
+    };
+    state
+        .action_metrics()
+        .internal_action(internal_family(action), "executed");
+    let result = match outcome {
+        WebHides::Applied => json!({"applied": true}),
+        WebHides::Superseded => json!({"applied": false, "skipped": "superseded"}),
+        WebHides::GuildPurged => json!({"applied": false, "skipped": "guild_purged"}),
+        WebHides::Refused => json!({"applied": false}),
+    };
+    event_read_response(result, id)
 }
 
 /// Mutating `event.upsert` / `event.cancel`: validate the caller's `event_key`

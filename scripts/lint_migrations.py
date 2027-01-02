@@ -28,6 +28,7 @@ import check_migration_rollback_safe as rollback_safe  # noqa: E402
 from check_migration_rollback_safe import (  # noqa: E402
     LITERAL_RE,
     UNKNOWN_TEXT,
+    PlpgsqlNode,
     _first_top_level,
     _split_at,
     do_block_body,
@@ -36,7 +37,7 @@ from check_migration_rollback_safe import (  # noqa: E402
     mask_literals,
     mask_nested,
     normalize_expr,
-    normalize_sql,
+    normalize_sql as normalize_sql,
     parse_plpgsql,
     plpgsql_collect_assigned,
     plpgsql_constants,
@@ -49,7 +50,7 @@ from check_migration_rollback_safe import (  # noqa: E402
     strip_sql_comments,
     unquote_literal,
 )
-from script_intake import decode_json  # noqa: E402
+import script_intake as intake  # noqa: E402
 
 ROOT = SCRIPT_DIR.parent
 SQUAWK_VERSION = "2.69.0"
@@ -181,8 +182,8 @@ ALTER_RELATION_RE = re.compile(
     re.I | re.S,
 )
 DROP_OBJECT_RE = re.compile(
-    rf"\bDROP\s+(MATERIALIZED\s+VIEW|VIEW|TABLE|FUNCTION|PROCEDURE|TRIGGER|TYPE|INDEX|SCHEMA)\s+"
-    rf"(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(.*)",
+    r"\bDROP\s+(MATERIALIZED\s+VIEW|VIEW|TABLE|FUNCTION|PROCEDURE|TRIGGER|TYPE|INDEX|SCHEMA)\s+"
+    r"(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(.*)",
     re.I | re.S,
 )
 ALTER_TABLE_STMT_RE = re.compile(
@@ -296,7 +297,7 @@ class ViewSpec(NamedTuple):
     schema: str
     name: str
     col_list: str
-    options: tuple
+    options: tuple[tuple[str, str], ...]
     search_path: tuple
     query_norm: str
 
@@ -328,8 +329,8 @@ class ConstraintSpec(NamedTuple):
 class TableSpec(NamedTuple):
     schema: str
     name: str
-    columns: dict
-    constraints: list
+    columns: dict[str, ColumnSpec]
+    constraints: list[ConstraintSpec]
 
 
 class IndexSpec(NamedTuple):
@@ -621,7 +622,12 @@ def _next_auto_name(base, used):
     return chosen
 
 
-def parse_column_def(col_name, rest, table_name, used_constraint_names):
+def parse_column_def(
+    col_name: str,
+    rest: str,
+    table_name: str,
+    used_constraint_names: set[str],
+) -> tuple[ColumnSpec, list[ConstraintSpec]]:
     positions = _column_constraint_positions(rest)
     type_end = positions[0].start() if positions else len(rest)
     data_type = normalize_pg_type(rest[:type_end])
@@ -691,7 +697,7 @@ def parse_column_def(col_name, rest, table_name, used_constraint_names):
     return ColumnSpec(col_name, data_type, not_null, default_expr, generated_expr), constraints
 
 
-def parse_table_constraint(entry, table_name, used_constraint_names):
+def parse_table_constraint(entry: str, table_name: str, used_constraint_names: set[str]) -> ConstraintSpec:
     text = entry.strip()
     cname = ""
     cm = re.match(rf"^CONSTRAINT\s+({IDENT})\s+(.*)$", text, re.I | re.S)
@@ -752,7 +758,7 @@ def parse_create_table(stmt, default_schema="public"):
     inner, _ = extract_balanced_parens(stmt, open_idx)
     columns = {}
     constraints = []
-    used_names = set()
+    used_names: set[str] = set()
     for entry in split_top_level_commas(inner):
         if re.match(r"^\s*(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK|EXCLUDE)\b", entry, re.I):
             constraints.append(parse_table_constraint(entry, name, used_names))
@@ -811,7 +817,7 @@ def parse_create_index(stmt, default_schema="public"):
 class PlpgsqlRun:
     """Run one DO body against a SchemaState, following only control flow it can decide."""
 
-    def __init__(self, state, body):
+    def __init__(self, state: "SchemaState", body: str) -> None:
         self.state = state
         declarations, self.nodes = parse_plpgsql(body)
         self.may_have_left = False
@@ -850,7 +856,7 @@ class PlpgsqlRun:
             for _, children in node.branches:
                 self.state.maybe(reason, lambda c=children: self._run_nodes(c))
 
-    def _run_loop(self, node):
+    def _run_loop(self, node: PlpgsqlNode) -> None:
         rows = plpgsql_literal_rows(node.text, self.variables, self.assigned, self.state.schema)
         if rows is None:
             self.state.maybe(
@@ -886,7 +892,7 @@ class PlpgsqlRun:
             return self.state.relation_exists(schema or self.state.schema, table)
         return None
 
-    def _run_statement(self, text):
+    def _run_statement(self, text: str) -> None:
         if re.match(r"(?:RETURN|EXIT|CONTINUE)\b", text, re.I):
             self.may_have_left = True
             return
@@ -910,7 +916,7 @@ class PlpgsqlRun:
         else:
             self.state.distrust(reason, text=text)
 
-    def _executed_sql(self, text):
+    def _executed_sql(self, text: str) -> str:
         return eval_text(plpgsql_executed_expr(text), self.variables, self.state.schema)
 
 
@@ -1044,10 +1050,10 @@ class SchemaState:
         self.trust_first_version = trust_first_version
 
     @property
-    def schema(self):
+    def schema(self) -> str:
         return self.search_path[0]
 
-    def run_file(self, sql):
+    def run_file(self, sql: str) -> None:
         self.search_path = self.session_path
         for stmt in split_top_level_statements(sql):
             self.run(stmt)
@@ -1390,6 +1396,8 @@ class SchemaState:
                 gone.extend(self._functions(kind, schema, name))
             else:
                 gone.append((kind, schema, name))
+            if kind in ("view", "materialized view"):
+                gone.append(("comment on", "", f"{kind} {schema}.{name}"))
             if kind == "table":
                 gone.extend(
                     k for k, v in self.defs.items()
@@ -1409,7 +1417,7 @@ class SchemaState:
             return False
         acl = ACL_RE.fullmatch(stmt)
         tail = " ".join((acl.group(7) or "").lower().split()) if acl else None
-        if tail not in ("", "with grant option", "cascade", "restrict"):
+        if acl is None or tail not in ("", "with grant option", "cascade", "restrict"):
             self.distrust(f"`{shorten(stmt)}` is not a form the linter follows", ("acl",), stmt)
             return False
         verb, option_for, privileges, kind, objects, grantees, _ = acl.groups()
@@ -1456,13 +1464,23 @@ class SchemaState:
     def _run_other_object(self, stmt):
         comment = re.fullmatch(r"COMMENT\s+ON\s+(.*?)\s+IS\s+(\S.*)", stmt, re.I | re.S)
         if comment:
-            self.defs[("comment on", "", normalize_expr(comment.group(1)))] = normalize_expr(comment.group(2))
+            target = normalize_expr(comment.group(1))
+            view = re.fullmatch(rf"((?:materialized )?view) ({QUALIFIED})", target)
+            if view:
+                schema, name = split_qualified(view.group(2))
+                target = f"{view.group(1)} {schema or self.schema}.{name}"
+            key = ("comment on", "", target)
+            value = normalize_expr(comment.group(2))
+            if value == "null":
+                self.defs.pop(key, None)
+            else:
+                self.defs[key] = value
             return True
         created = CREATE_OTHER_RE.match(stmt)
         altered = ALTER_OTHER_RE.match(stmt)
-        if not created and not altered:
-            return False
         match = created or altered
+        if match is None:
+            return False
         kind = match.group(1).lower()
         schema, name = split_qualified(match.group(2))
         key = (kind, schema or self.schema, name)
@@ -1484,11 +1502,11 @@ def _expand_privileges(raw, kind):
     return expanded
 
 
-def alter_table(table, clauses, notes):
+def alter_table(table: "TableSpec", clauses, notes):
     """Return the TableSpec after one ALTER TABLE."""
     columns = dict(table.columns)
     constraints = list(table.constraints)
-    used_names = {c.name for c in constraints}
+    used_names: set[str] = {c.name for c in constraints}
     for clause in clauses:
         add_col = ADD_COLUMN_CLAUSE_RE.match(clause)
         if add_col:
@@ -1570,6 +1588,7 @@ def _git(git_root, *args):
     try:
         return subprocess.run(
             ["git", "-C", str(git_root), *args],
+            check=False,
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,
         )
@@ -1579,7 +1598,7 @@ def _git(git_root, *args):
         raise LintError(f"failed to run git: {exc}") from exc
 
 
-def resolve_git_context(root, base_ref):
+def resolve_git_context(root: Path, base_ref: str | None) -> tuple[Path | None, str | None]:
     """Return (git_root, base_commit) or (None, None) when root is not in a Git repo."""
     if base_ref:
         rev = _git(root, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}")
@@ -1597,7 +1616,7 @@ def resolve_git_context(root, base_ref):
     return git_root, head.stdout.decode("utf-8", "replace").strip()
 
 
-def resolve_effect_base(git_root, head_commit, explicit_base_ref):
+def resolve_effect_base(git_root: Path, head_commit: str | None, explicit_base_ref: str | None) -> str | None:
     """Resolve branch base for contract/schema SQL final-effect verification.
 
     In CI (--base-ref set), uses that exact base commit. At commit time (no --base-ref),
@@ -1672,11 +1691,11 @@ def _migration_order_key(rel):
     return (chain, int(match.group(1)) if match else 10**9, rel)
 
 
-def discover_changed_files(root, git_root, base_commit):
+def discover_changed_files(root: Path, git_root: Path, base_commit: str | None) -> tuple[list[str], list[str]]:
     """Find new/changed migrations and new/changed/deleted watched non-migration SQL files."""
     blobs = base_tree_blobs(git_root, base_commit)
-    changed_migrations = []
-    changed_sql = set()
+    changed_migrations: list[str] = []
+    changed_sql: set[str] = set()
 
     crates_dir = root / "crates"
     if crates_dir.is_dir():
@@ -1754,7 +1773,7 @@ def check_large_table_indexes(changed_migrations, root):
         stmts = split_top_level_statements(cleaned)
         in_block = any(re.match(r"DO\b", stmt, re.I) for stmt in stmts)
 
-        if CONCURRENT_DDL_RE.search(cleaned):
+        if any(CONCURRENT_DDL_RE.search(stmt) for stmt in stmts if not re.match(r"COMMENT\s+ON\b", stmt, re.I)):
             if not is_sqlx_no_transaction(sql):
                 problems.append(
                     f"{rel}: [ban-concurrent-index-creation-in-transaction] CONCURRENTLY cannot run "
@@ -1992,19 +2011,6 @@ def _platform_key():
     return (sys_name, arch)
 
 
-def _squawk_version_matches(binary):
-    try:
-        result = subprocess.run(
-            [str(binary), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and result.stdout.strip().startswith(f"squawk {SQUAWK_VERSION}")
-
-
 def _sha256_file(path):
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
@@ -2014,18 +2020,17 @@ def _sha256_file(path):
 
 
 def resolve_squawk():
-    override = os.environ.get("SQUAWK_BIN", "").strip()
-    if override:
-        return override
-
-    on_path = shutil.which("squawk")
-    if on_path and _squawk_version_matches(on_path):
-        return on_path
-
     key = _platform_key()
     if key not in SQUAWK_RELEASES:
         raise LintError(f"unsupported platform for squawk {SQUAWK_VERSION}: {key[0]}/{key[1]}")
     asset, expected_sha = SQUAWK_RELEASES[key]
+
+    override = os.environ.get("SQUAWK_BIN", "").strip()
+    local = override or shutil.which("squawk")
+    if local and Path(local).is_file() and _sha256_file(Path(local)) == expected_sha:
+        return str(Path(local).resolve())
+    if override:
+        raise LintError(f"SQUAWK_BIN must point to the verified squawk {SQUAWK_VERSION} binary")
 
     cache_base = Path(
         os.environ.get("RUNNER_TEMP")
@@ -2057,6 +2062,7 @@ def resolve_squawk():
                 str(tmp_path),
                 url,
             ],
+            check=False,
             capture_output=True,
             text=True,
             timeout=DOWNLOAD_TIMEOUT_SECONDS,
@@ -2082,7 +2088,7 @@ def resolve_squawk():
     return str(cached)
 
 
-def _run_squawk_batch(squawk_bin, config, rel_files, root, *, assume_in_tx):
+def _run_squawk_batch(squawk_bin: str, config: Path, rel_files: list[str], root: Path, *, assume_in_tx: bool) -> list[str]:
     if not rel_files:
         return []
     cmd = [squawk_bin, "-c", str(config), "--reporter", "json"]
@@ -2092,6 +2098,7 @@ def _run_squawk_batch(squawk_bin, config, rel_files, root, *, assume_in_tx):
     try:
         result = subprocess.run(
             cmd,
+            check=False,
             capture_output=True,
             text=True,
             timeout=SQUAWK_TIMEOUT_SECONDS,
@@ -2108,20 +2115,22 @@ def _run_squawk_batch(squawk_bin, config, rel_files, root, *, assume_in_tx):
         return []
 
     try:
-        findings = decode_json(raw)
+        findings = intake.expect_list(intake.parse_json(raw), label="Squawk findings")
     except (ValueError, RecursionError) as exc:
         raise LintError(f"invalid squawk JSON output: {exc}") from exc
 
     problems = []
     root_prefix = str(root.resolve()) + os.sep
-    for item in findings:
-        file_path = item.get("file", "")
+    for index, value in enumerate(findings):
+        label = f"Squawk findings[{index}]"
+        item = intake.expect_object(value, label=label, error=LintError)
+        file_path = intake.require_str(item, "file", label=label, error=LintError)
         if file_path.startswith(root_prefix):
             file_path = file_path[len(root_prefix) :]
-        line = item.get("line", 0) + 1
-        rule = item.get("rule_name", "squawk")
-        msg = item.get("message", "").strip()
-        help_text = (item.get("help") or "").strip()
+        line = intake.require_int(item, "line", label=label, error=LintError) + 1
+        rule = intake.optional_str(item, "rule_name", label=label, error=LintError) or "squawk"
+        msg = intake.require_str(item, "message", label=label, error=LintError).strip()
+        help_text = (intake.optional_str(item, "help", label=label, error=LintError) or "").strip()
         suffix = f" ({help_text})" if help_text else ""
         problems.append(f"{file_path}:{line}: [{rule}] {msg}{suffix}")
     return problems
@@ -2161,7 +2170,7 @@ def run_squawk(changed_migrations, root):
     return problems
 
 
-def lint_changed_files(root, *, base_ref=None):
+def lint_changed_files(root: Path, *, base_ref: str | None = None) -> list[str]:
     """Run squawk + custom SQL migration checks on files changed relative to base_ref/HEAD."""
     git_root, base_commit = resolve_git_context(root, base_ref)
     if git_root is None:

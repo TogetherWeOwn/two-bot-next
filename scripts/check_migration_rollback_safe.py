@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail a PR or commit whose new/changed migration breaks the live release (expand/contract).
 
-Every merge to main deploys production, and its migrations apply first, so
+A production deploy ships all of main, and its migrations apply first, so
 the release still serving must keep working on the new schema. For each
 new or changed migration file since --base this refuses:
 
@@ -21,13 +21,17 @@ Only this repository's source is searched: a column that two-web-next still
 reads needs the same expand/contract care, which this check cannot see.
 """
 
+from __future__ import annotations
+
 import argparse
 from collections import deque
+from collections.abc import Iterable, Sequence
 from itertools import product
 from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import Final, TypeVar
 
 MIGRATION_DIRS = ("crates/cutover/migrations", "crates/store/migrations")
 SOURCE_PATHS = ("crates", "wrangler/src", "sql")
@@ -40,22 +44,40 @@ UNKNOWN_IDENT = "\x02"
 UNKNOWN_LITERAL = "\x03"
 UNKNOWN_MARKERS = (UNKNOWN_TEXT, UNKNOWN_IDENT, UNKNOWN_LITERAL)
 MAX_EVAL_VARIANTS = 64
-_NULL = object()
+
+
+class _NullType:
+    pass
+
+
+_NULL: Final = _NullType()
+EvalVal = str | _NullType
+Finding = tuple[str, str]
+SeenKey = tuple[str, str] | tuple[str, bool, str]
+PendingQueue = deque[tuple[str, bool]]
+T = TypeVar("T")
 
 IDENT = rf'(?:"(?:[^"]|"")+"|[A-Za-z_{UNKNOWN_IDENT}][A-Za-z0-9_${UNKNOWN_IDENT}]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
-SINGLE_QUOTED_STR = r"(?:(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'|'[^']*(?:''[^']*)*')"
+# PostgreSQL joins strings on separate lines, and an E'' string keeps its escapes on the next line.
+NEXT_LINE = r"[ \t\f\v]*(?:--[^\n\r]*)?[\n\r](?:\s|--[^\n\r]*[\n\r])*"
+# Any non-ASCII character can be part of a name, so also of a dollar tag.
+WORD = r"\w\x80-\U0010ffff"
+SINGLE_QUOTED_STR = (
+    rf"(?:(?<![{WORD}$])[eE]'(?:[^'\\]|\\.|'')*'(?:{NEXT_LINE}'(?:[^'\\]|\\.|'')*')*"
+    r"|'[^']*(?:''[^']*)*')"
+)
 LITERAL = (
-    r"(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'"
+    rf"(?<![{WORD}$])[eE]'(?:[^'\\]|\\.|'')*'(?:{NEXT_LINE}'(?:[^'\\]|\\.|'')*')*"
     r"|'[^']*(?:''[^']*)*'"
     r'|"[^"]*(?:""[^"]*)*"'
-    r"|(?<![\w$])(\$(?:[A-Za-z_]\w*)?\$).*?\1"
+    rf"|(?<![{WORD}$])(\$(?:[A-Za-z_\x80-\U0010ffff][{WORD}]*)?\$).*?\1"
 )
 LITERAL_RE = re.compile(LITERAL, re.S)
-LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
+LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n\r]*|/\*", re.S)
 ADJACENT_STRINGS_RE = re.compile(rf"{SINGLE_QUOTED_STR}(?:[ \t\r]*\n\s*{SINGLE_QUOTED_STR})+", re.S)
 ESCAPE_OR_QUOTE_RE = re.compile(
-    r"''|\\(?:U[0-9a-fA-F]{8}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)", re.S
+    r"''|'" + NEXT_LINE + r"'|\\(?:U[0-9a-fA-F]{8}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)", re.S
 )
 PLPGSQL_KEYWORD_RE = re.compile(
     r"(?:DECLARE|BEGIN|IF|ELSIF|ELSEIF|ELSE|CASE|WHEN|FOREACH|FOR|WHILE|LOOP|EXCEPTION|END)\b", re.I
@@ -110,8 +132,8 @@ ALTER_FUNCTION_RENAME = re.compile(
     rf"^\s*ALTER\s+(?:FUNCTION|PROCEDURE)\s+({QUALIFIED})(?:\s*\([^)]*\))?\s+RENAME\s+TO\b", re.I
 )
 ALTER_TYPE_RENAME = re.compile(
-    rf"^\s*ALTER\s+TYPE\s+({QUALIFIED})\s+RENAME\s+(?:VALUE\s+(?:'([^']+)'|({UNKNOWN_LITERAL}))\s+TO\b|TO\b)",
-    re.I,
+    rf"^\s*ALTER\s+TYPE\s+({QUALIFIED})\s+RENAME\s+(?:VALUE\s+(.*?)\s+TO\b|TO\b)",
+    re.I | re.S,
 )
 DROP_COLUMN = re.compile(
     rf"\bDROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!(?:COLUMN|CONSTRAINT|DEFAULT|NOT|IDENTITY|EXPRESSION)\b)({IDENT})", re.I
@@ -175,25 +197,25 @@ CONCAT_STOP_RIGHT_RE = re.compile(
 ACK = re.compile(r"--\s*rollback-safe-drop:\s*([A-Za-z0-9_\"$.]+)", re.I)
 
 
-def git(*args, cwd=None, check=True):
+def git(*args: str, cwd: Path | str | None = None, check: bool = True) -> str:
     cmd = ["git", *(["-C", str(cwd)] if cwd is not None else []), *args]
     return subprocess.run(
         cmd, capture_output=True, text=True, check=check, timeout=GIT_TIMEOUT_SECONDS
     ).stdout
 
 
-def shorten(stmt, limit=90):
+def shorten(stmt: str, limit: int = 90) -> str:
     text = " ".join(stmt.split())
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def blank_lines(text):
+def blank_lines(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
 
 
-def strip_sql_comments(sql):
+def strip_sql_comments(sql: str) -> str:
     """Blank -- and nested /* ... */ comments without moving any other character. Literals stay intact."""
-    out = []
+    out: list[str] = []
     pos = 0
     while True:
         token = LITERAL_OR_COMMENT_RE.search(sql, pos)
@@ -217,7 +239,7 @@ def strip_sql_comments(sql):
             out.append(token.group())
 
 
-def unquote_literal(literal):
+def unquote_literal(literal: str) -> str | None:
     """The text of a '...' or $tag$...$tag$ literal, or None for other forms."""
     if literal.startswith("'"):
         return literal[1:-1].replace("''", "'")
@@ -227,7 +249,7 @@ def unquote_literal(literal):
     return None
 
 
-def literal_text(literal):
+def literal_text(literal: str) -> str | None:
     """The text of a '...', E'...' or $tag$...$tag$ string literal, or None for other forms."""
     if not literal:
         return None
@@ -235,16 +257,18 @@ def literal_text(literal):
         body = literal[2:-1]
         invalid = False
 
-        def decode(match):
+        def decode(match: re.Match[str]) -> str:
             nonlocal invalid
             token = match.group()
             if token == "''":
                 return "'"
+            if token.startswith("'"):
+                return ""
             seq = token[1:]
             simple = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
             if seq in simple:
                 return simple[seq]
-            if seq[0] in "xXuU":
+            if seq[0] in "xXuU" and len(seq) > 1:
                 code = int(seq[1:], 16)
             elif seq[0] in "01234567":
                 code = int(seq, 8)
@@ -260,20 +284,20 @@ def literal_text(literal):
     return unquote_literal(literal)
 
 
-def mask_literals(sql):
+def mask_literals(sql: str) -> str:
     """Blank literals and quoted identifiers without moving any other character."""
     return LITERAL_RE.sub(lambda m: BLANK * len(m.group()), sql)
 
 
-def mask_string_literals(sql):
+def mask_string_literals(sql: str) -> str:
     """Blank string literals without moving any other character, keeping quoted identifiers."""
     return LITERAL_RE.sub(lambda m: m.group() if m.group().startswith('"') else BLANK * len(m.group()), sql)
 
 
-def mask_nested(sql):
+def mask_nested(sql: str) -> str:
     """mask_literals, and also blank everything inside (...) and [...]."""
     masked = mask_literals(sql)
-    out = []
+    out: list[str] = []
     pos = depth = 0
     for bracket in re.finditer(r"[()\[\]]", masked):
         if bracket.group() in "([":
@@ -290,10 +314,10 @@ def mask_nested(sql):
     return "".join(out)
 
 
-def mask_case_and_nested(sql):
+def mask_case_and_nested(sql: str) -> str:
     """mask_nested, and also blank everything inside top-level CASE ... END expressions."""
     masked = mask_nested(sql)
-    out = []
+    out: list[str] = []
     pos = depth = 0
     for mark in re.finditer(r"\b(?:CASE|END)\b", masked, re.I):
         if mark.group().upper() == "CASE":
@@ -310,11 +334,12 @@ def mask_case_and_nested(sql):
     return "".join(out)
 
 
-def normalize_sql(sql, *, lowercase_outside=False):
+def normalize_sql(sql: str, *, lowercase_outside: bool = False) -> str:
     """Collapse whitespace only outside SQL string literals, dollar-quotes, and quoted identifiers."""
-    out = []
+    out: list[str] = []
     pos = 0
-    for literal in [*LITERAL_RE.finditer(sql), None]:
+    matches: list[re.Match[str] | None] = [*LITERAL_RE.finditer(sql), None]
+    for literal in matches:
         plain = re.sub(r"\s+", " ", sql[pos : literal.start() if literal else len(sql)])
         out.append(plain.lower() if lowercase_outside else plain)
         if literal:
@@ -323,12 +348,13 @@ def normalize_sql(sql, *, lowercase_outside=False):
     return "".join(out).strip()
 
 
-def normalize_expr(expr):
+def normalize_expr(expr: str) -> str:
     """Canonicalize SQL expression while preserving exact literal and quoted-identifier contents."""
     norm = normalize_sql(strip_sql_comments(expr).strip().rstrip(";"), lowercase_outside=True)
-    out = []
+    out: list[str] = []
     pos = 0
-    for literal in [*LITERAL_RE.finditer(norm), None]:
+    matches: list[re.Match[str] | None] = [*LITERAL_RE.finditer(norm), None]
+    for literal in matches:
         plain = norm[pos : literal.start() if literal else len(norm)]
         out.append(re.sub(r" (?=[,)])|(?<=\() ", "", plain))
         if literal:
@@ -337,7 +363,7 @@ def normalize_expr(expr):
     return "".join(out).strip()
 
 
-def extract_balanced_parens(text, open_idx):
+def extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
     """Given index of '(' in text, return (inner_text, index_after_close_paren)."""
     depth = 0
     for paren in re.compile(r"[()]").finditer(mask_literals(text), open_idx):
@@ -347,7 +373,7 @@ def extract_balanced_parens(text, open_idx):
     return text[open_idx + 1 :], len(text)
 
 
-def strip_outer_parens(expr):
+def strip_outer_parens(expr: str) -> str:
     s = expr.strip()
     while s.startswith("(") and s.endswith(")"):
         inner, end_pos = extract_balanced_parens(s, 0)
@@ -358,8 +384,8 @@ def strip_outer_parens(expr):
     return s
 
 
-def _split_at(text, masked, pattern):
-    parts = []
+def _split_at(text: str, masked: str, pattern: str) -> list[str]:
+    parts: list[str] = []
     pos = 0
     for separator in re.finditer(pattern, masked, re.I):
         parts.append(text[pos : separator.start()].strip())
@@ -368,31 +394,31 @@ def _split_at(text, masked, pattern):
     return [p for p in parts if p]
 
 
-def split_top_level_statements(sql):
+def split_top_level_statements(sql: str) -> list[str]:
     """Split comment-stripped SQL on semicolons outside quotes and dollar-quoted strings."""
     cleaned = strip_sql_comments(sql)
     return _split_at(cleaned, mask_literals(cleaned), ";")
 
 
-def split_top_level_commas(text):
+def split_top_level_commas(text: str) -> list[str]:
     return _split_at(text, mask_nested(text), ",")
 
 
-def _first_top_level(text, keyword):
+def _first_top_level(text: str, keyword: str) -> re.Match[str] | None:
     return re.search(rf"\b{keyword}\b", mask_nested(text), re.I)
 
 
-def _quote_ident(text):
+def _quote_ident(text: str) -> str:
     if re.fullmatch(r"[a-z_][a-z0-9_$]*", text) and text not in QUOTED_KEYWORDS:
         return text
     return '"' + text.replace('"', '""') + '"'
 
 
-def _has_unknown(value):
+def _has_unknown(value: str) -> bool:
     return any(marker in value for marker in UNKNOWN_MARKERS)
 
 
-def _combine_variants(variant_lists):
+def _combine_variants(variant_lists: Sequence[Sequence[T]]) -> list[tuple[T, ...]] | None:
     total = 1
     for group in variant_lists:
         total *= len(group)
@@ -401,14 +427,14 @@ def _combine_variants(variant_lists):
     return list(product(*variant_lists))
 
 
-def _parse_case_branches(expr):
+def _parse_case_branches(expr: str) -> list[str] | None:
     masked = mask_nested(expr)
     tokens = list(re.finditer(r"\b(?:CASE|WHEN|THEN|ELSE|END)\b", masked, re.I))
     if not tokens or tokens[0].group().upper() != "CASE" or tokens[0].start() != 0:
         return None
     depth = 0
-    branches = []
-    active_start = None
+    branches: list[str] = []
+    active_start: int | None = None
     has_else = False
     for token in tokens:
         word = token.group().upper()
@@ -439,15 +465,15 @@ def _parse_case_branches(expr):
     return None
 
 
-def _eval_format(fmt_val, arg_vals, *, typed_unknowns):
-    if fmt_val is _NULL or _has_unknown(fmt_val):
+def _eval_format(fmt_val: EvalVal, arg_vals: Sequence[EvalVal], *, typed_unknowns: bool) -> str:
+    if isinstance(fmt_val, _NullType) or _has_unknown(fmt_val):
         return UNKNOWN_TEXT
     uses_positional = False
     uses_sequential = False
     seq_index = 0
     invalid = False
 
-    def fill(match):
+    def fill(match: re.Match[str]) -> str:
         nonlocal uses_positional, uses_sequential, seq_index, invalid
         raw = match.group()
         if raw == "%%":
@@ -471,17 +497,17 @@ def _eval_format(fmt_val, arg_vals, *, typed_unknowns):
             return UNKNOWN_TEXT
         val = arg_vals[idx]
         if spec == "s":
-            if val is _NULL:
+            if isinstance(val, _NullType):
                 return ""
             return UNKNOWN_TEXT if UNKNOWN_TEXT in val else val
         if spec == "I":
-            if val is _NULL:
+            if isinstance(val, _NullType):
                 invalid = True
                 return UNKNOWN_TEXT
             if _has_unknown(val):
                 return UNKNOWN_IDENT if typed_unknowns else UNKNOWN_TEXT
             return _quote_ident(val)
-        if val is _NULL:
+        if isinstance(val, _NullType):
             return "NULL"
         if _has_unknown(val):
             return UNKNOWN_LITERAL if typed_unknowns else UNKNOWN_TEXT
@@ -491,7 +517,14 @@ def _eval_format(fmt_val, arg_vals, *, typed_unknowns):
     return UNKNOWN_TEXT if invalid else rendered
 
 
-def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_unknowns):
+def _eval_text_variants(
+    expr: str,
+    variables: dict[str, str],
+    schema: str,
+    *,
+    allow_case_branches: bool,
+    typed_unknowns: bool,
+) -> tuple[str, ...]:
     expr = strip_outer_parens(expr)
     if not expr:
         return ("",)
@@ -500,7 +533,8 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
         r"case current_schema\(\) when 'public' then ('[^']*') else [^']*'[^']*' end", normalize_expr(expr)
     )
     if by_schema:
-        return (unquote_literal(by_schema.group(1)),) if schema == "public" else (UNKNOWN_TEXT,)
+        unquoted = unquote_literal(by_schema.group(1))
+        return (unquoted,) if schema == "public" and unquoted is not None else (UNKNOWN_TEXT,)
     parts = _split_at(expr, mask_case_and_nested(expr), r"\|\|")
     if len(parts) > 1:
         part_variants = [
@@ -539,7 +573,7 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
     if allow_case_branches and re.match(r"CASE\b", expr, re.I):
         branches = _parse_case_branches(expr)
         if branches is not None:
-            results = []
+            results: list[str] = []
             for branch in branches:
                 if not branch:
                     results.append("")
@@ -562,8 +596,13 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
         text = literal_text(expr)
         return (UNKNOWN_TEXT,) if text is None else (text,)
     if ADJACENT_STRINGS_RE.fullmatch(expr):
-        pieces = [literal_text(m.group()) for m in LITERAL_RE.finditer(expr)]
-        return (UNKNOWN_TEXT,) if any(piece is None for piece in pieces) else ("".join(pieces),)
+        raw_pieces = [literal_text(m.group()) for m in LITERAL_RE.finditer(expr)]
+        pieces: list[str] = []
+        for piece in raw_pieces:
+            if piece is None:
+                return (UNKNOWN_TEXT,)
+            pieces.append(piece)
+        return ("".join(pieces),)
     if re.fullmatch(r"\w+", expr):
         return (variables.get(expr.lower(), UNKNOWN_TEXT),)
     call = re.match(
@@ -584,7 +623,7 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
         code = int(raw_args[0].strip())
         return (chr(code),) if 1 <= code <= 0x10FFFF else (UNKNOWN_TEXT,)
 
-    def eval_arg(arg):
+    def eval_arg(arg: str) -> tuple[EvalVal, ...]:
         if re.fullmatch(r"NULL", arg.strip(), re.I):
             return (_NULL,)
         return _eval_text_variants(
@@ -596,9 +635,9 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
     if combos is None:
         return (UNKNOWN_TEXT,)
     if name == "quote_ident" and len(raw_args) == 1:
-        out = []
+        out: list[str] = []
         for (val,) in combos:
-            if val is _NULL:
+            if isinstance(val, _NullType):
                 out.append(UNKNOWN_TEXT)
             elif _has_unknown(val):
                 out.append(UNKNOWN_IDENT if typed_unknowns else UNKNOWN_TEXT)
@@ -608,7 +647,7 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
     if name in ("quote_literal", "quote_nullable") and len(raw_args) == 1:
         out = []
         for (val,) in combos:
-            if val is _NULL:
+            if isinstance(val, _NullType):
                 out.append("NULL" if name == "quote_nullable" else UNKNOWN_TEXT)
             elif _has_unknown(val):
                 out.append(UNKNOWN_LITERAL if typed_unknowns else UNKNOWN_TEXT)
@@ -618,21 +657,37 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
     if name == "replace" and len(raw_args) == 3:
         out = []
         for v0, v1, v2 in combos:
-            if any(v is _NULL or _has_unknown(v) for v in (v0, v1, v2)):
+            if (
+                isinstance(v0, _NullType)
+                or isinstance(v1, _NullType)
+                or isinstance(v2, _NullType)
+                or _has_unknown(v0)
+                or _has_unknown(v1)
+                or _has_unknown(v2)
+            ):
                 out.append(UNKNOWN_TEXT)
             else:
                 out.append(v0.replace(v1, v2))
         return tuple(dict.fromkeys(out))
     if name == "concat":
-        out = ["".join("" if v is _NULL else v for v in combo) for combo in combos]
+        out = ["".join("" if isinstance(v, _NullType) else v for v in combo) for combo in combos]
         return tuple(dict.fromkeys(out))
     if name == "concat_ws" and len(raw_args) >= 1:
         out = []
         for sep, *items in combos:
-            if sep is _NULL or _has_unknown(sep) or any(v is not _NULL and _has_unknown(v) for v in items):
+            if isinstance(sep, _NullType) or _has_unknown(sep):
                 out.append(UNKNOWN_TEXT)
-            else:
-                out.append(sep.join(v for v in items if v is not _NULL))
+                continue
+            str_items: list[str] = []
+            bad = False
+            for item in items:
+                if isinstance(item, _NullType):
+                    continue
+                if _has_unknown(item):
+                    bad = True
+                    break
+                str_items.append(item)
+            out.append(UNKNOWN_TEXT if bad else sep.join(str_items))
         return tuple(dict.fromkeys(out))
     if name == "format" and len(raw_args) >= 1:
         out = [_eval_format(fmt_val, arg_vals, typed_unknowns=typed_unknowns) for fmt_val, *arg_vals in combos]
@@ -640,39 +695,39 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
     return (UNKNOWN_TEXT,)
 
 
-def eval_text(expr, variables, schema):
+def eval_text(expr: str, variables: dict[str, str], schema: str) -> str:
     """Evaluate a PL/pgSQL text expression. Every part that is not a known constant becomes UNKNOWN_TEXT."""
     return _eval_text_variants(expr, variables, schema, allow_case_branches=False, typed_unknowns=False)[0]
 
 
-def eval_text_variants(expr, variables, schema, *, typed_unknowns=True):
+def eval_text_variants(expr: str, variables: dict[str, str], schema: str, *, typed_unknowns: bool = True) -> tuple[str, ...]:
     """Evaluate all static branch variants of a PL/pgSQL text expression."""
     return _eval_text_variants(expr, variables, schema, allow_case_branches=True, typed_unknowns=typed_unknowns)
 
 
 class PlpgsqlNode:
-    """One statement, or one BEGIN/IF/CASE/LOOP with a list of [condition, nodes] branches."""
+    """One statement, or one BEGIN/IF/CASE/LOOP with a list of (condition, nodes) branches."""
 
-    def __init__(self, kind, text="", condition=""):
-        self.kind = kind
-        self.text = text
-        self.branches = [[condition, []]]
+    def __init__(self, kind: str, text: str = "", condition: str = "") -> None:
+        self.kind: str = kind
+        self.text: str = text
+        self.branches: list[tuple[str, list[PlpgsqlNode]]] = [(condition, [])]
 
 
-def parse_plpgsql(body):
+def parse_plpgsql(body: str) -> tuple[list[str], list[PlpgsqlNode]]:
     """Split a PL/pgSQL body into (declarations, top-level nodes). Raises ValueError when it cannot."""
-    declarations = []
+    declarations: list[str] = []
     root = PlpgsqlNode("root")
-    stack = [root]
+    stack: list[PlpgsqlNode] = [root]
     declaring = False
 
-    def upto(text, keyword):
+    def upto(text: str, keyword: str) -> tuple[str, str]:
         found = _first_top_level(text, keyword)
         if not found:
             raise ValueError(f"no {keyword} after `{shorten(text)}`")
         return text[: found.start()].strip(), text[found.end() :].lstrip()
 
-    def push(node):
+    def push(node: PlpgsqlNode) -> None:
         stack[-1].branches[-1][1].append(node)
         if node.kind != "statement":
             stack.append(node)
@@ -699,13 +754,13 @@ def parse_plpgsql(body):
                 push(PlpgsqlNode("if", condition=condition))
             elif word in ("ELSIF", "ELSEIF", "WHEN"):
                 condition, rest = upto(after, "THEN")
-                stack[-1].branches.append([condition, []])
+                stack[-1].branches.append((condition, []))
             elif word == "CASE":
                 selector, rest = upto(after, "WHEN")
                 push(PlpgsqlNode("case", condition=selector))
                 rest = "WHEN " + rest
             elif word == "ELSE":
-                stack[-1].branches.append(["true", []])
+                stack[-1].branches.append(("true", []))
                 rest = after
             elif word == "EXCEPTION":
                 stack[-1].kind = "handled block"
@@ -723,12 +778,12 @@ def parse_plpgsql(body):
     return declarations, root.branches[0][1]
 
 
-def do_block_body(stmt):
+def do_block_body(stmt: str) -> tuple[str, int]:
     """The body of a DO statement and its offset. Raises ValueError unless it is a plain PL/pgSQL block."""
     language = r"""LANGUAGE\s*(?:plpgsql\b|"plpgsql"|'plpgsql')"""
     prefix = re.match(rf"DO\b\s*({language})?\s*", stmt, re.I)
     literal = LITERAL_RE.match(stmt, prefix.end()) if prefix else None
-    if not literal or literal.group().startswith('"'):
+    if not prefix or not literal or literal.group().startswith('"'):
         raise ValueError("it is not a plain PL/pgSQL block")
     suffix = stmt[literal.end() :].strip()
     body = literal_text(literal.group())
@@ -737,18 +792,23 @@ def do_block_body(stmt):
     return body, literal.start()
 
 
-def plpgsql_loop_targets(header):
+def plpgsql_loop_targets(header: str) -> list[str]:
     targets = re.match(r"FOR(?:EACH)?\s+(.+?)\s+(?:SLICE\s+\d+\s+)?IN\b", header, re.I | re.S)
-    return [bare(name) for name in re.findall(IDENT, targets.group(1))] if targets else []
+    return [bare(m.group()) for m in re.finditer(IDENT, targets.group(1))] if targets else []
 
 
-def plpgsql_literal_rows(header, variables, assigned, schema):
+def plpgsql_literal_rows(
+    header: str,
+    variables: dict[str, str],
+    assigned: set[str],
+    schema: str,
+) -> list[dict[str, str]] | None:
     """Rows of `FOR a, b IN VALUES (...), (...)` as variable bindings, or None for any other loop."""
     values = re.match(r"FOR\s+.+?\s+IN\s+VALUES\b(.*)$", header, re.I | re.S)
     if not values:
         return None
     targets = plpgsql_loop_targets(header)
-    rows = []
+    rows: list[dict[str, str]] = []
     for raw_row in split_top_level_commas(values.group(1)):
         if not raw_row.startswith("("):
             return None
@@ -763,19 +823,19 @@ def plpgsql_literal_rows(header, variables, assigned, schema):
     return rows
 
 
-def plpgsql_collect_assigned(nodes):
+def plpgsql_collect_assigned(nodes: Sequence[PlpgsqlNode]) -> set[str]:
     """Collect every variable the body can assign, so that only true constants are trusted."""
-    assigned = set()
+    assigned: set[str] = set()
 
-    def walk(children):
+    def walk(children: Sequence[PlpgsqlNode]) -> None:
         for node in children:
             text = mask_string_literals(node.text)
             if assign := ASSIGN_TARGET_RE.match(text):
-                assigned.update(bare(name) for name in re.findall(IDENT, assign.group(1)))
+                assigned.update(bare(m.group()) for m in re.finditer(IDENT, assign.group(1)))
             for into in INTO_TARGET_RE.finditer(text):
-                assigned.update(bare(name) for name in re.findall(IDENT, into.group(1)))
+                assigned.update(bare(m.group()) for m in re.finditer(IDENT, into.group(1)))
             if diag := re.match(r"^\s*(?:GET|FETCH)\b(.*)", text, re.I | re.S):
-                assigned.update(bare(name) for name in re.findall(IDENT, diag.group(1)))
+                assigned.update(bare(m.group()) for m in re.finditer(IDENT, diag.group(1)))
             if node.kind == "loop" and plpgsql_literal_rows(node.text, {}, set(), "public") is None:
                 assigned.update(plpgsql_loop_targets(node.text))
             for _, nested in node.branches:
@@ -785,16 +845,21 @@ def plpgsql_collect_assigned(nodes):
     return assigned
 
 
-def plpgsql_constants(declarations, assigned, schema, *, typed_unknowns=False):
-    variables = {}
+def plpgsql_constants(
+    declarations: Sequence[str],
+    assigned: set[str],
+    schema: str,
+    *,
+    typed_unknowns: bool = False,
+) -> dict[str, str]:
+    variables: dict[str, str] = {}
     for declaration in declarations:
         name = re.match(rf"\s*({IDENT})", declaration)
         default = re.search(r":=|=|\bDEFAULT\b", mask_nested(declaration), re.I)
         if not name:
             continue
         key = bare(name.group(1))
-        constant = default and key not in assigned and key not in variables
-        if constant:
+        if default is not None and key not in assigned and key not in variables:
             variants = _eval_text_variants(
                 declaration[default.end() :],
                 variables,
@@ -808,7 +873,7 @@ def plpgsql_constants(declarations, assigned, schema, *, typed_unknowns=False):
     return variables
 
 
-def _execute_parts(text):
+def _execute_parts(text: str) -> tuple[str, str]:
     expression = text[len("EXECUTE") :].strip()
     clause = _first_top_level(expression, "(?:USING|INTO)")
     if clause:
@@ -816,19 +881,21 @@ def _execute_parts(text):
     return expression, ""
 
 
-def plpgsql_executed_expr(text):
+def plpgsql_executed_expr(text: str) -> str:
     return _execute_parts(text)[0]
 
 
-def bare(name):
+def bare(name: str) -> str:
     raw = name.split(".")[-1].strip()
     if raw.startswith('"') and raw.endswith('"'):
         return raw[1:-1].replace('""', '"').lower()
     return raw.lower()
 
 
-def split_clauses(body):
-    clauses, depth, current = [], 0, []
+def split_clauses(body: str) -> list[str]:
+    clauses: list[str] = []
+    depth = 0
+    current: list[str] = []
     for char in body:
         depth += char == "("
         depth -= char == ")"
@@ -841,7 +908,7 @@ def split_clauses(body):
     return clauses
 
 
-def _has_unknown_inside_token(sql):
+def _has_unknown_inside_token(sql: str) -> bool:
     pos = 0
     while token := LITERAL_OR_COMMENT_RE.search(sql, pos):
         pos = token.end()
@@ -860,13 +927,13 @@ def _has_unknown_inside_token(sql):
     return False
 
 
-def _empty_string_literals(sql):
+def _empty_string_literals(sql: str) -> str:
     return LITERAL_RE.sub(lambda m: m.group() if m.group().startswith('"') else "''", sql).replace(
         UNKNOWN_LITERAL, "''"
     )
 
 
-def _record_target(found, kind, name, label, *, strict=True):
+def _record_target(found: list[Finding], kind: str, name: str, label: str, *, strict: bool = True) -> None:
     if UNKNOWN_IDENT in name or UNKNOWN_LITERAL in name:
         if strict:
             found.append(("unreadable", label))
@@ -874,8 +941,8 @@ def _record_target(found, kind, name, label, *, strict=True):
         found.append((kind, name))
 
 
-def _alter_table_findings(statement, label, *, strict=True):
-    found = []
+def _alter_table_findings(statement: str, label: str, *, strict: bool = True) -> list[Finding]:
+    found: list[Finding] = []
     alter = ALTER_TABLE.match(_empty_string_literals(statement))
     if not alter:
         return found
@@ -907,7 +974,7 @@ def _alter_table_findings(statement, label, *, strict=True):
     return found
 
 
-def _extract_concat_expr(text, masked, concat_pos):
+def _extract_concat_expr(text: str, masked: str, concat_pos: int) -> tuple[str, int]:
     depth = 0
     start = 0
     for idx in range(concat_pos - 1, -1, -1):
@@ -948,8 +1015,14 @@ def _extract_concat_expr(text, masked, concat_pos):
     return text[start:end].strip(), end
 
 
-def _scan_embedded_strings(text, pending, *, env=None, schema="public"):
-    env = env or {}
+def _scan_embedded_strings(
+    text: str,
+    pending: PendingQueue,
+    *,
+    env: dict[str, str] | None = None,
+    schema: str = "public",
+) -> None:
+    resolved_env: dict[str, str] = env or {}
     for literal in LITERAL_RE.finditer(text):
         if literal.group().startswith('"'):
             continue
@@ -957,12 +1030,19 @@ def _scan_embedded_strings(text, pending, *, env=None, schema="public"):
         if decoded:
             pending.append((decoded, False))
     for joined in ADJACENT_STRINGS_RE.finditer(text):
-        pieces = [literal_text(m.group()) for m in LITERAL_RE.finditer(joined.group())]
-        if pieces and all(piece is not None for piece in pieces):
+        raw_pieces = [literal_text(m.group()) for m in LITERAL_RE.finditer(joined.group())]
+        pieces: list[str] = []
+        valid = bool(raw_pieces)
+        for piece in raw_pieces:
+            if piece is None:
+                valid = False
+                break
+            pieces.append(piece)
+        if valid:
             pending.append(("".join(pieces), False))
 
-    def queue_variants(expr):
-        for variant in eval_text_variants(expr, env, schema, typed_unknowns=True):
+    def queue_variants(expr: str) -> None:
+        for variant in eval_text_variants(expr, resolved_env, schema, typed_unknowns=True):
             # Preserve the surrounding SQL even when a value or table name is dynamic.
             pending.append((variant.replace(UNKNOWN_TEXT, f"\n{UNKNOWN_IDENT}\n"), False))
 
@@ -978,12 +1058,18 @@ def _scan_embedded_strings(text, pending, *, env=None, schema="public"):
             queue_variants(expr)
 
 
-def _check_execute(statement, env, seen, pending, schema):
+def _check_execute(
+    statement: str,
+    env: dict[str, str],
+    seen: set[SeenKey],
+    pending: PendingQueue,
+    schema: str,
+) -> list[Finding]:
     exec_label = shorten(statement)
     expr, clauses = _execute_parts(statement)
     if clauses:
         _scan_embedded_strings(clauses, pending, env=env, schema=schema)
-    found = []
+    found: list[Finding] = []
     variants = eval_text_variants(expr, env, schema, typed_unknowns=True)
     parts = [expr]
     if all(UNKNOWN_TEXT not in text for text in variants):
@@ -1009,8 +1095,8 @@ def _check_execute(statement, env, seen, pending, schema):
     return found
 
 
-def _fallback_plpgsql_statements(body):
-    out = []
+def _fallback_plpgsql_statements(body: str) -> list[str]:
+    out: list[str] = []
     for raw in split_top_level_statements(body):
         rest = raw
         while rest:
@@ -1044,15 +1130,22 @@ def _fallback_plpgsql_statements(body):
     return out
 
 
-def _plpgsql_findings(body, seen, pending, *, label, schema="public"):
-    key = ("plpgsql", body)
+def _plpgsql_findings(
+    body: str,
+    seen: set[SeenKey],
+    pending: PendingQueue,
+    *,
+    label: str,
+    schema: str = "public",
+) -> list[Finding]:
+    key: SeenKey = ("plpgsql", body)
     if key in seen:
         return []
     seen.add(key)
     try:
         declarations, nodes = parse_plpgsql(body)
     except ValueError:
-        found = [("unreadable", label)]
+        found: list[Finding] = [("unreadable", label)]
         for stmt in _fallback_plpgsql_statements(body):
             if re.match(r"EXECUTE\b", stmt, re.I):
                 found.extend(_check_execute(stmt, {}, seen, pending, schema))
@@ -1065,7 +1158,7 @@ def _plpgsql_findings(body, seen, pending, *, label, schema="public"):
     for declaration in declarations:
         _scan_embedded_strings(declaration, pending, env=variables, schema=schema)
 
-    def walk(children, env):
+    def walk(children: Sequence[PlpgsqlNode], env: dict[str, str]) -> None:
         for node in children:
             if node.kind == "statement":
                 if re.match(r"EXECUTE\b", node.text, re.I):
@@ -1096,7 +1189,7 @@ def _plpgsql_findings(body, seen, pending, *, label, schema="public"):
     return found
 
 
-def _do_findings(statement, seen, pending, *, schema="public"):
+def _do_findings(statement: str, seen: set[SeenKey], pending: PendingQueue, *, schema: str = "public") -> list[Finding]:
     label = shorten(statement)
     try:
         body, _ = do_block_body(statement)
@@ -1105,7 +1198,15 @@ def _do_findings(statement, seen, pending, *, schema="public"):
     return _plpgsql_findings(body, seen, pending, label=label, schema=schema)
 
 
-def _create_routine_findings(statement, seen, pending, *, label, strict=True, schema="public"):
+def _create_routine_findings(
+    statement: str,
+    seen: set[SeenKey],
+    pending: PendingQueue,
+    *,
+    label: str,
+    strict: bool = True,
+    schema: str = "public",
+) -> list[Finding]:
     masked = mask_nested(statement)
     args_start = masked.find("(")
     if args_start >= 0:
@@ -1129,7 +1230,7 @@ def _create_routine_findings(statement, seen, pending, *, label, strict=True, sc
             lang = name.group().lower()
             break
 
-    body = None
+    body: str | None = None
     for as_kw in re.finditer(r"\bAS\b\s*", masked, re.I):
         start = as_kw.end()
         unicode_body = statement[start : start + 2].lower() == "u&"
@@ -1155,12 +1256,22 @@ def _create_routine_findings(statement, seen, pending, *, label, strict=True, sc
         return []
     if lang in ("c", "internal"):
         return []
-    found = [("unreadable", label)]
+    found: list[Finding] = [("unreadable", label)]
     pending.append((body, False))
     return found
 
 
-def _statement_findings(statement, seen, pending, *, from_execute=False, source_label="", strict=True, env=None, schema="public"):
+def _statement_findings(
+    statement: str,
+    seen: set[SeenKey],
+    pending: PendingQueue,
+    *,
+    from_execute: bool = False,
+    source_label: str = "",
+    strict: bool = True,
+    env: dict[str, str] | None = None,
+    schema: str = "public",
+) -> list[Finding]:
     if not statement.strip():
         return []
     label = source_label or shorten(statement)
@@ -1171,7 +1282,7 @@ def _statement_findings(statement, seen, pending, *, from_execute=False, source_
     if CREATE_ROUTINE.match(statement):
         return _create_routine_findings(statement, seen, pending, label=label, strict=strict, schema=schema)
     if re.match(r"^\s*DROP\b", statement, re.I):
-        found = []
+        found: list[Finding] = []
         matched = False
         for pattern in (DROP_TABLE, DROP_VIEW, DROP_TYPE):
             match = pattern.match(statement)
@@ -1204,11 +1315,21 @@ def _statement_findings(statement, seen, pending, *, from_execute=False, source_
             _record_target(found, "drop", bare(match.group(1)), label, strict=strict)
         elif match := ALTER_TYPE_RENAME.match(statement):
             matched = True
-            if match.group(3):
-                if strict:
-                    found.append(("unreadable", label))
+            raw_val = match.group(2)
+            if raw_val is None:
+                _record_target(found, "drop", bare(match.group(1)), label, strict=strict)
             else:
-                _record_target(found, "drop", (match.group(2) or bare(match.group(1))).lower(), label, strict=strict)
+                raw_val = raw_val.strip()
+                if UNKNOWN_LITERAL in raw_val:
+                    if strict:
+                        found.append(("unreadable", label))
+                else:
+                    decoded_val = literal_text(raw_val)
+                    if decoded_val is None:
+                        if strict:
+                            found.append(("unreadable", label))
+                    else:
+                        _record_target(found, "drop", decoded_val.lower(), label, strict=strict)
         if strict and not matched and from_execute and (UNKNOWN_IDENT in statement or UNKNOWN_LITERAL in statement):
             if not SAFE_ALTER_KIND_RE.match(statement) and not SAFE_ALTER_OTHER_ACTION_RE.match(statement):
                 found.append(("unreadable", label))
@@ -1219,13 +1340,13 @@ def _statement_findings(statement, seen, pending, *, from_execute=False, source_
     return []
 
 
-def findings(sql):
-    seen = set()
-    found = []
-    pending = deque([(sql, True)])
+def findings(sql: str) -> list[Finding]:
+    seen: set[SeenKey] = set()
+    found: list[Finding] = []
+    pending: PendingQueue = deque([(sql, True)])
     while pending:
         text, is_strict = pending.popleft()
-        key = ("sql", is_strict, text)
+        key: SeenKey = ("sql", is_strict, text)
         if key in seen:
             continue
         seen.add(key)
@@ -1239,9 +1360,9 @@ def findings(sql):
     return list(dict.fromkeys(found))
 
 
-def _existing_source_paths(base, cwd=None):
+def _existing_source_paths(base: str, cwd: Path | str | None = None) -> list[str]:
     out = git("ls-tree", "--name-only", base, "--", *SOURCE_PATHS, cwd=cwd, check=False)
-    present = []
+    present: list[str] = []
     found_roots = {line.strip() for line in out.splitlines() if line.strip()}
     for path in SOURCE_PATHS:
         if path in found_roots or any(p == path or p.startswith(path + "/") for p in found_roots):
@@ -1249,7 +1370,13 @@ def _existing_source_paths(base, cwd=None):
     return present or list(SOURCE_PATHS)
 
 
-def used_in_base(base, name, *, cwd=None, source_paths=None):
+def used_in_base(
+    base: str,
+    name: str,
+    *,
+    cwd: Path | str | None = None,
+    source_paths: Sequence[str] | None = None,
+) -> bool:
     paths = source_paths if source_paths is not None else _existing_source_paths(base, cwd=cwd)
     cmd = [
         "git",
@@ -1258,22 +1385,30 @@ def used_in_base(base, name, *, cwd=None, source_paths=None):
         *paths,
         *(f":(exclude){d}" for d in MIGRATION_DIRS),
     ]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS)
+    out = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS)
+    if out.returncode > 1:  # 1 is "not found". Anything else is a search that did not run.
+        out.check_returncode()
     return bool(out.stdout.strip())
 
 
-def changed_migrations(base, *, cwd=None):
-    names = git("diff", "--name-only", "--diff-filter=AM", f"{base}...HEAD", "--", *MIGRATION_DIRS, cwd=cwd)
+def changed_migrations(base: str, *, cwd: Path | str | None = None) -> list[str]:
+    names = git("diff", "--name-only", "--diff-filter=AMR", f"{base}...HEAD", "--", *MIGRATION_DIRS, cwd=cwd)
     return [n for n in names.splitlines() if n.endswith(".sql")]
 
 
-def check_files(git_root, base, paths, *, root=None):
+def check_files(
+    git_root: Path | str,
+    base: str,
+    paths: Iterable[str],
+    *,
+    root: Path | str | None = None,
+) -> list[str]:
     file_root = Path(root) if root is not None else Path(git_root)
     source_paths = _existing_source_paths(base, cwd=git_root)
-    problems = []
+    problems: list[str] = []
     for path in paths:
         sql = (file_root / path).read_text(encoding="utf-8")
-        acknowledged = {bare(m) for m in ACK.findall(sql)}
+        acknowledged = {bare(m.group(1)) for m in ACK.finditer(sql)}
         for kind, name in findings(sql):
             if kind == "not-null":
                 problems.append(
@@ -1294,7 +1429,7 @@ def check_files(git_root, base, paths, *, root=None):
     return problems
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="", help="base commit (the live release)")
     args = parser.parse_args(argv)

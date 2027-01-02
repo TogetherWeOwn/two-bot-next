@@ -11,6 +11,8 @@
 //! Snapshots are `serde_json::Map` (the file shape), not typed structs: the
 //! restore must tolerate fields Discord adds between capture and restore.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -731,8 +733,13 @@ pub fn plan_restore(
             }
         } else {
             let mut create_body = target_body.clone();
-            create_body["position"] = channel.get("position").cloned().unwrap_or(Value::Null);
-            create_body["permission_overwrites"] = create_overwrites;
+            if let Some(obj) = create_body.as_object_mut() {
+                obj.insert(
+                    "position".to_owned(),
+                    channel.get("position").cloned().unwrap_or(Value::Null),
+                );
+                obj.insert("permission_overwrites".to_owned(), create_overwrites);
+            }
             channel_ops.push(RestoreOperation {
                 label: format!("create channel {name}"),
                 method: "POST".to_owned(),

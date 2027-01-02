@@ -83,8 +83,7 @@ class StagingBuildIdentityAcceptanceTests(unittest.TestCase):
         return {check["check"]: check["verdict"] for check in receipt["checks"]}
 
     def assert_rejected_without_echo(self, report, *sentinels, status=200, extra=()):
-        code, out, err, receipt_text, receipt = self.drive(report, status=status,
-                                                           *extra)
+        code, out, err, receipt_text, receipt = self.drive(report, *extra, status=status)
         self.assertEqual(code, 1)
         self.assertIn("PASS health", out)
         self.assertIn("FAIL build", out)

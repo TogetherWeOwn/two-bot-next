@@ -12,6 +12,8 @@ unsafe_op_in_unsafe_fn = "deny"
 [lints.clippy]
 print_stdout = "deny"
 dbg_macro = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
 
 [dependencies]
 libloading = "=0.8.9"

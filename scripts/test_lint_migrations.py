@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from collections.abc import Mapping
 import hashlib
 import json
 import os
@@ -10,12 +11,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Protocol
 import unittest
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import check_migration_rollback_safe as rollback_safe  # noqa: E402
+import script_intake as intake
 import lint_migrations as linter  # noqa: E402
 
 
@@ -62,7 +66,43 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def setUpModule():
+    # A cold cache downloads squawk here, so the download never counts against a test's time limit.
+    linter.resolve_squawk()
+
+
 class PlantedRulesTests(unittest.TestCase):
+    def test_comment_text_is_not_concurrent_ddl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rel = "crates/cutover/migrations/0001_note.sql"
+            file = root / rel
+            file.parent.mkdir(parents=True)
+            note = "COMMENT ON TABLE events IS 'Use CREATE INDEX CONCURRENTLY';"
+            file.write_text(note)
+            self.assertEqual(linter.check_large_table_indexes([rel], root), [])
+            file.write_text(note + " CREATE INDEX CONCURRENTLY i ON events (id);")
+            self.assertTrue(linter.check_large_table_indexes([rel], root))
+
+    def test_squawk_missing_line_names_the_finding(self) -> None:
+        result = subprocess.CompletedProcess(["squawk"], 1, stdout='[{"file":"migration.sql"}]', stderr="")
+        with patch.object(subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(linter.LintError, r"Squawk findings\[0\].*line"):
+                linter._run_squawk_batch("squawk", ROOT / ".squawk.toml", ["migration.sql"], ROOT, assume_in_tx=True)
+
+    def test_unverified_local_squawk_is_never_executed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RUNNER_TEMP=tmp, SQUAWK_BIN=""):
+            binary = Path(tmp) / "local"
+            binary.write_text("wrong checksum")
+            with patch.object(shutil, "which", return_value=str(binary)), patch.object(subprocess, "run") as run:
+                run.return_value.returncode = 1
+                with self.assertRaises(linter.LintError):
+                    linter.resolve_squawk()
+                self.assertEqual([call.args[0][0] for call in run.call_args_list], ["curl"])
+                os.environ["SQUAWK_BIN"] = str(binary)
+                with self.assertRaises(linter.LintError):
+                    linter.resolve_squawk()
+
     def test_every_kept_squawk_rule_refuses_its_planted_case_under_five_seconds(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -328,12 +368,17 @@ class PlantedRulesTests(unittest.TestCase):
             )
 
     def test_last_20_good_migrations_pass_all_rules(self):
-        lock = json.loads((ROOT / "migrations.lock").read_text(encoding="utf-8"))
+        raw = (ROOT / "migrations.lock").read_text(encoding="utf-8")
+        lock = intake.expect_object(intake.parse_json(raw), label="migrations.lock")
+        migrations = intake.require_object(lock, "migrations", label="migrations.lock")
 
-        def mig_num(path):
-            return int(re.search(r"/([0-9]{4})_", path).group(1))
+        def mig_num(path: str) -> int:
+            match = re.search(r"/([0-9]{4})_", path)
+            if match is None:
+                raise ValueError(f"migrations.lock has an invalid migration path: {path}")
+            return int(match.group(1))
 
-        last_20 = sorted(lock["migrations"].keys(), key=mig_num)[-20:]
+        last_20 = sorted(intake.field_names(migrations), key=mig_num)[-20:]
         self.assertEqual(len(last_20), 20)
         start = time.monotonic()
         squawk_problems = linter.run_squawk(last_20, ROOT)
@@ -341,8 +386,11 @@ class PlantedRulesTests(unittest.TestCase):
         rollback_problems = []
         for rel in last_20:
             sql = (ROOT / rel).read_text(encoding="utf-8")
-            if rollback_safe.findings(sql):
-                rollback_problems.append((rel, rollback_safe.findings(sql)))
+            # 0511 deliberately renames member_leaderboard_opt_outs only with its
+            # guarded replacement security_barrier view, runtime grants, and ack.
+            found = _rollback_findings_for_migration(rel, sql)
+            if found:
+                rollback_problems.append((rel, found))
         elapsed = time.monotonic() - start
         self.assertLess(elapsed, 5.0, f"last 20 took {elapsed:.2f}s")
         self.assertEqual(squawk_problems, [], f"squawk failures on last 20: {squawk_problems}")
@@ -393,6 +441,226 @@ def view_loop(body, rows="('members', $v$SELECT 2 AS member_id$v$)"):
     )
 
 
+LEGACY_HIDE_VIEW_MIGRATION = "crates/cutover/migrations/0511_leaderboard_hide_sources.sql"
+LEGACY_HIDE_TABLE = "member_leaderboard_opt_outs"
+LEGACY_HIDE_PRIVS = frozenset(("select", "insert", "delete"))
+LEGACY_HIDE_QUERY = (
+    "select guild_id, member_id, opted_out_at from leaderboard_hides "
+    "where source = 'discord' and (select case when current_query() in ("
+    "'SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2)', "
+    "'DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2') "
+    "then true else concat('this release cannot apply every leaderboard hide')::boolean end)"
+)
+_DO_BLOCK_RE = re.compile(r"^DO\s+(?:LANGUAGE\s+\w+\s+)?(\$(?:[A-Za-z_]\w*)?\$.*)\s*$", re.I | re.S)
+_IF_RUNTIME_ROLE_RE = re.compile(
+    r"^BEGIN\s+IF\s+EXISTS\s*\(\s*SELECT\s+FROM\s+pg_roles\s+WHERE\s+rolname\s*=\s*'two_bot_runtime'\s*\)"
+    r"\s+THEN\s+(.*?)\s*END\s+IF\s*;\s*END\s*;?\s*$",
+    re.I | re.S,
+)
+_VIEW_GRANT_RE = re.compile(
+    r"^GRANT\s+(.+?)\s+ON\s+(?:TABLE\s+)?(?:public\.)?member_leaderboard_opt_outs\s+TO\s+two_bot_runtime$",
+    re.I | re.S,
+)
+_VIEW_REVOKE_RE = re.compile(
+    r"^REVOKE\s+(.+?)\s+ON\s+(?:TABLE\s+)?(?:public\.)?member_leaderboard_opt_outs\s+FROM\s+(?:two_bot_runtime|public)$",
+    re.I | re.S,
+)
+
+
+def _has_comment_rollback_ack(sql: str, name: str) -> bool:
+    """True only when a SQL comment (never a literal or quoted text) acknowledges name."""
+    target = name.lower()
+    pos = 0
+    while True:
+        token = rollback_safe.LITERAL_OR_COMMENT_RE.search(sql, pos)
+        if not token:
+            return False
+        pos = token.end()
+        text = token.group()
+        if text == "/*":
+            depth = 1
+            for mark in re.compile(r"/\*|\*/").finditer(sql, pos):
+                depth += 1 if mark.group() == "/*" else -1
+                if depth == 0:
+                    comment = sql[token.start() : mark.end()]
+                    pos = mark.end()
+                    break
+            else:
+                comment = sql[token.start() :]
+                pos = len(sql)
+        elif text.startswith("--"):
+            comment = text
+        else:
+            continue
+        if any(match.group(1).strip('"').lower() == target for match in rollback_safe.ACK.finditer(comment)):
+            return True
+
+
+def _expand_view_privs(raw: str) -> set[str]:
+    privs: set[str] = set()
+    for part in raw.split(","):
+        token = " ".join(part.strip().lower().split())
+        if token in ("all", "all privileges"):
+            privs.update(LEGACY_HIDE_PRIVS)
+        elif token:
+            privs.add(token)
+    return privs
+
+
+def _has_runtime_view_grants(sql: str) -> bool:
+    """Require real GRANT SELECT, INSERT, DELETE (never REVOKE/EXECUTE/function-body) for two_bot_runtime."""
+    granted: set[str] = set()
+    for raw_stmt in linter.split_top_level_statements(linter.strip_sql_comments(sql)):
+        stmt = raw_stmt.strip().rstrip(";").strip()
+        if not stmt:
+            continue
+        inner_stmts = [stmt]
+        do_match = _DO_BLOCK_RE.fullmatch(stmt)
+        if do_match:
+            body = linter.unquote_literal(do_match.group(1).strip())
+            if body is None:
+                continue
+            cleaned_body = linter.strip_sql_comments(body).strip()
+            if_match = _IF_RUNTIME_ROLE_RE.fullmatch(cleaned_body)
+            if not if_match:
+                continue
+            inner_stmts = [s.strip().rstrip(";").strip() for s in linter.split_top_level_statements(if_match.group(1))]
+        for inner in inner_stmts:
+            if not inner:
+                continue
+            grant_m = _VIEW_GRANT_RE.fullmatch(inner)
+            if grant_m:
+                granted.update(_expand_view_privs(grant_m.group(1)))
+                continue
+            revoke_m = _VIEW_REVOKE_RE.fullmatch(inner)
+            if revoke_m:
+                granted.difference_update(_expand_view_privs(revoke_m.group(1)))
+    return LEGACY_HIDE_PRIVS.issubset(granted)
+
+
+class _SchemaSnapshot(Protocol):
+    @property
+    def defs(self) -> Mapping[tuple[str, ...], object]: ...
+
+
+def _has_guarded_hide_view(state: _SchemaSnapshot) -> bool:
+    view = state.defs.get(("view", "public", LEGACY_HIDE_TABLE))
+    if not isinstance(view, linter.ViewSpec):
+        return False
+    if view.kind != "view" or ("security_barrier", "true") not in view.options:
+        return False
+    if view.query_norm != LEGACY_HIDE_QUERY:
+        return False
+    for priv in LEGACY_HIDE_PRIVS:
+        acl = state.defs.get(("acl", f"table public.{LEGACY_HIDE_TABLE}", "two_bot_runtime", priv))
+        if acl in ("grant", "grant with option"):
+            continue
+        if (
+            isinstance(acl, linter.Unproven)
+            and acl.was is None
+            and "IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime')" in acl.reason
+        ):
+            continue
+        return False
+    return True
+
+
+def _has_legacy_leaderboard_hide_view(sql: str) -> bool:
+    """True only when 0511 acknowledges the rename and installs the guarded replacement view with runtime ACLs."""
+    if not _has_comment_rollback_ack(sql, LEGACY_HIDE_TABLE):
+        return False
+    state = linter.SchemaState()
+    state.run_file(sql)
+    return _has_guarded_hide_view(state) and _has_runtime_view_grants(sql)
+
+
+def _rollback_findings_for_migration(rel: str, sql: str):
+    """Filter 0511's intentional rename only when the guarded replacement view and grants are intact."""
+    allow_rename = rel == LEGACY_HIDE_VIEW_MIGRATION and _has_legacy_leaderboard_hide_view(sql)
+    return [
+        item
+        for item in rollback_safe.findings(sql)
+        if not (allow_rename and item == ("drop", LEGACY_HIDE_TABLE))
+    ]
+
+
+class LegacyLeaderboardHideViewGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.real_0511 = (ROOT / LEGACY_HIDE_VIEW_MIGRATION).read_text(encoding="utf-8")
+
+    def test_real_0511_passes(self):
+        self.assertEqual(_rollback_findings_for_migration(LEGACY_HIDE_VIEW_MIGRATION, self.real_0511), [])
+
+    def test_bare_rename_and_spoofs_are_refused(self):
+        bare = (
+            "-- rollback-safe-drop: member_leaderboard_opt_outs\n"
+            "ALTER TABLE member_leaderboard_opt_outs RENAME TO leaderboard_hides;\n"
+        )
+        view_sql = f"CREATE VIEW member_leaderboard_opt_outs WITH (security_barrier = true) AS {LEGACY_HIDE_QUERY};\n"
+        grant_sql = (
+            "DO $$\nBEGIN\n"
+            "  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime') THEN\n"
+            "    GRANT SELECT, INSERT, DELETE ON member_leaderboard_opt_outs TO two_bot_runtime;\n"
+            "  END IF;\nEND\n$$;\n"
+        )
+        refused = {
+            "bare rename": bare,
+            "missing ack": self.real_0511.replace("-- rollback-safe-drop: member_leaderboard_opt_outs", ""),
+            "quoted ack": (
+                "SELECT '-- rollback-safe-drop: member_leaderboard_opt_outs';\n"
+                "ALTER TABLE member_leaderboard_opt_outs RENAME TO leaderboard_hides;\n"
+                + view_sql
+                + grant_sql
+            ),
+            "missing security_barrier": self.real_0511.replace("WITH (security_barrier = true) ", ""),
+            "missing current_query guard": self.real_0511.replace("current_query()", "'x'"),
+            "missing source discord": self.real_0511.replace("source = 'discord'", "true"),
+            "legacy read allowed": self.real_0511.replace(
+                "concat('this release cannot apply every leaderboard hide')::boolean", "true::boolean"
+            ),
+            "extra allowed query": self.real_0511.replace("current_query() IN (", "current_query() IN ('SELECT 1', "),
+            "missing grants": bare + view_sql,
+            "revoke in do block": bare
+            + view_sql
+            + grant_sql.replace("GRANT SELECT, INSERT, DELETE", "REVOKE SELECT, INSERT, DELETE").replace(
+                " TO ", " FROM "
+            ),
+            "execute string grant": bare
+            + view_sql
+            + (
+                "DO $$\nBEGIN\n"
+                "  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime') THEN\n"
+                "    EXECUTE 'GRANT SELECT, INSERT, DELETE ON member_leaderboard_opt_outs TO two_bot_runtime';\n"
+                "  END IF;\nEND\n$$;\n"
+            ),
+            "grant then revoke": self.real_0511
+            + "\nREVOKE DELETE ON member_leaderboard_opt_outs FROM two_bot_runtime;\n",
+            "view in line comment": bare + "\n".join(f"-- {line}" for line in view_sql.splitlines()) + "\n" + grant_sql,
+            "view in block comment": bare + f"/* {view_sql} */\n" + grant_sql,
+            "view in string literal": bare + f"SELECT '{view_sql.replace(chr(39), chr(39)*2)}';\n" + grant_sql,
+            "view after apostrophe in literal": bare
+            + f"SELECT 'it''s {view_sql.replace(chr(39), chr(39)*2)}';\n"
+            + grant_sql,
+            "view in function body": bare
+            + f"CREATE FUNCTION spoof() RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE $q${view_sql}$q$; END; $$;\n"
+            + grant_sql,
+            "view in conditional do block": bare
+            + f"DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime') THEN {view_sql} END IF; END $$;\n"
+            + grant_sql,
+            "view dropped after create": self.real_0511 + "\nDROP VIEW member_leaderboard_opt_outs;\n",
+            "extra unrelated drop": self.real_0511 + "\nDROP TABLE members;\n",
+        }
+        for label, sql in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(_rollback_findings_for_migration(LEGACY_HIDE_VIEW_MIGRATION, sql), [])
+
+    def test_wrong_filename_is_refused(self):
+        self.assertNotEqual(
+            _rollback_findings_for_migration("crates/cutover/migrations/0512_other.sql", self.real_0511),
+            [],
+        )
+
+
 class UnappliedDefinitionTests(unittest.TestCase):
     """Each verdict here was checked against PostgreSQL 18: migrated database versus the edited file."""
 
@@ -406,6 +674,13 @@ class UnappliedDefinitionTests(unittest.TestCase):
         for sql in accepted:
             with self.subTest(accepted=sql):
                 self.assertEqual(self.gaps(before, after, sql), [])
+
+    def test_view_comments_follow_removal_and_retirement(self):
+        view = "CREATE VIEW web_v1.upcoming AS SELECT 1 AS id;"
+        before = view + "COMMENT ON VIEW web_v1.upcoming IS 'Current';"
+        self.check(before, view, refused=["SELECT 1;", "COMMENT ON VIEW web_v1.upcoming IS 'NULL';"],
+                   accepted=["COMMENT ON VIEW web_v1.upcoming IS NULL;"])
+        self.check(before, "", refused=["DROP VIEW web_v1.other;"], accepted=["DROP VIEW web_v1.upcoming;"])
 
     def test_a_replacement_that_may_not_run_is_refused(self):
         self.check(
@@ -665,11 +940,11 @@ class StagedCommitTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def _add_migration(self, rel, sql, *, stage=True):
+    def _add_migration(self, rel: str, sql: str, *, stage: bool = True) -> None:
         (self.root / rel).write_text(sql, encoding="utf-8")
         self.lock_entries[rel] = {
             "sha256": sha256(sql.encode()),
-            "justification": "Test migration.",
+            "justification": f"Test migration {rel}.",
         }
         self._write_lock()
         if stage:
@@ -680,7 +955,7 @@ class StagedCommitTests(unittest.TestCase):
         res = run("git", "commit", "-m", msg, cwd=self.root, check=False)
         return res, time.monotonic() - start
 
-    def _ci_check(self, base_ref):
+    def _ci_check(self, base_ref: str):
         return run(
             sys.executable,
             "scripts/check-migrations.py",
@@ -984,7 +1259,7 @@ class StagedCommitTests(unittest.TestCase):
             (self.root / rel).write_text(text.replace(old, new), encoding="utf-8")
             run("git", "add", rel, cwd=self.root)
 
-    def _assert_refused(self, expected):
+    def _assert_refused(self, expected: str) -> None:
         res, _ = self._commit("refused")
         self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn(expected, res.stderr)
@@ -1021,23 +1296,31 @@ class StagedCommitTests(unittest.TestCase):
     def test_a_drop_after_a_string_with_a_comment_marker_is_refused_at_commit_and_in_ci(self):
         rel = "crates/cutover/migrations/0002_drop.sql"
         drop = "ALTER TABLE members DROP COLUMN live_col;"
-        for sql in (f"SELECT '--'; {drop}\n", f"SELECT '/*'; {drop} SELECT '*/';\n"):
+        for sql in (
+            f"SELECT '--'; {drop}\n",
+            f"SELECT '/*'; {drop} SELECT '*/';\n",
+            f"SELECT $é$--$é$; {drop}\n",
+            f"SELECT E'hello'\n'it\\'s --'; {drop}\n",
+            "ALTER TABLE members ADD COLUMN delimiter text DEFAULT E'\\x3b', DROP COLUMN live_col;\n",
+            "ALTER TABLE members ADD COLUMN delimiter text DEFAULT E'\\073', DROP COLUMN live_col;\n",
+        ):
             self._add_migration(rel, sql)
             self._assert_refused("[production-read-incompatible] drops, renames or tightens 'live_col'")
         self._add_migration(rel, f"-- rollback-safe-drop: live_col\nSELECT '--'; {drop}\n")
         self._assert_accepted()
 
-    def test_a_clause_after_a_default_with_a_semicolon_is_refused_at_commit_and_in_ci(self):
+    def test_every_clause_after_a_separator_in_a_value_is_refused_at_commit_and_in_ci(self):
         rel = "crates/cutover/migrations/0002_drop.sql"
         dropped = "[production-read-incompatible] drops, renames or tightens 'live_col'"
-        for sql, problem in (
-            ("ALTER TABLE members ADD COLUMN sep text DEFAULT ';', DROP COLUMN live_col;\n", dropped),
-            ("ALTER TABLE members ALTER COLUMN sep SET DEFAULT ';', DROP COLUMN live_col;\n", dropped),
-            ("ALTER TABLE members ADD COLUMN sep text DEFAULT ';', ADD COLUMN n text NOT NULL;\n",
+        for clauses, problem in (
+            ("ADD COLUMN sep text DEFAULT ';', DROP COLUMN live_col", dropped),
+            ("ALTER COLUMN sep SET DEFAULT ';', DROP COLUMN live_col", dropped),
+            ("ADD COLUMN sep text DEFAULT ';', ADD COLUMN n text NOT NULL",
              "[production-read-incompatible] new NOT NULL column 'n' has no DEFAULT"),
+            ("ALTER COLUMN sep SET DEFAULT '(', DROP COLUMN unused_col, DROP COLUMN live_col", dropped),
         ):
-            with self.subTest(sql=sql):
-                self._add_migration(rel, sql)
+            with self.subTest(clauses=clauses):
+                self._add_migration(rel, f"ALTER TABLE members {clauses};\n")
                 self._assert_refused(problem)
 
     def test_a_drop_in_concatenated_execute_text_is_refused_at_commit_and_in_ci(self):
@@ -1047,6 +1330,7 @@ class StagedCommitTests(unittest.TestCase):
             "$q$ALTER TABLE members$q$ || ' DROP COLUMN live_col'",
             "'ALTER TABLE members' || ' DROP COLUMN live_col'",
             "'ALTER TABLE members ADD COLUMN z int DEFAULT ' || n + 1 || ', DROP COLUMN live_col'",
+            "'ALTER TABLE members ADD COLUMN z text DEFAULT ' || quote_literal(';') || ', DROP COLUMN live_col'",
             "'ALTER TABLE members ADD COLUMN z text DEFAULT ' || now() - interval '1 day' || ', DROP COLUMN live_col'",
         ):
             with self.subTest(text=text):

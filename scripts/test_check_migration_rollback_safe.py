@@ -18,7 +18,7 @@ def run(*args, cwd):
 
 
 class Findings(unittest.TestCase):
-    def kinds(self, sql):
+    def kinds(self, sql: str) -> list[tuple[str, str]]:
         return check.findings(sql)
 
     def test_drop_rename_and_not_null(self):
@@ -54,6 +54,13 @@ class Findings(unittest.TestCase):
             f"SELECT E'\\'--'; {drop}",
             f"SELECT $$--$$; {drop}",
             f"SELECT $q$/*$q$; {drop} SELECT '*/';",
+            f"SELECT $é$--$é$; {drop}",
+            f"SELECT $a€$/*$a€$; {drop}",
+            f"SELECT E'hello'\n'it\\'s --'; {drop}",
+            f"SELECT E'hello' -- it's\n  -- one more\n'it\\'s --'; {drop}",
+            f"DO $$ BEGIN PERFORM E'hello'\n'it\\'s --'; {drop} END $$;",
+            f"DO $$ BEGIN EXECUTE E'SELECT 1; '\n'{drop}'; END $$;",
+            f"-- note\r{drop}",
             f'SELECT 1 AS "--"; {drop}',
             f"-- /*\n{drop}\n-- */",
             f"DO $$ BEGIN PERFORM '--'; {drop} END $$;",
@@ -63,6 +70,95 @@ class Findings(unittest.TestCase):
         ):
             with self.subTest(sql=sql):
                 self.assertEqual(self.kinds(sql), [("drop", "a")])
+
+    def test_comments_in_joined_execute_text(self):
+        for expression in (
+            "'ALTER TABLE t DROP /* ' || 'old' || ' */ COLUMN a'",
+            "'ALTER TABLE t DROP /* old'\n' */ COLUMN a'",
+            "'ALTER TABLE t ' || 'DROP COLUMN a'",
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {expression}; END $$;"), [("drop", "a")])
+        dynamic_comment = "'ALTER TABLE t DROP /* ' || current_user || ' */ COLUMN a'"
+        found = self.kinds(f"DO $$ BEGIN EXECUTE {dynamic_comment}; END $$;")
+        self.assertIn(("drop", "a"), found)
+        self.assertTrue(any(kind == "unreadable" for kind, _ in found), found)
+        for expression in (
+            "'SELECT 1 -- ' || 'ALTER TABLE t DROP COLUMN a'",
+            "'/* ' || 'ALTER TABLE t DROP COLUMN a' || ' */ SELECT 1'",
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {expression}; END $$;"), [])
+
+    def test_escapes_in_embedded_sql_are_decoded(self):
+        drop = "ALTER TABLE t DROP COLUMN a"
+        for body in (
+            f"{drop}\\x20CASCADE",
+            f"{drop}\\040CASCADE",
+            f"{drop}\\u0020CASCADE",
+            f"{drop}\\U00000020CASCADE",
+            f"SELECT \\x27--\\x27; {drop}",
+            f"SELECT ''--''; {drop}",
+            f"SELECT 1 AS \\xg; {drop}",
+        ):
+            with self.subTest(body=body):
+                sql = f"CREATE FUNCTION f() RETURNS void LANGUAGE SQL AS E'{body}';"
+                self.assertEqual(self.kinds(sql), [("drop", "a")])
+
+    def test_a_semicolon_in_double_quotes_does_not_end_a_statement(self):
+        for default in ("'\"/*;*/\"'", "'\"--;\"\n'"):
+            with self.subTest(default=default):
+                sql = f"ALTER TABLE t ADD COLUMN x text DEFAULT {default}, DROP COLUMN a;"
+                self.assertEqual(self.kinds(sql), [("drop", "a")])
+        self.assertEqual(
+            self.kinds("DO $$ BEGIN ALTER TABLE t DROP a; ALTER TABLE t DROP b; END $$;"),
+            [("drop", "a"), ("drop", "b")],
+        )
+
+    def test_separators_in_string_values_do_not_hide_a_drop(self):
+        for value in (
+            r"E'\x3b'", r"E'\073'", r"E'\u003b'", r"E'\U0000003b'", r"E'\x28'", r"E'\x29'", r"E'\x2c'", r"E'\x22'",
+            "';'", "'('", "$$;$$",
+        ):
+            alter = f"ALTER TABLE t ADD COLUMN x text DEFAULT {value}, DROP COLUMN a;"
+            with self.subTest(value=value):
+                self.assertEqual(self.kinds(alter), [("drop", "a")])
+                self.assertEqual(self.kinds(f"DO $d$ BEGIN {alter} END $d$;"), [("drop", "a")])
+                execute = "EXECUTE '" + alter.replace("'", "''") + "';"
+                self.assertEqual(self.kinds(f"DO $d$ BEGIN {execute} END $d$;"), [("drop", "a")])
+        for value in (r"E'\x3b'", r"E'\x28'", r"E'add\x3b drop'", r"E'\x3bALTER TABLE'"):
+            joined = f"'ALTER TABLE t ADD COLUMN x text DEFAULT ' || quote_literal({value}) || ', DROP COLUMN a'"
+            with self.subTest(joined=joined):
+                self.assertEqual(self.kinds(f"DO $d$ BEGIN EXECUTE {joined}; END $d$;"), [("drop", "a")])
+        two = r"DO $d$ BEGIN EXECUTE E'ALTER TABLE t DROP a\x3b ALTER TABLE t DROP b'; END $d$;"
+        self.assertEqual(self.kinds(two), [("drop", "a"), ("drop", "b")])
+
+    def test_every_clause_after_a_separator_in_a_value_is_reported(self):
+        for clauses, expected in (
+            ("ADD COLUMN s text DEFAULT ';', DROP COLUMN a", [("drop", "a")]),
+            ("ALTER COLUMN s SET DEFAULT ';', DROP COLUMN a", [("drop", "a")]),
+            ("ADD COLUMN s text DEFAULT ';', ADD COLUMN n text NOT NULL", [("not-null", "n")]),
+            ("ALTER COLUMN s SET DEFAULT '(', DROP COLUMN a, DROP COLUMN b", [("drop", "a"), ("drop", "b")]),
+            ("ALTER COLUMN s SET DEFAULT ')', DROP COLUMN a, DROP COLUMN b", [("drop", "a"), ("drop", "b")]),
+        ):
+            alter = f"ALTER TABLE t {clauses};"
+            execute = "EXECUTE '" + alter.replace("'", "''") + "';"
+            for sql in (alter, f"DO $d$ BEGIN {alter} END $d$;", f"DO $d$ BEGIN {execute} END $d$;"):
+                with self.subTest(sql=sql):
+                    self.assertEqual(self.kinds(sql), expected)
+
+    def test_enum_labels_are_compared_as_written(self):
+        for literal, label in (
+            ("'$$active$$'", "$$active$$"),
+            ("'a--b'", "a--b"),
+            ("'a/*x*/b'", "a/*x*/b"),
+            ("E'act\\x69ve'", "active"),
+            ("$$active$$", "active"),
+        ):
+            rename = f"ALTER TYPE k RENAME VALUE {literal} TO 'z';"
+            with self.subTest(literal=literal):
+                self.assertEqual(self.kinds(rename), [("drop", label)])
+                self.assertEqual(self.kinds(f"DO $d$ BEGIN {rename} END $d$;"), [("drop", label)])
 
     def test_real_comments_stay_ignored(self):
         drop = "ALTER TABLE t DROP COLUMN a;"
@@ -77,39 +173,6 @@ class Findings(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertEqual(self.kinds(sql), [])
 
-    def test_separators_inside_a_value_do_not_hide_a_later_clause(self):
-        for sql, expected in (
-            ("ALTER TABLE t ADD COLUMN s text DEFAULT ';', DROP COLUMN a;", [("drop", "a")]),
-            ("ALTER TABLE t ALTER COLUMN s SET DEFAULT ';', DROP COLUMN a;", [("drop", "a")]),
-            ("ALTER TABLE t ADD COLUMN s text DEFAULT ';', ADD COLUMN n text NOT NULL;", [("not-null", "n")]),
-            ("ALTER TABLE t ALTER COLUMN s SET DEFAULT '(', DROP COLUMN a, DROP COLUMN b;",
-             [("drop", "a"), ("drop", "b")]),
-            ("ALTER TABLE t ALTER COLUMN s SET DEFAULT ')', DROP COLUMN a, DROP COLUMN b;",
-             [("drop", "a"), ("drop", "b")]),
-            ("alter\n  table t ADD COLUMN s text DEFAULT 'it''s;', DROP COLUMN a;", [("drop", "a")]),
-            ("ALTER TABLE t ADD COLUMN s text DEFAULT E'\\';', DROP COLUMN a;", [("drop", "a")]),
-            ("ALTER TABLE t ADD COLUMN s text DEFAULT $q$;($q$, DROP COLUMN a, DROP COLUMN b;",
-             [("drop", "a"), ("drop", "b")]),
-            ("ALTER TABLE t ADD CHECK (s <> ';'), DROP COLUMN a;", [("drop", "a")]),
-            ('ALTER TABLE "T" ADD COLUMN s text DEFAULT \';\', DROP COLUMN "A";', [("drop", "a")]),
-            ("DO $$ BEGIN ALTER TABLE t ADD COLUMN s text DEFAULT ';', DROP COLUMN a; END $$;", [("drop", "a")]),
-            ("DO $$ BEGIN EXECUTE 'ALTER TABLE t ADD COLUMN s text DEFAULT '';'', DROP COLUMN a'; END $$;",
-             [("drop", "a")]),
-        ):
-            with self.subTest(sql=sql):
-                self.assertEqual(self.kinds(sql), expected)
-
-    def test_a_semicolon_inside_a_do_body_or_execute_text_separates_statements(self):
-        for sql in (
-            "DO $$ BEGIN ALTER TABLE t ADD COLUMN s text DEFAULT ';'; ALTER TABLE t DROP COLUMN a; END $$;",
-            "DO $$ BEGIN PERFORM 1; ALTER TABLE t DROP COLUMN a; DROP INDEX i; END $$;",
-            "DO $$ BEGIN EXECUTE 'SELECT 1; ALTER TABLE t DROP COLUMN a; DROP INDEX i'; END $$;",
-            "DO $$ BEGIN EXECUTE 'ALTER TABLE t ' || 'DROP COLUMN a;'; END $$;",
-            "ALTER TABLE t ADD COLUMN s text DEFAULT ';'; DO $$ BEGIN ALTER TABLE t DROP COLUMN a; END $$;",
-        ):
-            with self.subTest(sql=sql):
-                self.assertEqual(self.kinds(sql), [("drop", "a")])
-
     def test_a_drop_in_concatenated_execute_text_is_found(self):
         for text in (
             "'UPDATE t SET a = ''' || 'x' || '/*''; ALTER TABLE t DROP COLUMN a'",
@@ -118,6 +181,8 @@ class Findings(unittest.TestCase):
             "('ALTER TABLE t'::text || E'\\nDROP COLUMN a')",
             "'ALTER TABLE t' /* one */ || -- two\n ' DROP COLUMN a'",
             "'ALTER TABLE ' || quote_ident(t) || ' DROP COLUMN a'",
+            "'ALTER TABLE t ADD COLUMN s text DEFAULT ' || quote_literal(';') || ', DROP COLUMN a'",
+            "'ALTER TABLE t ADD COLUMN s text DEFAULT ' || quote_nullable(';(') || ', DROP COLUMN a'",
             "'ALTER TABLE ' || quote_ident(s) || '.t DROP COLUMN a' USING 1",
             "'ALTER TABLE t ADD COLUMN s text DEFAULT ' || quote_literal(';(') || ', DROP COLUMN a'",
             "'ALTER TABLE t' || CASE WHEN x THEN ' ' ELSE '' END || ' DROP COLUMN a'",
@@ -202,6 +267,7 @@ class Findings(unittest.TestCase):
             ("'ALTER TABLE t DROP COL' || 'UMN a'", "a"),
             ("'ALTER TABLE t DROP COLUMN '\n    || 'a'", "a"),
             ("'/* note ' || x || 'SELECT 1; ALTER TABLE t DROP COLUMN a'", "a"),
+            ("'/* note ' || x || 'SELECT 1; ALTER TABLE t DROP COLUMN a; /* done */'", "a"),
             ("'UPDATE t SET b = ''' || x || '; ALTER TABLE t DROP COLUMN a'", "a"),
         ):
             with self.subTest(text=text):
@@ -468,7 +534,7 @@ class Repo(unittest.TestCase):
         run("git", "commit", "-qm", "base", cwd=self.dir)
         self.base = run("git", "rev-parse", "HEAD", cwd=self.dir)
 
-    def check(self, sql):
+    def check(self, sql: str) -> int:
         (Path(self.dir) / MIGRATIONS / "0002_change.sql").write_text(sql)
         run("git", "add", "-A", cwd=self.dir)
         run("git", "commit", "-qm", "change", cwd=self.dir)
@@ -479,6 +545,27 @@ class Repo(unittest.TestCase):
         finally:
             os.chdir(cwd)
 
+    def test_a_renamed_and_edited_migration_is_checked(self):
+        pending = "CREATE TABLE later (a TEXT, b TEXT, c TEXT, d TEXT);\nCREATE INDEX later_a ON later (a);\n"
+        self.assertEqual(self.check(pending), 0)
+        self.base = run("git", "rev-parse", "HEAD", cwd=self.dir)
+        folder = Path(self.dir) / MIGRATIONS
+        (folder / "0002_change.sql").rename(folder / "0003_change.sql")
+        (folder / "0003_change.sql").write_text(pending + "ALTER TABLE things DROP COLUMN live_col;\n")
+        run("git", "add", "-A", cwd=self.dir)
+        run("git", "commit", "-qm", "rename", cwd=self.dir)
+        self.assertRegex(run("git", "diff", "--name-status", self.base, "HEAD", cwd=self.dir), r"^R\d")
+        cwd = os.getcwd()
+        os.chdir(self.dir)
+        try:
+            self.assertEqual(check.main(["--base", self.base]), 1)
+        finally:
+            os.chdir(cwd)
+
+    def test_a_search_that_git_could_not_do_is_not_an_unused_name(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            check.used_in_base("0" * 39 + "1", "live_col", cwd=self.dir, source_paths=["crates"])
+
     def test_dropping_a_name_the_live_release_uses_fails(self):
         self.assertEqual(self.check("ALTER TABLE things DROP COLUMN live_col;\n"), 1)
 
@@ -488,10 +575,19 @@ class Repo(unittest.TestCase):
         self.assertEqual(self.check(f"SELECT '/*'; {drop} SELECT '*/';\n"), 1)
         self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\nSELECT '--'; {drop}\n"), 0)
 
-    def test_a_live_drop_after_a_default_with_a_semicolon_fails(self):
-        sql = "ALTER TABLE things ADD COLUMN sep text DEFAULT ';', DROP COLUMN live_col;\n"
-        self.assertEqual(self.check(sql), 1)
-        self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\n{sql}"), 0)
+    def test_renaming_an_enum_label_the_live_release_uses_fails(self):
+        labels = ("$$active$$", "a--b", "a/*x*/b")
+        source = Path(self.dir) / "crates/bot/src/lib.rs"
+        for label in labels:
+            source.write_text(f"fn q() {{ let _ = \"SELECT '{label}'\"; }}\n")
+            run("git", "add", "-A", cwd=self.dir)
+            run("git", "commit", "-qm", "use label", cwd=self.dir)
+            self.base = run("git", "rev-parse", "HEAD", cwd=self.dir)
+            for renamed in labels:
+                with self.subTest(live=label, renamed=renamed):
+                    sql = f"ALTER TYPE k RENAME VALUE '{renamed}' TO 'z';\n"
+                    self.assertEqual(self.check(sql), int(renamed == label))
+                run("git", "reset", "-q", "--hard", self.base, cwd=self.dir)
 
     def test_a_live_drop_in_concatenated_execute_text_fails(self):
         for text in (

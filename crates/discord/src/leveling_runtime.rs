@@ -5,9 +5,13 @@
 //! tasks or std mutex held over an await. The single-shard runner thus preserves
 //! member order (including READY/RESUMED barriers) with bounded backpressure.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use sqlx::PgPool;
+use tokio::time::{sleep, timeout_at, Instant};
 use twilight_model::{
     application::interaction::{
         application_command::CommandOptionValue, Interaction, InteractionData,
@@ -22,7 +26,8 @@ use two_bot_core::{
     },
     leveling::{
         leaderboard_reply_for_season, level_for_xp, plan_reward_roles, rank_text, season_id_for_ms,
-        sparks_leaderboard_reply, RewardPlanError, XpAward, LEADERBOARD_DEFAULT_LIMIT,
+        sparks_leaderboard_reply, RewardPlanError, XpAward, AWARD_COOLDOWN_SECONDS,
+        LEADERBOARD_DEFAULT_LIMIT, MESSAGE_SHORT_MIN_LEN,
     },
     leveling_store::{self, LevelingStoreError},
     ClassifierConfig, ClassifyInput, FactsSink, FunnelHandlers, FunnelStore, HandlerId,
@@ -33,8 +38,8 @@ use two_bot_core::{
 use two_bot_core::automod_runtime::FunnelDisposition;
 
 use crate::{
-    pipeline::MessageEligibility, ActionExecutor, DiscordError, InviteSource, NoInvites, Pipeline,
-    PipelineSnapshots, SettingsChannelClassifier,
+    pipeline::MessageEligibility, website_hides::WebsiteHides, ActionExecutor, DiscordError,
+    InviteSource, NoInvites, Pipeline, PipelineSnapshots, SettingsChannelClassifier,
 };
 
 /// Stable reason codes for poisoned deferred capture buffers. These literals
@@ -125,6 +130,17 @@ pub enum RoleApplicationError {
         applied: Vec<String>,
         skipped: Vec<String>,
     },
+}
+
+impl RoleApplicationError {
+    /// Another call had the send lane, so this one never reached Discord.
+    fn lane_was_busy(&self) -> bool {
+        match self {
+            Self::Discord(error) => error.is_admission_blocked(),
+            Self::Refused { reason, .. } => reason == "admission_blocked",
+            Self::Store(_) | Self::Plan(_) => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -753,6 +769,13 @@ impl FactsSink for DeferredCommunityFacts {
     }
 }
 
+/// All tries of [`LevelingRuntime::apply_replayed_level_roles`] together. The
+/// gateway stops the bot when one event takes 5 seconds.
+const REPLAYED_ROLES_MAX: Duration = Duration::from_secs(4);
+/// How long it tries again while another call has the send lane.
+const REPLAYED_LANE_WAIT: Duration = Duration::from_secs(2);
+const REPLAYED_LANE_RETRY: Duration = Duration::from_millis(100);
+
 /// Sanitized completion for an acknowledged `/rank` store failure: bounded,
 /// actionable, leaking no store detail. Mirrors the repo's "; try again."
 /// recovery convention; the store error still propagates for the caller's log.
@@ -760,11 +783,15 @@ const RANK_UNAVAILABLE_REPLY: &str = "Rank is unavailable right now; try again."
 /// Sanitized completion for an acknowledged `/leaderboard` store failure:
 /// same shape as [`RANK_UNAVAILABLE_REPLY`].
 const LEADERBOARD_UNAVAILABLE_REPLY: &str = "Leaderboard is unavailable right now; try again.";
+/// Both commands while ranks are paused: the website's list is not confirmed
+/// current, or staff have not confirmed support hides. Retrying does not help.
+const VISIBILITY_UNKNOWN_REPLY: &str = "Ranks are currently unavailable.";
 
 /// Validated store read awaiting its acknowledgement: built from the
 /// interaction alone (no store touch) so the defer can precede the read.
 enum PendingRead {
     Rank {
+        viewer_id: String,
         member_id: String,
         display_name: String,
     },
@@ -774,13 +801,21 @@ enum PendingRead {
     },
 }
 
+const COOLDOWN_MS: i64 = AWARD_COOLDOWN_SECONDS as i64 * 1000;
+/// How long [`LevelingRuntime`] remembers when a cooldown began.
+const COOLDOWN_START_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// Award/reply slice of the shared command runtime; no private router or client.
 #[derive(Clone)]
 pub struct LevelingRuntime {
     pool: PgPool,
     executor: Arc<ActionExecutor>,
+    /// When the message cooldown of each recent author began. The store ignores
+    /// their messages for the next minute, so those need no transaction.
+    cooldown_starts: Arc<Mutex<std::collections::HashMap<Snowflake, i64>>>,
     configured_guild: u64,
     onboarding: two_bot_core::OnboardingGates,
+    website: Option<WebsiteHides>,
 }
 
 impl LevelingRuntime {
@@ -793,9 +828,19 @@ impl LevelingRuntime {
         Self {
             pool,
             executor,
+            cooldown_starts: Arc::default(),
             configured_guild,
             onboarding,
+            website: None,
         }
+    }
+
+    /// The website that must confirm its hides before each board read. Without
+    /// one, `/rank` and `/leaderboard` answer unavailable.
+    #[must_use]
+    pub fn with_website(mut self, website: Option<WebsiteHides>) -> Self {
+        self.website = website;
+        self
     }
 
     async fn award(&self, request: AwardRequest) -> Result<Option<XpAward>, LevelingRuntimeError> {
@@ -818,7 +863,15 @@ impl LevelingRuntime {
                 .await?
             }
             None => {
-                leveling_store::award_message(
+                let at_ms = two_bot_core::parse_iso_millis(&request.at)
+                    .ok_or_else(|| LevelingStoreError::InvalidTimestamp(request.at.clone()))?;
+                let known = self.cooldown_start(request.member_id);
+                // Not in its first second, where this can be the message that began
+                // the cooldown and came back.
+                if known.is_some_and(|start| (1000..COOLDOWN_MS).contains(&(at_ms - start))) {
+                    return Ok(None);
+                }
+                let award = leveling_store::award_message(
                     &self.pool,
                     &guild,
                     &member,
@@ -827,21 +880,79 @@ impl LevelingRuntime {
                     request.content_length,
                     request.has_embed_or_attachment,
                 )
-                .await?
+                .await?;
+                let short = request
+                    .content_length
+                    .is_some_and(|length| length < MESSAGE_SHORT_MIN_LEN);
+                if award.awarded > 0 {
+                    self.remember_cooldown(request.member_id, at_ms);
+                } else if short || known.is_none() {
+                    // The award is done, so a failed read only leaves this unknown.
+                    let start =
+                        leveling_store::message_cooldown_start(&self.pool, &guild, &member).await;
+                    if let Ok(start) = start {
+                        // No cooldown is the same as one that has just ended.
+                        let start = start.unwrap_or(at_ms - COOLDOWN_MS);
+                        self.remember_cooldown(request.member_id, start);
+                    }
+                }
+                award
             }
         };
         if result.leveled_up
             && !self.onboarding.dry_run
             && two_bot_core::onboarding::level_role_writes_allowed(self.onboarding.mode)
         {
-            self.apply_level_roles(&request, &guild, result.level)
-                .await
-                .map_err(|cause| LevelingRuntimeError::RoleApplication {
-                    cause,
-                    awards: vec![result],
-                })?;
+            // No new XP: the message came back after its level-up was saved.
+            let applied = if result.awarded == 0 {
+                self.apply_replayed_level_roles(&request, &guild, result.level)
+                    .await
+            } else {
+                self.apply_level_roles(&request, &guild, result.level, None)
+                    .await
+            };
+            applied.map_err(|cause| LevelingRuntimeError::RoleApplication {
+                cause,
+                awards: vec![result],
+            })?;
         }
         Ok(Some(result))
+    }
+
+    /// The roles of a level-up that was saved before the bot stopped. Its
+    /// message came back, and an error here stops the bot and brings it back
+    /// once more. So only a failure that ends by itself is an error: the
+    /// database, or a send lane that another call keeps busy. Anything else,
+    /// such as a role that Discord refuses, is logged and waits for the next
+    /// level.
+    async fn apply_replayed_level_roles(
+        &self,
+        request: &AwardRequest,
+        guild: &str,
+        level: u64,
+    ) -> Result<(), RoleApplicationError> {
+        let started = Instant::now();
+        let deadline = started + REPLAYED_ROLES_MAX;
+        while let Err(cause) = self
+            .apply_level_roles(request, guild, level, Some(deadline))
+            .await
+        {
+            let busy = cause.lane_was_busy();
+            if busy && started.elapsed() < REPLAYED_LANE_WAIT {
+                sleep(REPLAYED_LANE_RETRY).await;
+                continue;
+            }
+            if busy || matches!(cause, RoleApplicationError::Store(_)) {
+                return Err(cause);
+            }
+            tracing::warn!(
+                error = %cause,
+                level,
+                "level role not given after a restart; it waits for the next level"
+            );
+            break;
+        }
+        Ok(())
     }
 
     /// Plan and apply the level-up roles after the award committed.
@@ -850,19 +961,40 @@ impl LevelingRuntime {
         request: &AwardRequest,
         guild: &str,
         level: u64,
+        replay_deadline: Option<Instant>,
     ) -> Result<(), RoleApplicationError> {
-        let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
-        if rewards.is_empty() {
+        let read = async {
+            let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
+            if rewards.is_empty() {
+                return Ok::<_, RoleApplicationError>(None);
+            }
+            let held = self
+                .executor
+                .member_role_ids(request.guild_id, request.member_id)
+                .await?;
+            Ok(Some(plan_reward_roles(
+                level, &rewards, &held, true, false,
+            )?))
+        };
+        // A PUT must time out inside the transport so it can settle its permit.
+        let plan = match replay_deadline {
+            Some(at) => timeout_at(at, read)
+                .await
+                .map_err(|_| DiscordError::Timeout)??,
+            None => read.await?,
+        };
+        let Some(plan) = plan else {
             return Ok(());
-        }
-        let held = self
-            .executor
-            .member_role_ids(request.guild_id, request.member_id)
-            .await?;
-        let plan = plan_reward_roles(level, &rewards, &held, true, false)?;
+        };
         let (applied, failed, skipped) = self
             .executor
-            .execute_reward_roles(request.guild_id, request.member_id, &plan, None)
+            .execute_reward_roles_until(
+                request.guild_id,
+                request.member_id,
+                &plan,
+                None,
+                replay_deadline,
+            )
             .await?;
         match failed {
             None => Ok(()),
@@ -873,6 +1005,97 @@ impl LevelingRuntime {
                 skipped,
             }),
         }
+    }
+
+    fn cooldown_start(&self, member: Snowflake) -> Option<i64> {
+        self.cooldown_starts.lock().ok()?.get(&member).copied()
+    }
+
+    fn remember_cooldown(&self, member: Snowflake, start: i64) {
+        if let Ok(mut starts) = self.cooldown_starts.lock() {
+            starts.retain(|_, other| start - *other < COOLDOWN_START_KEPT_MS);
+            starts.insert(member, start);
+        }
+    }
+
+    /// Maximum retries when leaderboard hide state changes while confirming
+    /// consistency between the bot snapshot and the website's live list.
+    const MAX_VISIBILITY_CONSISTENCY_ATTEMPTS: usize = 3;
+
+    async fn read_consistent_board(
+        &self,
+        guild: &str,
+        read: &PendingRead,
+        at_ms: i64,
+        seeding_visible: bool,
+    ) -> Result<String, LevelingStoreError> {
+        if matches!(read, PendingRead::Leaderboard { sparks: true, .. }) && !seeding_visible {
+            return Ok("The Rooms Sparked board is unavailable.".to_owned());
+        }
+        let Some(website) = &self.website else {
+            return Err(LevelingStoreError::VisibilityUnknown);
+        };
+        for _ in 0..Self::MAX_VISIBILITY_CONSISTENCY_ATTEMPTS {
+            let (rendered, stamp) = match read {
+                PendingRead::Rank {
+                    viewer_id,
+                    member_id,
+                    display_name,
+                } => {
+                    let (rank, stamp) = leveling_store::visible_rank_stamped(
+                        &self.pool, guild, viewer_id, member_id, at_ms,
+                    )
+                    .await?;
+                    let content = if let Some((xp, rank, count, progress)) = rank {
+                        let mut content =
+                            rank_text(display_name, level_for_xp(xp), rank, count, xp);
+                        if seeding_visible {
+                            progress.append_to(&mut content);
+                        }
+                        content
+                    } else {
+                        "This member's rank is private.".to_owned()
+                    };
+                    (content, stamp)
+                }
+                PendingRead::Leaderboard {
+                    season,
+                    sparks: true,
+                } => {
+                    let (entries, stamp) = leveling_store::seasonal_sparks_stamped(
+                        &self.pool,
+                        guild,
+                        season,
+                        LEADERBOARD_DEFAULT_LIMIT,
+                    )
+                    .await?;
+                    (sparks_leaderboard_reply(&entries, season).content, stamp)
+                }
+                PendingRead::Leaderboard {
+                    season,
+                    sparks: false,
+                } => {
+                    let (entries, stamp) = leveling_store::seasonal_leaderboard_stamped(
+                        &self.pool,
+                        guild,
+                        season,
+                        LEADERBOARD_DEFAULT_LIMIT,
+                    )
+                    .await?;
+                    (
+                        leaderboard_reply_for_season(&entries, season).content,
+                        stamp,
+                    )
+                }
+            };
+            let Some(confirmed) = website.confirmed_list().await else {
+                return Err(LevelingStoreError::VisibilityUnknown);
+            };
+            if leveling_store::visibility_unchanged(&self.pool, guild, &stamp, &confirmed).await? {
+                return Ok(rendered);
+            }
+        }
+        Err(LevelingStoreError::VisibilityUnknown)
     }
 
     /// Execute only the shared router's accepted leveling handler. The guild
@@ -941,7 +1164,11 @@ impl LevelingRuntime {
                         .or(interaction.user.as_ref())
                 }
                 .ok_or(LevelingRuntimeError::InvalidInteraction)?;
+                let viewer = interaction
+                    .author_id()
+                    .ok_or(LevelingRuntimeError::InvalidInteraction)?;
                 PendingRead::Rank {
+                    viewer_id: viewer.get().to_string(),
                     member_id: user.id.get().to_string(),
                     display_name: user.global_name.as_deref().unwrap_or(&user.name).to_owned(),
                 }
@@ -981,48 +1208,12 @@ impl LevelingRuntime {
                     .as_deref(),
                 std::env::var("TWO_RETENTION_MODE").ok().as_deref(),
             );
-        let content = match read {
-            PendingRead::Rank {
-                member_id,
-                display_name,
-            } => leveling_store::visible_rank(&self.pool, &guild, &member_id, at_ms)
-                .await
-                .map(|rank| {
-                    let Some((xp, rank, count, progress)) = rank else {
-                        return "This member's rank is private.".to_owned();
-                    };
-                    let mut content = rank_text(&display_name, level_for_xp(xp), rank, count, xp);
-                    if seeding_visible {
-                        progress.append_to(&mut content);
-                    }
-                    content
-                }),
-            PendingRead::Leaderboard { sparks: true, .. } if !seeding_visible => {
-                Ok("The Rooms Sparked board is unavailable.".to_owned())
-            }
-            PendingRead::Leaderboard {
-                season,
-                sparks: true,
-            } => leveling_store::seasonal_sparks(
-                &self.pool,
-                &guild,
-                &season,
-                LEADERBOARD_DEFAULT_LIMIT,
-            )
-            .await
-            .map(|entries| sparks_leaderboard_reply(&entries, &season).content),
-            PendingRead::Leaderboard {
-                season,
-                sparks: false,
-            } => leveling_store::seasonal_leaderboard(
-                &self.pool,
-                &guild,
-                &season,
-                LEADERBOARD_DEFAULT_LIMIT,
-            )
-            .await
-            .map(|entries| leaderboard_reply_for_season(&entries, &season).content),
-        };
+        // Snapshot first, ask the website to vouch for its live choices, then
+        // verify the bot's hide revision and synced list did not move in between.
+        // Any concurrent hide switch triggers a retry; repeated drift fails closed.
+        let content = self
+            .read_consistent_board(&guild, &read, at_ms, seeding_visible)
+            .await;
         let application_id = interaction.application_id.get();
         match content {
             Ok(content) => {
@@ -1036,7 +1227,9 @@ impl LevelingRuntime {
                 Ok(true)
             }
             Err(store) => {
-                let unavailable = if ephemeral {
+                let unavailable = if matches!(store, LevelingStoreError::VisibilityUnknown) {
+                    VISIBILITY_UNKNOWN_REPLY
+                } else if ephemeral {
                     RANK_UNAVAILABLE_REPLY
                 } else {
                     LEADERBOARD_UNAVAILABLE_REPLY
@@ -1213,6 +1406,15 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.facts.drain().await
     }
 
+    /// Whether [`Self::drain_facts`] has something to write.
+    #[must_use]
+    pub fn has_waiting_facts(&self) -> bool {
+        self.facts.0.lock().map_or(true, |state| {
+            state.pool.is_some()
+                && !(state.pending.is_empty() && state.rules.is_empty() && state.joins.is_empty())
+        })
+    }
+
     /// Facts lost to a full queue so far, per family. `None` when the queue
     /// is poisoned. See [`DeferredCommunityFacts::dropped_counts`].
     #[must_use]
@@ -1282,6 +1484,7 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
     }
 
     /// Drain deferred XP awards without holding the async dispatch lock.
+    /// An empty result means that nothing was saved.
     /// The caller owns ordering (the serial checkpoint writer); this only
     /// preserves the funnel-before-award sequence per dispatch. A fault
     /// after collection refuses before any store or Discord work, so even

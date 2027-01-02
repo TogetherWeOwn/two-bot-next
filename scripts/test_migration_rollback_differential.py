@@ -4,18 +4,22 @@ Run without arguments for the current checker. Pass the parent and previous chec
 files from the repository root to compare revisions and audit shipped migrations.
 """
 
+from collections.abc import Iterator, Sequence
+import json
 from pathlib import Path
-import runpy
+import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_migration_rollback_safe as current  # noqa: E402
+import script_intake as intake  # noqa: E402
 
+Finding = tuple[str, str]
 
 DROP = "ALTER TABLE events DROP COLUMN starts_at"
 
 
-def literals(text):
+def literals(text: str) -> Iterator[str]:
     escaped = text.replace("'", "''")
     for prefix in ("", "E", "U&"):
         yield f"{prefix}'{escaped}'"
@@ -23,7 +27,7 @@ def literals(text):
     yield tag + text + tag
 
 
-def destructive_sql():
+def destructive_sql() -> Iterator[str]:
     yield DROP
     yield "DROP TABLE events"
     yield "ALTER TABLE events ALTER COLUMN starts_at TYPE text"
@@ -88,11 +92,11 @@ def destructive_sql():
             yield f'CREATE FUNCTION f() RETURNS void LANGUAGE "plpgsql" AS $$ BEGIN EXECUTE {expr}; END $$;'
 
 
-def refused(results):
+def refused(results: Sequence[Finding]) -> bool:
     return any(kind == "unreadable" or name in ("starts_at", "events") for kind, name in results)
 
 
-def check_corpus(cases, caught):
+def check_corpus(cases: Sequence[str], caught: set[str]) -> int:
     for sql in sorted(set(cases) - caught):
         print("Missed:", sql)
     safe = (
@@ -115,18 +119,49 @@ def check_corpus(cases, caught):
     return int(bool(alarms) or len(caught) != len(cases))
 
 
-def compare(cases, head, base_path, previous_path):
-    base = runpy.run_path(base_path)["findings"]
-    previous = runpy.run_path(previous_path)["findings"]
-    parent = {sql for sql in cases if refused(base(sql))}
-    reviewed = {sql for sql in cases if refused(previous(sql))}
+def _run_module_findings(module_path: str, inputs: Sequence[str]) -> list[list[Finding]]:
+    runner = (
+        "import json, runpy, sys; "
+        "fn = runpy.run_path(sys.argv[1])['findings']; "
+        "json.dump([[list(pair) for pair in fn(sql)] for sql in json.load(sys.stdin)], sys.stdout)"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", runner, module_path],
+        input=json.dumps(list(inputs)),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    raw_rows = intake.expect_list(intake.parse_json(proc.stdout), label=f"{module_path} findings")
+    out: list[list[Finding]] = []
+    for row_idx, raw_row in enumerate(raw_rows):
+        items = intake.expect_list(raw_row, label=f"{module_path} findings[{row_idx}]")
+        row: list[Finding] = []
+        for item_idx, raw_item in enumerate(items):
+            pair = intake.expect_list(raw_item, label=f"{module_path} findings[{row_idx}][{item_idx}]")
+            if len(pair) != 2 or not isinstance(pair[0], str) or not isinstance(pair[1], str):
+                raise TypeError(f"{module_path}: unexpected finding {pair!r}")
+            row.append((pair[0], pair[1]))
+        out.append(row)
+    return out
+
+
+def compare(cases: Sequence[str], head: set[str], base_path: str, previous_path: str) -> None:
+    paths = sorted(Path("crates").glob("*/migrations/*.sql"))
+    migration_sqls = [path.read_text() for path in paths]
+    all_inputs = [*cases, *migration_sqls]
+    base_all = _run_module_findings(base_path, all_inputs)
+    prev_all = _run_module_findings(previous_path, all_inputs)
+    split = len(cases)
+    parent = {sql for sql, res in zip(cases, base_all[:split]) if refused(res)}
+    reviewed = {sql for sql, res in zip(cases, prev_all[:split]) if refused(res)}
     print(f"{len(cases)} cases, base/previous/head refusals {[len(parent), len(reviewed), len(head)]}")
     print(f"{len(parent - head)} base losses, {len(reviewed - head)} previous losses")
-    paths = sorted(Path("crates").glob("*/migrations/*.sql"))
     print(f"Auditing {len(paths)} shipped migrations")
-    for path in paths:
-        sql = path.read_text()
-        old, prior, now = (set(check(sql)) for check in (base, previous, current.findings))
+    for path, sql, old_res, prior_res in zip(paths, migration_sqls, base_all[split:], prev_all[split:]):
+        old = set(old_res)
+        prior = set(prior_res)
+        now = set(current.findings(sql))
         if old != now or prior != now:
             print(path.name, "added vs base", sorted(now - old), "removed", sorted(old - now),
                   "added vs previous", sorted(now - prior), "removed", sorted(prior - now))

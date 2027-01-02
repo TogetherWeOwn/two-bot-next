@@ -21,7 +21,10 @@
 //! - One byte cap everywhere: `INTAKE_CAP_BYTES` (8 MiB, matching the capped
 //!   operator-tool siblings). Exactly the cap is admitted; one byte more is
 //!   refused. A site that justifies a smaller cap routes the correction
-//!   through this file's author; the builder never edits this file.
+//!   through this file's author; the builder never edits this file. One site
+//!   has a larger cap since #3720: the rollback import takes 64 MiB, because
+//!   it has to take every file that `rollback-delta --export` writes, and the
+//!   export refuses to write more.
 //! - The refusal fires before any parse, database or network touch: with no
 //!   credentials configured, an over-cap run names the cap, never a downstream
 //!   fence.
@@ -50,6 +53,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use two_bot_core::voice_config::{decode_configuration, GuildInventory};
 use two_bot_cutover::legacy_mapping::MappingSpec;
+use two_bot_cutover::rollback_delta::MAX_EXPORT_BYTES;
 use two_bot_cutover::rollback_import::parse_import;
 use two_bot_cutover::voice_config_apply::{plan_apply, ApplyPlan};
 
@@ -171,14 +175,14 @@ fn voice_document() -> String {
 /// `events` rows (the per-table row-cap boundary itself) with bytes past the
 /// cap, so only the missing size enforcement can be blamed pre-fix.
 fn over_cap_ndjson() -> String {
-    let mut out = String::with_capacity(INTAKE_CAP_BYTES + 1024);
+    let mut out = String::with_capacity(MAX_EXPORT_BYTES + INTAKE_CAP_BYTES);
     for id in 0..50_000 {
         out.push_str(&format!(
             "{{\"table\":\"events\",\"row\":{{\"id\":{id},\"pad\":\"{}\"}}}}\n",
-            "x".repeat(130)
+            "x".repeat(1_300)
         ));
     }
-    assert!(out.len() > INTAKE_CAP_BYTES, "fixture must clear the cap");
+    assert!(out.len() > MAX_EXPORT_BYTES, "fixture must clear the cap");
     out
 }
 

@@ -123,6 +123,25 @@ rules:
   `scripts/check_migration_rollback_safe.py` on new and changed migrations
   against `HEAD` at commit and against the PR base in CI.
 
+### LFG index rollout for migration 0520
+
+Before applying 0520 on a live database, build the index outside the migration
+transaction with [the concurrent index statement](../crates/cutover/migration-candidates/lfg_open_message_index.sql).
+Run it once in autocommit mode. Check the index before starting or resuming:
+
+```sql
+SELECT indisvalid, indisready, pg_get_indexdef(indexrelid)
+FROM pg_index WHERE indexrelid = to_regclass('public.idx_lfg_posts_open_message');
+```
+
+If both flags are true and the keys and predicate match the statement, skip
+the build. An interrupted build can leave an invalid index. Follow the recovery
+procedure below before retrying. Do not start 0520 during the build. With the
+index in place, 0520 skips the scan. Its inline fallback builds the index on
+fresh databases and would block writes through a scan on a populated database.
+
+### Migration patterns
+
 Write migrations that stay silent:
 
 - New required column: `ADD COLUMN x bigint DEFAULT 0`, backfill existing
@@ -177,9 +196,12 @@ exist yet, so a new view or function needs `IF to_regnamespace('web_v1') IS NOT 
 ## Existing migration changes
 
 Prefer an **additive new migration**, especially after a migration has shipped.
-Do not remove, rename or renumber existing files. If an exceptional edit is
-necessary before rollout, intentionally replace that file's `sha256` **and** its
-`justification` with a fresh explanation of the specific edit and why it is safe.
+Do not remove, rename or renumber existing files. An added or changed migration
+needs a justification that no entry of the baseline lock has. Several new files
+may share a fresh one. When [a deploy stops on a drop](production-deploy.md),
+postpone the drop in that file and keep the rest. If an exceptional edit is necessary before
+rollout, intentionally replace that file's `sha256` **and** its `justification`
+with a fresh explanation of the specific edit and why it is safe.
 An unchanged justification (including whitespace-only changes) fails the
 baseline comparison even when the checksum has been regenerated.
 
@@ -201,11 +223,10 @@ they use `PAPERCLIP_RUN_SCRATCH_DIR` when supplied; no database, Rust compilatio
 or network access is involved. The checker defaults to the repository containing
 the script; `--root` is available for fixtures/other checkouts.
 
-The `job inputs changed` job runs these fixtures and the checker when the
-migration selector is active, before the selected suites acquire runners.
-The checker uses the PR base SHA on pull requests, the merge-group base SHA
-in the merge queue, the push-before SHA on `main` pushes, and `origin/main`
-when the event supplies no baseline. Git history is fetched with
+The `migration safety` job runs these fixtures, `scripts/test_lint_migrations.py`,
+`scripts/test_check_migration_rollback_safe.py` and the checker on every CI run.
+The checker uses the PR base SHA on pull requests and the push-before SHA on
+`main` pushes. Git history is fetched with
 `fetch-depth: 0`, as documented by
 [actions/checkout](https://github.com/actions/checkout#fetch-all-history-for-all-tags-and-branches).
 Missing Git baselines fail closed. Symlinked migrations and ancestors (including
