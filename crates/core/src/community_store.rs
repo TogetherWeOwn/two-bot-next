@@ -85,7 +85,23 @@ pub async fn record_fact(
     pool: &Pool<Postgres>,
     fact: &FactWrite,
 ) -> Result<bool, CommunityStoreError> {
-    let mut tx = pool.begin().await?;
+    record_fact_guarded(pool, fact, None).await
+}
+
+/// [`record_fact`] with an optional gateway session guard verified inside the
+/// same transaction (after the shared `member_erasure` advisory lock and table
+/// locks) so callers avoid a separate hold transaction per dispatch.
+pub async fn record_fact_guarded(
+    pool: &Pool<Postgres>,
+    fact: &FactWrite,
+    guard: Option<&crate::privacy::GatewayRecordGuard>,
+) -> Result<bool, CommunityStoreError> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    if let Some(guard) = guard {
+        crate::privacy::hold_erasure_lock_in(&mut tx, &guard.guild_id).await?;
+    }
     // Serialize with concurrent opt-outs (which take SHARE ROW EXCLUSIVE
     // over these tables): the lock order matches `opt_out_member`, and ROW
     // EXCLUSIVE never blocks other writers.
@@ -94,43 +110,53 @@ pub async fn record_fact(
         .await?;
     let mut fact = fact.clone();
     let voice_half = take_voice_half(&mut fact);
-    if let Some(actor) = fact.actor_id.as_deref() {
-        if crate::privacy::suppressed_in(&mut tx, &fact.guild_id, actor).await? {
+    let actor = fact.actor_id.as_deref();
+    let began_at_ms = actor.and_then(|_| {
+        crate::parse_iso_millis(&fact.occurred_at).map(|occurred_at_ms| match voice_half {
+            Some((
+                VoiceHalf::End {
+                    started_ms: Some(started_ms),
+                },
+                _,
+            )) => occurred_at_ms.min(started_ms),
+            _ => occurred_at_ms,
+        })
+    });
+    let category_col = actor
+        .and_then(|_| crate::privacy::community_category(&fact.event_type))
+        .map(crate::privacy::toggle_column);
+    let inviter = if actor.is_some() && fact.event_type == "member_joined" {
+        crate::privacy::inviter_in_metadata(fact.metadata.as_deref())
+    } else {
+        None
+    };
+    if actor.is_some() || guard.is_some() {
+        let (vouches, refused, inviter_suppressed) = fact_gate_in(
+            &mut tx,
+            &fact.guild_id,
+            actor,
+            began_at_ms,
+            category_col,
+            inviter.as_deref(),
+            guard,
+        )
+        .await?;
+        if !vouches {
+            tx.rollback().await?;
+            return Err(CommunityStoreError::Db(
+                crate::privacy::record_changed_error(),
+            ));
+        }
+        if refused {
             tx.rollback().await?;
             return Ok(false);
         }
-        if let Some(occurred_at_ms) = crate::parse_iso_millis(&fact.occurred_at) {
-            let began_at_ms = match voice_half {
-                Some((
-                    VoiceHalf::End {
-                        started_ms: Some(started_ms),
-                    },
-                    _,
-                )) => occurred_at_ms.min(started_ms),
-                _ => occurred_at_ms,
-            };
-            if crate::privacy::deleted_since_in(&mut tx, &fact.guild_id, actor, began_at_ms).await?
-            {
-                tx.rollback().await?;
-                return Ok(false);
-            }
+        if let (Some(inviter), true) = (inviter, inviter_suppressed) {
+            fact.metadata =
+                crate::privacy::scrubbed_member_join_metadata(fact.metadata.as_deref(), &inviter);
         }
-        if let Some(category) = crate::privacy::community_category(&fact.event_type) {
-            if crate::privacy::category_off_in(&mut tx, &fact.guild_id, category).await? {
-                tx.rollback().await?;
-                return Ok(false);
-            }
-        }
-        if fact.event_type == "member_joined" {
-            if let Some(inviter) = crate::privacy::inviter_in_metadata(fact.metadata.as_deref()) {
-                if crate::privacy::suppressed_in(&mut tx, &fact.guild_id, &inviter).await? {
-                    fact.metadata = crate::privacy::scrubbed_member_join_metadata(
-                        fact.metadata.as_deref(),
-                        &inviter,
-                    );
-                }
-            }
-        }
+    }
+    if let Some(actor) = actor {
         if let Some((half, seen)) = voice_half {
             let placed = place_voice_fact(&mut tx, &fact, actor, half, seen).await?;
             let Some(placed) = placed else {
@@ -143,6 +169,95 @@ pub async fn record_fact(
     let inserted = insert_fact(&mut tx, &fact).await?;
     tx.commit().await?;
     Ok(inserted)
+}
+
+/// Evaluate the gateway session guard, suppression, user-deletion fence,
+/// analytics category toggle, and optional inviter suppression in one
+/// post-lock statement under `READ COMMITTED`.
+async fn fact_gate_in(
+    connection: &mut sqlx::PgConnection,
+    guild_id: &str,
+    actor: Option<&str>,
+    began_at_ms: Option<i64>,
+    category_col: Option<&'static str>,
+    inviter: Option<&str>,
+    guard: Option<&crate::privacy::GatewayRecordGuard>,
+) -> Result<(bool, bool, bool), sqlx::Error> {
+    let category_expr = match category_col {
+        Some(col) => format!(
+            "COALESCE((SELECT NOT {col} FROM guild_analytics_settings WHERE guild_id = $1), false)"
+        ),
+        None => "false".to_owned(),
+    };
+    let (guard_expr, expected) = match guard {
+        None => ("true", None),
+        Some(g) => match &g.expected {
+            Some(expected) => (
+                "EXISTS (
+                     SELECT 1 FROM gateway_sessions
+                     WHERE guild_id = $5 AND shard_id % $7 = $6 AND session_id = $8
+                       AND (
+                           verified_checkpoint IS NOT DISTINCT FROM $9
+                           OR (NOT $10 AND (
+                               verified_checkpoint = $8 || ':' || seq::text
+                               OR verified_checkpoint = $8 || ':' || seq::text || ' gap'
+                           ))
+                       )
+                 )",
+                Some((g, Some(expected))),
+            ),
+            None => (
+                "NOT EXISTS (
+                     SELECT 1 FROM gateway_sessions
+                     WHERE guild_id = $5 AND shard_id = $6 AND verified_checkpoint IS NULL
+                 )",
+                Some((g, None)),
+            ),
+        },
+    };
+    let sql = format!(
+        "SELECT
+             {guard_expr},
+             ($2::text IS NOT NULL AND (
+                 EXISTS (SELECT 1 FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
+                 OR ($3::bigint IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM retention_deletion_requests
+                     WHERE guild_id = $1 AND user_id = $2
+                       AND status = 'completed'
+                       AND completed_at >= to_timestamp($3::double precision / 1000)
+                 ))
+                 OR {category_expr}
+             )),
+             ($4::text IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $4
+             ))"
+    );
+    let query = sqlx::query_as::<_, (bool, bool, bool)>(sqlx::AssertSqlSafe(sql))
+        .bind(guild_id)
+        .bind(actor)
+        .bind(began_at_ms)
+        .bind(inviter);
+    match expected {
+        None => query.fetch_one(connection).await,
+        Some((g, None)) => {
+            query
+                .bind(&g.guild_id)
+                .bind(g.shard_id)
+                .fetch_one(connection)
+                .await
+        }
+        Some((g, Some(expected))) => {
+            query
+                .bind(&g.guild_id)
+                .bind(g.shard_id)
+                .bind(g.stride)
+                .bind(&expected.session_id)
+                .bind(expected.mark.as_deref())
+                .bind(expected.own)
+                .fetch_one(connection)
+                .await
+        }
+    }
 }
 
 async fn insert_fact(

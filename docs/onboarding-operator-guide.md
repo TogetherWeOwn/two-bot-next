@@ -440,12 +440,12 @@ the bot does not resume its session, and what Discord held for it is lost.
   received since. `/readyz` reports the failure for 75 seconds, then the program exits
   with code 1. The next start does the same as after a pause. Rows that do not wait
   for the saved position are not written either: levels, activity, and what
-  `event_store` has about messages, threads, voice and presence. But automod violations,
-  Voice Seeding and what a command stores do not look at the saved position, so the bot
-  can still write those until the program exits (#3880). One that has never saved a
-  position does not notice the erasure, and a version from before #3507 writes all of
-  these. So stop the bot first. If one ran during an erasure, run `erase-member` again
-  before the next start.
+  `event_store` has about messages, threads, voice and presence. Automod violations
+  and Voice Seeding also stop once they check the saved position, though what a command
+  stores does not look at it, so the bot can still write that until the program exits.
+  One that has never saved a position does not notice the erasure, and a version from
+  before #3507 writes all of these. So stop the bot first. If one ran during an erasure,
+  run `erase-member` again before the next start.
 - If the pause was longer than 15 minutes, or Discord refuses to resume, the bot does
   not learn who left in it. They stay on record as here and their music data stays,
   until they join and leave again. The bot does not take a member's absence from a
@@ -640,7 +640,9 @@ that step 2 again.
   them, because no record says which kind of opt-out it was.
 - It erases each member whose `/privacy delete` request came after the backup, or was
   completed after it. A request that was open then and is still open stays with the
-  bot.
+  bot. A waiting role reaction that was never claimed and has no recorded effects is
+  erased with the member; any claimed, initialized, or unsettled role reaction still
+  stops the erasure.
 - It repeats queued server purges. It also queues a purge if the previous database
   lost all rows for the server, or lost its last member and event rows. A capture or
   erasure fence can arrive after a purge. When the same tables remain and only these

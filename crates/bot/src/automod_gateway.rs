@@ -251,6 +251,18 @@ pub(crate) fn build(
     ))
 }
 
+/// From now on, automod claims and violations write only while the gateway
+/// session record is as `store` left it (#3880).
+pub(crate) fn follow(
+    activation: &ProductionAutomod,
+    store: two_bot_cutover::gateway_session::GatewaySessionStore,
+) {
+    activation.ledger().set_record_guard(Arc::new(move || {
+        let store = store.clone();
+        Box::pin(async move { store.hold_record().await })
+    }));
+}
+
 /// Parse a gateway delivery timestamp, refusing unparseable input: a
 /// broken clock must never anchor age math at epoch 0. Callers drop the
 /// delivery from automod inspection on `None`, the same way an

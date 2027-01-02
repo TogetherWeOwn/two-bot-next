@@ -59,7 +59,7 @@ const INTERACTION: &str = r#"{"interrupted_interaction":"#;
 /// another process took over the session. What this one has received may be older than
 /// that, so it has to start again.
 fn record_changed() -> sqlx::Error {
-    sqlx::Error::InvalidArgument("record changed from outside; checkpoint unchanged".into())
+    two_bot_core::privacy::record_changed_error()
 }
 
 /// The bot that began its session last has its row at the number of the shard. The row
@@ -666,6 +666,30 @@ impl GatewaySessionStore {
         tx.commit().await?;
         *row = Row::Held(next);
         Ok(true)
+    }
+
+    /// Snapshot the expected gateway session record without opening a database
+    /// transaction. Callers fold `hold_erasure_lock_in` and `record_vouches_in`
+    /// into each side write's own transaction so no extra hold round trip runs
+    /// per dispatch.
+    pub async fn record_guard(&self) -> two_bot_core::privacy::GatewayRecordGuard {
+        let row = self.writer.lock().await;
+        let expected = match &*row {
+            Row::Held(before) | Row::Next(Some(before)) => {
+                Some(two_bot_core::privacy::ExpectedRecord {
+                    session_id: before.session_id().to_owned(),
+                    mark: before.mark().map(str::to_owned),
+                    own: before.own(),
+                })
+            }
+            Row::Next(None) | Row::Unread => None,
+        };
+        two_bot_core::privacy::GatewayRecordGuard {
+            guild_id: self.guild_id.clone(),
+            shard_id: self.shard_id,
+            stride: OLDER,
+            expected,
+        }
     }
 
     /// Hold off `erase_member`, to write rows that do not wait for the save of the position.

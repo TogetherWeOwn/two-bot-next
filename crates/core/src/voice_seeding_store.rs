@@ -36,6 +36,26 @@ impl Credit {
         }
         Ok(())
     }
+
+    /// Persist inside an existing `READ COMMITTED` transaction (such as one
+    /// returned by `GatewaySessionStore::hold_record`) so erasures serialize
+    /// with Voice Seeding writes (#3880).
+    pub async fn persist_in(
+        &self,
+        tx: Transaction<'_, Postgres>,
+        guild: u64,
+    ) -> Result<(), LevelingStoreError> {
+        match self {
+            Self::Solo(channel, flush) => {
+                let cap = SOLO_VOICE_DAILY_CAP_MINUTES;
+                record_solo_in(tx, guild, *channel, flush.clone(), cap).await?;
+            }
+            Self::Spark(channel, candidate) => {
+                record_spark_in(tx, guild, *channel, *candidate).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, sqlx::FromRow)]
@@ -47,38 +67,35 @@ struct Daily {
 }
 
 /// `members` pairs each member with the start of their part of the evidence.
-async fn begin_credit<'a>(
-    pool: &'a PgPool,
+/// The transaction must already be `READ COMMITTED`.
+async fn begin_credit_in(
+    tx: &mut Transaction<'_, Postgres>,
     guild: &str,
     members: &[(u64, u64)],
-) -> Result<Option<Transaction<'a, Postgres>>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
-        .await?;
+) -> Result<bool, sqlx::Error> {
     // Match the analytics privacy writer's pair lock. Spark callers supply
     // snowflake order, so awards involving the same members cannot cycle.
     for &(member, began_at_ms) in members {
         let began_at_ms = i64::try_from(began_at_ms).unwrap_or(i64::MAX);
-        if analytics_refused_in(&mut tx, guild, &member.to_string(), began_at_ms).await? {
-            return Ok(None);
+        if analytics_refused_in(tx, guild, &member.to_string(), began_at_ms).await? {
+            return Ok(false);
         }
     }
     sqlx::query(
         "LOCK TABLE member_levels, member_season_xp, member_voice_seeding_stats,
                     voice_seeding_daily, voice_spark_events, xp_awards IN ROW EXCLUSIVE MODE",
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     // Checked after the table locks so a deletion request committed before
     // this transaction acquired them is visible under READ COMMITTED (#3880).
     for &(member, began_at_ms) in members {
         let began_at_ms = i64::try_from(began_at_ms).unwrap_or(i64::MAX);
-        if deleted_since_in(&mut tx, guild, &member.to_string(), began_at_ms).await? {
-            return Ok(None);
+        if deleted_since_in(tx, guild, &member.to_string(), began_at_ms).await? {
+            return Ok(false);
         }
     }
-    Ok(Some(tx))
+    Ok(true)
 }
 
 async fn recent(
@@ -126,6 +143,19 @@ pub async fn record_spark(
     channel: u64,
     candidate: SparkCandidate,
 ) -> Result<Option<[XpAward; 2]>, LevelingStoreError> {
+    let tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    record_spark_in(tx, guild, channel, candidate).await
+}
+
+/// Like [`record_spark`], using an existing `READ COMMITTED` transaction.
+pub async fn record_spark_in(
+    mut tx: Transaction<'_, Postgres>,
+    guild: u64,
+    channel: u64,
+    candidate: SparkCandidate,
+) -> Result<Option<[XpAward; 2]>, LevelingStoreError> {
     let lead_seconds = candidate
         .overlap_since_ms
         .saturating_sub(candidate.solo_eligible_since_ms)
@@ -155,9 +185,9 @@ pub async fn record_spark(
         };
         (member, began_at_ms)
     });
-    let Some(mut tx) = begin_credit(pool, &guild, &evidence).await? else {
+    if !begin_credit_in(&mut tx, &guild, &evidence).await? {
         return Ok(None);
-    };
+    }
     sqlx::query("SELECT pg_advisory_xact_lock(483, hashtext($1))")
         .bind(format!("{guild}:{low}:{high}"))
         .execute(&mut *tx)
@@ -330,6 +360,20 @@ pub async fn record_solo(
     pool: &PgPool,
     guild: u64,
     channel: u64,
+    flush: SoloFlush,
+    cap_minutes: u64,
+) -> Result<Vec<XpAward>, LevelingStoreError> {
+    let tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    record_solo_in(tx, guild, channel, flush, cap_minutes).await
+}
+
+/// Like [`record_solo`], using an existing `READ COMMITTED` transaction.
+pub async fn record_solo_in(
+    mut tx: Transaction<'_, Postgres>,
+    guild: u64,
+    channel: u64,
     (member, range): SoloFlush,
     cap_minutes: u64,
 ) -> Result<Vec<XpAward>, LevelingStoreError> {
@@ -343,9 +387,9 @@ pub async fn record_solo(
         return Ok(Vec::new());
     }
     let guild = guild.to_string();
-    let Some(mut tx) = begin_credit(pool, &guild, &[(member, range.start)]).await? else {
+    if !begin_credit_in(&mut tx, &guild, &[(member, range.start)]).await? {
         return Ok(Vec::new());
-    };
+    }
     let (member, channel) = (member.to_string(), channel.to_string());
     lock_member_row(&mut tx, &guild, &member).await?;
     if !recent(&mut tx, range.start, range.end).await? {

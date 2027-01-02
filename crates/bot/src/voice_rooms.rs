@@ -7517,6 +7517,9 @@ fn elapsed_ms(now_ms: u64, started: tokio::time::Instant) -> u64 {
 /// network/database writes remain serialized on each guild actor.
 pub trait VoiceEventSink: Send + Sync {
     fn set_event_capture(&self, _capture: Capture) {}
+    /// From now on, Voice Seeding writes only while the gateway session record
+    /// is as `store` left it (#3880).
+    fn follow_gateway(&self, _store: two_bot_cutover::gateway_session::GatewaySessionStore) {}
     /// Share the registry publisher's live identity snapshots before dispatch.
     fn set_command_identities(
         &self,
@@ -16045,6 +16048,12 @@ where
 {
     fn set_event_capture(&self, capture: Capture) {
         let _ = self.runtime.event_capture.set(capture);
+    }
+
+    fn follow_gateway(&self, store: two_bot_cutover::gateway_session::GatewaySessionStore) {
+        if let Some(seeding) = &self.seeding {
+            seeding.follow(store);
+        }
     }
 
     fn set_command_identities(

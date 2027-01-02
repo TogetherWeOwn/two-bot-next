@@ -425,6 +425,52 @@ pub async fn kept_for_unban(pool: &PgPool, guild: &str, member: &str) -> Result<
     .await
 }
 
+/// Matches a `self_role_audit` row that was only enqueued in the reaction
+/// queue and never claimed or initialized. Used only by offline restore replay
+/// (`repeat-privacy`), where no gateway holds an in-memory `ReactionQueue`
+/// that could re-insert the row after deletion.
+const WAITING_REACTION_PREDICATE: &str = "
+    event_id LIKE 'reaction:gateway:%'
+    AND source = 'reaction'
+    AND outcome = 'processing'
+    AND NOT intent_initialized
+    AND NOT exchange_pending
+    AND NOT compensating
+    AND claim_generation = 0
+    AND claim_token IS NULL
+    AND added_role_ids = '[]'
+    AND removed_role_ids = '[]'
+    AND attempted_added_role_ids = '[]'
+    AND attempted_removed_role_ids = '[]'
+    AND compensated_added_role_ids = '[]'
+    AND compensated_removed_role_ids = '[]'
+    AND unresolved_added_role_ids = '[]'
+    AND unresolved_removed_role_ids = '[]'
+    AND desired_role_ids = '[]'
+    AND pre_mutation_role_ids = '[]'
+    AND (code IS NULL OR code = 'queued_exclusive')
+    AND (reason IS NULL OR reason = 'dry_run')
+    AND NOT repair_complete
+    AND repair_expires_at IS NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM self_role_exchanges e
+        WHERE e.event_id = self_role_audit.event_id
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM self_role_exchange_baselines b
+        WHERE b.event_id = self_role_audit.event_id
+          AND (b.legacy_pending
+               OR b.unresolved_added_role_ids <> '[]'
+               OR b.unresolved_removed_role_ids <> '[]')
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM self_role_panel_claims p
+        WHERE p.guild_id = self_role_audit.guild_id
+          AND p.member_id = self_role_audit.member_id
+          AND p.panel_id = self_role_audit.panel_id
+          AND p.latest_event_id = self_role_audit.event_id
+    )";
+
 /// Shared unresolved replay-guard probe used by both `erase_member` and the
 /// retention user-deletion path. Returns true when any guard fence is
 /// unresolved for (guild, member): in-flight idempotency intents, unsettled
@@ -436,6 +482,15 @@ pub async fn has_unresolved_guards(
     guild: &str,
     member: &str,
 ) -> Result<bool, sqlx::Error> {
+    has_unresolved_guards_inner(conn, guild, member, false).await
+}
+
+async fn has_unresolved_guards_inner(
+    conn: &mut PgConnection,
+    guild: &str,
+    member: &str,
+    allow_waiting_reactions: bool,
+) -> Result<bool, sqlx::Error> {
     let plan = plan();
     for &(table, unresolved_predicate) in REPLAY_GUARDS {
         let entry = plan
@@ -443,10 +498,17 @@ pub async fn has_unresolved_guards(
             .iter()
             .find(|entry| entry.table == table)
             .expect("replay guards must be in the erasure plan");
-        let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM {table} WHERE ({}) AND ({unresolved_predicate}))",
-            entry.predicate
-        );
+        let sql = if allow_waiting_reactions && table == "self_role_audit" {
+            format!(
+                "SELECT EXISTS (SELECT 1 FROM {table} WHERE ({}) AND ({unresolved_predicate}) AND NOT COALESCE(({WAITING_REACTION_PREDICATE}), FALSE))",
+                entry.predicate
+            )
+        } else {
+            format!(
+                "SELECT EXISTS (SELECT 1 FROM {table} WHERE ({}) AND ({unresolved_predicate}))",
+                entry.predicate
+            )
+        };
         let unresolved = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql))
             .bind(guild)
             .bind(member)
@@ -541,6 +603,28 @@ pub async fn erase_member(
     member: &str,
     mode: ErasureMode<'_>,
 ) -> Result<Vec<TableCount>, sqlx::Error> {
+    erase_member_inner(pool, guild, member, mode, false).await
+}
+
+/// Offline restore replay (`repeat-privacy`) only: like [`erase_member`],
+/// except an unclaimed, uninitialized waiting role reaction with no effects,
+/// exchanges, pending baseline, or panel claim reference does not block erasure.
+pub(crate) async fn erase_restored_member(
+    pool: &PgPool,
+    guild: &str,
+    member: &str,
+    mode: ErasureMode<'_>,
+) -> Result<Vec<TableCount>, sqlx::Error> {
+    erase_member_inner(pool, guild, member, mode, true).await
+}
+
+async fn erase_member_inner(
+    pool: &PgPool,
+    guild: &str,
+    member: &str,
+    mode: ErasureMode<'_>,
+    allow_waiting_reactions: bool,
+) -> Result<Vec<TableCount>, sqlx::Error> {
     if !crate::is_snowflake(guild)
         || !crate::is_snowflake(member)
         || guild.parse::<u64>().map_or(true, |id| id == 0)
@@ -581,6 +665,9 @@ pub async fn erase_member(
             .collect();
         tables.push("member_erasure_audit");
         tables.extend(crate::music_member::LOCK_TABLES);
+        if allow_waiting_reactions {
+            tables.push("self_role_exchange_baselines");
+        }
         tables.sort_unstable();
         tables.dedup();
         let lock = format!(
@@ -614,7 +701,7 @@ pub async fn erase_member(
         });
     }
     if let ErasureMode::Execute { actor } = mode {
-        if has_unresolved_guards(&mut tx, guild, member).await? {
+        if has_unresolved_guards_inner(&mut tx, guild, member, allow_waiting_reactions).await? {
             return Err(sqlx::Error::InvalidArgument(REPLAY_GUARD_REFUSAL.into()));
         }
         restart_giveaway_draws(&mut tx, guild, member).await?;

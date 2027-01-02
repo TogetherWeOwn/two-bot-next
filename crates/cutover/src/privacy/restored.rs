@@ -37,7 +37,7 @@ use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 
 use super::{begin_member_change, confirm, purge, purge_predicates, write_receipt};
 use crate::db::CutoverDb;
-use crate::member_erasure::{erase_member, ErasureMode};
+use crate::member_erasure::{erase_member, erase_restored_member, ErasureMode};
 use crate::retention_unqueued::{self, ScanError, RESTORE_SCAN};
 
 /// Begins the actor of every receipt that [`repeat_after_restore`] writes.
@@ -760,7 +760,7 @@ async fn repeat(
         // One that fails is still there in the check below.
         for (guild, member) in &work.deletions {
             let mode = ErasureMode::Execute { actor: &actor };
-            let _ = erase_member(restored.pool(), guild, member, mode).await;
+            let _ = erase_restored_member(restored.pool(), guild, member, mode).await;
         }
         for opt_out in &work.opt_outs {
             let _ = repeat_opt_out(restored, opt_out, &actor).await;
