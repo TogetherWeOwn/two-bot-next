@@ -4,7 +4,9 @@
 //! Discord sends everything that the bot missed, also what happened before that
 //! change. An erased member would get back on record with it. Nothing that the bot
 //! may use here says who was erased, so it passes over every event that names
-//! somebody who is not on record as a member. A leave, or anything else about the
+//! somebody who is not on record as a member. For a member who was erased and has
+//! since returned, it also passes over any message sent at or before their erasure
+//! cutoff in `steam_member_erasure_fences`. A leave, or anything else about the
 //! others, is processed as usual. This lasts until the bot begins a new session, which
 //! it does as soon as it is up to date.
 //!
@@ -79,6 +81,11 @@ impl LimitedReplay {
             Some("GUILD_MEMBER_REMOVE") if self.owns_music(&event["user"]) => true,
             // Discord may leave out who wrote it.
             Some("MESSAGE_UPDATE") if event["author"].is_null() => false,
+            Some("MESSAGE_CREATE")
+                if self.names_a_stranger("d", event) || self.is_before_erasure(event) =>
+            {
+                false
+            }
             _ => !self.names_a_stranger("d", event),
         }
     }
@@ -140,6 +147,19 @@ impl LimitedReplay {
     fn owns_music(&self, user: &Value) -> bool {
         let owners = &self.limit.music_owners;
         user["id"].as_str().is_some_and(|id| owners.contains(id))
+    }
+
+    fn is_before_erasure(&self, event: &Value) -> bool {
+        let Some(cutoff_ms) = event["author"]["id"]
+            .as_str()
+            .and_then(|id| self.limit.erased_at.get(id))
+        else {
+            return false;
+        };
+        event["timestamp"]
+            .as_str()
+            .and_then(two_bot_core::parse_iso_millis)
+            .is_none_or(|sent_ms| sent_ms <= *cutoff_ms)
     }
 
     fn names_a_stranger(&self, key: &str, value: &Value) -> bool {
@@ -298,6 +318,7 @@ mod tests {
         let limit = ReplayLimit {
             on_record: ids(&["1", "2"]),
             music_owners: ids(&["1", "4"]),
+            erased_at: HashMap::new(),
         };
         LimitedReplay::new(Arc::new(limit), "9")
     }
@@ -506,5 +527,48 @@ mod tests {
         }
         let voice = json!({"guild_id": "9", "user_id": "3"});
         assert!(passed_over(&mut replay(), "VOICE_STATE_UPDATE", voice).is_none());
+    }
+
+    #[test]
+    fn a_returned_members_message_from_before_erasure_is_passed_over() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        let limit = ReplayLimit {
+            on_record: ids(&["1", "2"]),
+            music_owners: HashSet::new(),
+            erased_at: HashMap::from([("1".to_owned(), AT_MS)]),
+        };
+        let mut replay = LimitedReplay::new(Arc::new(limit), "9");
+        let message = |author: &str, timestamp: Value| {
+            json!({"id": "8", "channel_id": "7", "guild_id": "9", "type": 0,
+                "author": {"id": author, "username": "a", "discriminator": "0"},
+                "timestamp": timestamp, "edited_timestamp": null, "content": "a", "tts": false,
+                "mention_everyone": false, "mentions": [], "mention_roles": [],
+                "attachments": [], "embeds": [], "pinned": false})
+        };
+        let packet =
+            |event: &Value| json!({"op": 0, "s": 7, "t": "MESSAGE_CREATE", "d": event}).to_string();
+
+        let before = message("1", json!("2026-10-20T11:59:59.999000+00:00"));
+        let exact = message("1", json!("2026-10-20T12:00:00.000000+00:00"));
+        let missing = message("1", Value::Null);
+        let invalid = message("1", json!("not-a-timestamp"));
+        let after = message("1", json!("2026-10-20T12:00:00.001000+00:00"));
+        let other_before = message("2", json!("2026-10-20T11:00:00.000000+00:00"));
+
+        for blocked in [&before, &exact, &missing, &invalid] {
+            assert!(!replay.takes(&packet(blocked)), "{blocked}");
+        }
+        assert!(replay.takes(&packet(&after)), "{after}");
+        assert!(replay.takes(&packet(&other_before)), "{other_before}");
+
+        // Automod still checks the passed-over message in memory without recording it.
+        assert!(matches!(
+            replay.pass_over(packet(&before), AT, true).unwrap(),
+            Some(Unrecorded::Message { .. })
+        ));
+        assert!(replay
+            .pass_over(packet(&before), AT, false)
+            .unwrap()
+            .is_none());
     }
 }

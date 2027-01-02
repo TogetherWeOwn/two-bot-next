@@ -3,7 +3,7 @@
 //!
 //! sqlx 0.9 transaction executor: <https://docs.rs/sqlx/0.9.0/sqlx/struct.Transaction.html>
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
@@ -456,6 +456,10 @@ pub struct ReplayLimit {
     /// Their music is deleted when they leave, also after an opt-out. Only a leave may
     /// be processed for that.
     pub music_owners: HashSet<String>,
+    /// When a member who is on record again was last erased, in Unix milliseconds.
+    /// Messages sent at or before this time are from before their erasure and must
+    /// not be replayed into the record. Members who have not returned are omitted.
+    pub erased_at: HashMap<String, i64>,
 }
 
 /// Operator view of the one-shot force-fresh directive for this key.
@@ -1175,9 +1179,21 @@ impl GatewaySessionStore {
         .bind(&self.guild_id)
         .fetch_one(&self.pool)
         .await?;
+        let erased_at: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT m.member_id, floor(extract(epoch FROM f.erased_at) * 1000)::bigint
+             FROM members AS m
+             JOIN steam_member_erasure_fences AS f
+               ON f.guild_id = m.guild_id
+              AND f.member_key = sha256(convert_to(m.guild_id || ':' || m.member_id, 'UTF8'))
+             WHERE m.guild_id = $1",
+        )
+        .bind(&self.guild_id)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(Some(ReplayLimit {
             on_record: on_record.into_iter().collect(),
             music_owners: music_owners.into_iter().collect(),
+            erased_at: erased_at.into_iter().collect(),
         }))
     }
 
