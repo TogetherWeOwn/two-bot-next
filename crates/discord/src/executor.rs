@@ -2802,7 +2802,7 @@ impl ActionExecutor {
                     Some(false),
                     deadline,
                     AttemptPolicy::ReplayGrant,
-                    |res| classify_accepted(res, &[200, 204], &|_| Ok(())),
+                    |res| classify_accepted(res, &[200, 204], &|_: &RawResponse| Ok(())),
                 )
                 .await?;
             return settled.value;
