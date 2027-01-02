@@ -2,8 +2,9 @@
 //! source, in its latest state?
 //!
 //! The export finds a change by its time and the import reports only rows that the
-//! export held. Neither sees a deleted row, or a change that left the time alone. So
-//! this looks at the rows themselves. The tables and sequences come from the catalogs
+//! export held. Neither sees a deleted row, or a change that left the time alone. This
+//! compares tables (columns, primary key, triggers, constraints, and indexes),
+//! sequences, and rows themselves. The tables and sequences come from the catalogs
 //! of both databases, not from a list: a table that nobody classified is compared like
 //! every other one.
 //!
@@ -118,6 +119,12 @@ struct Relation {
     names: Vec<String>,
     /// Every column with its type, in an order that both databases share.
     columns: String,
+    /// Non-internal triggers with enabled state and definition.
+    triggers: Vec<String>,
+    /// Table constraints (foreign keys, checks, unique, primary keys) with validation state.
+    constraints: Vec<String>,
+    /// Table indexes with validity/readiness flags and definition.
+    indexes: Vec<String>,
 }
 
 #[derive(Default)]
@@ -135,7 +142,8 @@ async fn begin<'c>(
         "SET LOCAL statement_timeout TO 0",
         // Fail instead of leaving out rows that a policy hides.
         "SET LOCAL row_security TO off",
-        // Otherwise a server's or login's own setting makes equal rows look different.
+        // Otherwise a server's or login's own setting makes equal rows or definitions differ.
+        "SET LOCAL search_path TO pg_catalog, public",
         "SET LOCAL extra_float_digits TO 1",
         "SET LOCAL IntervalStyle TO 'postgres'",
     ] {
@@ -145,24 +153,51 @@ async fn begin<'c>(
 }
 
 /// Name, whether it is a sequence, then the fields of [`Relation`].
-type RelationRow = (String, bool, Vec<String>, Vec<String>, String);
+#[derive(sqlx::FromRow)]
+struct RelationRow {
+    name: String,
+    is_sequence: bool,
+    key: Vec<String>,
+    names: Vec<String>,
+    columns: String,
+    triggers: Vec<String>,
+    constraints: Vec<String>,
+    indexes: Vec<String>,
+}
 
 async fn catalog(tx: &mut Transaction<'_, Postgres>) -> Result<Catalog, CompareError> {
     let relations: Vec<RelationRow> = sqlx::query_as(
-        "SELECT c.relname::text, c.relkind = 'S',
+        "SELECT c.relname::text AS name,
+                c.relkind = 'S' AS is_sequence,
                 ARRAY(SELECT a.attname::text
                       FROM pg_index i
                       CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum, place)
                       JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
-                      WHERE i.indrelid = c.oid AND i.indisprimary ORDER BY k.place),
+                      WHERE i.indrelid = c.oid AND i.indisprimary ORDER BY k.place) AS key,
                 ARRAY(SELECT a.attname::text FROM pg_attribute a
                       WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                      ORDER BY a.attname::text COLLATE \"C\"),
+                      ORDER BY a.attname::text COLLATE \"C\") AS names,
                 COALESCE((SELECT string_agg(format('%I %s', a.attname,
                                      format_type(a.atttypid, a.atttypmod)), ', '
                                      ORDER BY a.attname::text COLLATE \"C\")
                           FROM pg_attribute a
                           WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '')
+                    AS columns,
+                ARRAY(SELECT format('%s %s', t.tgenabled, pg_get_triggerdef(t.oid))
+                      FROM pg_trigger t
+                      WHERE t.tgrelid = c.oid AND NOT t.tgisinternal
+                      ORDER BY t.tgname::text COLLATE \"C\") AS triggers,
+                ARRAY(SELECT format('%s %s %s', con.conname, con.convalidated,
+                                    pg_get_constraintdef(con.oid))
+                      FROM pg_constraint con
+                      WHERE con.conrelid = c.oid
+                      ORDER BY con.conname::text COLLATE \"C\") AS constraints,
+                ARRAY(SELECT format('%s %s %s %s', ic.relname, i.indisvalid, i.indisready,
+                                    pg_get_indexdef(i.indexrelid))
+                      FROM pg_index i
+                      JOIN pg_class ic ON ic.oid = i.indexrelid
+                      WHERE i.indrelid = c.oid
+                      ORDER BY ic.relname::text COLLATE \"C\") AS indexes
          FROM pg_class c
          WHERE c.relnamespace = 'public'::regnamespace
            AND c.relkind IN ('r', 'p', 'f', 'S') AND NOT c.relispartition",
@@ -170,16 +205,19 @@ async fn catalog(tx: &mut Transaction<'_, Postgres>) -> Result<Catalog, CompareE
     .fetch_all(&mut **tx)
     .await?;
     let mut catalog = Catalog::default();
-    for (name, is_sequence, key, names, columns) in relations {
-        if is_sequence {
-            catalog.sequences.insert(name);
+    for row in relations {
+        if row.is_sequence {
+            catalog.sequences.insert(row.name);
         } else {
             let relation = Relation {
-                key,
-                names,
-                columns,
+                key: row.key,
+                names: row.names,
+                columns: row.columns,
+                triggers: row.triggers,
+                constraints: row.constraints,
+                indexes: row.indexes,
             };
-            catalog.tables.insert(name, relation);
+            catalog.tables.insert(row.name, relation);
         }
     }
     Ok(catalog)
@@ -317,6 +355,16 @@ pub async fn compare(
         result.tables += 1;
         let problem = match (here.tables.get(table), there.tables.get(table)) {
             (Some(a), Some(b)) if a.columns == b.columns && a.key == b.key => {
+                for (same, schema_problem) in [
+                    (a.triggers == b.triggers, "other triggers on"),
+                    (a.constraints == b.constraints, "other constraints on"),
+                    (a.indexes == b.indexes, "other indexes on"),
+                ] {
+                    if !same {
+                        result.differences += 1;
+                        write(format!("{schema_problem} table {table}"))?;
+                    }
+                }
                 let rule = RULES
                     .iter()
                     .find(|rule| rule.table == table)
