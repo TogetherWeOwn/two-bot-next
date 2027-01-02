@@ -98,10 +98,36 @@ impl Discord {
     /// Accept the bot and send what it has not confirmed. Returns once the bot
     /// has queued all of it: a heartbeat request is answered in order.
     async fn deliver(&self, resumed: bool) -> (Value, WebSocketStream<tokio::net::TcpStream>) {
-        let (stream, _) = self.listener.accept().await.unwrap();
-        let (_, mut ws) = ServerBuilder::new().accept(stream).await.unwrap();
-        let hello = json!({"op":10,"d":{"heartbeat_interval":45000}});
-        ws.send(Message::text(hello.to_string())).await.unwrap();
+        // Twilight gives up on connect after 10 s; under load, accept can finish
+        // after that socket was closed, so hello hits BrokenPipe before the retry
+        // connects. Retry only peer closes before hello is delivered.
+        let hello = json!({"op":10,"d":{"heartbeat_interval":45000}}).to_string();
+        let mut retry_until = None;
+        let mut ws = loop {
+            let (stream, _) = match retry_until {
+                Some(deadline) => tokio::time::timeout_at(deadline, self.listener.accept())
+                    .await
+                    .expect("the bot reconnects after closing before hello")
+                    .unwrap(),
+                None => self.listener.accept().await.unwrap(),
+            };
+            let handshake = match ServerBuilder::new().accept(stream).await {
+                Ok((_, mut ws)) => ws.send(Message::text(hello.clone())).await.map(|()| ws),
+                Err(error) => Err(error),
+            };
+            match handshake {
+                Ok(ws) => break ws,
+                Err(error) if closed_before_hello(&error) => {
+                    let deadline = *retry_until.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + Duration::from_secs(20)
+                    });
+                    if tokio::time::Instant::now() >= deadline {
+                        panic!("the bot kept closing before hello: {error}");
+                    }
+                }
+                Err(error) => panic!("failed to accept the bot: {error}"),
+            }
+        };
         let opened = loop {
             let packet = read(&mut ws).await;
             if packet["op"] == 2 || packet["op"] == 6 {
@@ -122,6 +148,20 @@ impl Discord {
         while read(&mut ws).await["d"] != last {}
         (opened, ws)
     }
+}
+
+fn closed_before_hello(error: &tokio_websockets::Error) -> bool {
+    matches!(
+        error,
+        tokio_websockets::Error::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+    )
 }
 
 async fn read(ws: &mut WebSocketStream<tokio::net::TcpStream>) -> Value {
