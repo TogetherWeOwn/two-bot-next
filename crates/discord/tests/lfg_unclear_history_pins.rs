@@ -713,7 +713,7 @@ async fn closing_an_unposted_post_records_audit_warn_and_metric() {
         .expect("retained post");
     assert_eq!(saved.status, LfgStatus::Closed);
     assert_eq!(saved.message_id, None);
-    assert!(suppressed_count() >= before + 1);
+    assert!(suppressed_count() > before);
 
     let audits: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT action, outcome, reason FROM announcements_audit_log
@@ -841,7 +841,7 @@ async fn close_ended_on_unposted_post_records_audit_warn_and_metric() {
         .expect("retained post");
     assert_eq!(saved.status, LfgStatus::Closed);
     assert_eq!(saved.message_id, None);
-    assert!(suppressed_count() >= before + 1);
+    assert!(suppressed_count() > before);
 
     let audits: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT action, outcome, reason FROM announcements_audit_log
