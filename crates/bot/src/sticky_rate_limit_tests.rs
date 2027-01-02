@@ -140,7 +140,7 @@ impl World {
         assert_eq!(self.posts().len(), 1);
     }
 
-    fn texts(&self) -> Vec<String> {
+    pub(super) fn texts(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
         state.channel.iter().map(|sent| sent.1.clone()).collect()
     }

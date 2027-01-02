@@ -55,12 +55,34 @@ async fn no_post_during(command: &str, slow: bool, another_process: bool) {
     let other = bot(world.pool(), &world.rest);
     let bot = if another_process { &other } else { &world.bot };
     let outcome = message_during(&world, bot, command).await;
-    assert_eq!(outcome, ActivityOutcome::Held);
-    assert_eq!(
-        world.posts().len(),
-        0,
-        "{command}, {slow}, {another_process}"
-    );
+    if slow {
+        assert_eq!(outcome, ActivityOutcome::Held);
+        assert_eq!(
+            world.posts().len(),
+            0,
+            "{command}, {slow}, {another_process}"
+        );
+    } else {
+        // Without the trigger delay, a fast command commit can finish before
+        // the 10 ms poll observes the defer callback and calls `world.say()`.
+        // Never allow the old sticky text to be posted in any case.
+        let texts = world.texts();
+        assert!(
+            texts.iter().all(|text| text != "rules"),
+            "old sticky posted during {command}, {another_process}: {texts:?}"
+        );
+        let held = outcome == ActivityOutcome::Held && world.posts().is_empty();
+        let after_update = command == "sticky"
+            && outcome == ActivityOutcome::Reposted
+            && texts == ["chat", "new rules"];
+        let after_remove = command == "sticky-remove"
+            && outcome == ActivityOutcome::None
+            && world.posts().is_empty();
+        assert!(
+            held || after_update || after_remove,
+            "unexpected {outcome:?} during {command}, {another_process}: {texts:?}"
+        );
+    }
     if command == "sticky" {
         world.wait_for(&["chat", "new rules"]).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
