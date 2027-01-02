@@ -13,11 +13,13 @@ pub(crate) const USAGE: &str = "\
       Queue the purge of each server that the previous database no longer keeps.
       Dry run by default: print totals, write nothing.
       Refuses once the gateway has started on the restored database.
-      --execute repeats and verifies; requires TWO_ERASURE_ACTOR (max 120).
+      --execute repeats and verifies; requires nonblank TWO_ERASURE_ACTOR (max 120 UTF-8 bytes, no control characters).
       Env: TWO_DATABASE_URL (the restored database) and TWO_PREVIOUS_DATABASE_URL
       (the one in use until the restore; only read). Both required.
       See docs/onboarding-operator-guide.md#restored-databases.
 ";
+
+const ACTOR_ERROR: &str = "repeat-privacy: --execute requires a nonblank TWO_ERASURE_ACTOR (max 120 UTF-8 bytes, no control characters)";
 
 pub(crate) async fn dispatch(args: &[String]) -> i32 {
     let execute = match args {
@@ -37,7 +39,7 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
         _ if !execute => ErasureMode::DryRun,
         Some(actor) => ErasureMode::Execute { actor },
         None => {
-            eprintln!("repeat-privacy: --execute requires a nonempty TWO_ERASURE_ACTOR (max 120 characters, no control characters)");
+            eprintln!("{ACTOR_ERROR}");
             return 2;
         }
     };
@@ -102,5 +104,27 @@ fn advice(error: &RepeatError) -> &'static str {
              docs/onboarding-operator-guide.md#restored-databases"
         }
         _ => "Do not start the gateway on this database",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_privacy_actor_limit_and_messages_use_utf8_bytes() {
+        let max_len = 128 - ACTOR_PREFIX.len();
+        assert_eq!(max_len, 120);
+        assert!(USAGE
+            .contains("nonblank TWO_ERASURE_ACTOR (max 120 UTF-8 bytes, no control characters)"));
+        assert!(ACTOR_ERROR
+            .contains("nonblank TWO_ERASURE_ACTOR (max 120 UTF-8 bytes, no control characters)"));
+        assert!(!ACTOR_ERROR.contains("characters,"));
+        let ok = "é".repeat(60);
+        let too_long = "é".repeat(61);
+        assert_eq!(ok.len(), 120);
+        assert_eq!(too_long.len(), 122);
+        assert!(crate::erasure_cli::validate_actor(&ok, max_len));
+        assert!(!crate::erasure_cli::validate_actor(&too_long, max_len));
     }
 }
