@@ -223,7 +223,7 @@ impl Flow {
 
     /// Run the final segment of the flow and emit `interaction_completed`
     /// inside the flow's span and task-local scope.
-    pub async fn finish_with<F: Future>(self, work: F) -> F::Output {
+    pub fn finish_with<F: Future>(self, work: F) -> impl Future<Output = F::Output> {
         let mut guard = self.guard;
         let state = Arc::clone(&guard.state);
         let span = guard.span.clone();
@@ -247,13 +247,13 @@ impl Flow {
                 }
             }
         };
-        SCOPE.scope(state, flow).instrument(span).await
+        SCOPE.scope(state, flow).instrument(span)
     }
 }
 
 /// Run `work` as one flow. See the module docs.
-pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
-    Flow::new(meta).finish_with(work).await
+pub fn run<F: Future>(meta: FlowMeta, work: F) -> impl Future<Output = F::Output> {
+    Flow::new(meta).finish_with(work)
 }
 
 /// Bot release version (one workspace version) on every flow line.
