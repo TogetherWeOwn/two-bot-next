@@ -2100,7 +2100,9 @@ fn waiting_reaction(event_id: &str, member: &str, panel_id: &str) -> SelfRoleAud
 async fn a_waiting_reaction_of_a_deleted_member_is_erased_after_restore() {
     let (previous, restored) = (Database::new().await, Database::new().await);
     let member = DELETED.member;
+    let bystander = "123456789012345699";
     previous.joins(GUILD, member).await;
+    previous.joins(GUILD, bystander).await;
     let store = SelfRoleStore::new(previous.pool().clone());
     let plain = waiting_reaction("reaction:gateway:sess:1", member, "panel-a");
     let exclusive = waiting_reaction("reaction:gateway:sess:2", member, "panel-b");
@@ -2169,6 +2171,7 @@ async fn a_waiting_reaction_of_a_deleted_member_is_erased_after_restore() {
     );
     assert_eq!(audit_count().await, 0);
     assert!(restored.joined(GUILD, member).await.is_empty());
+    assert_eq!(restored.joined(GUILD, bystander).await.len(), 1);
 
     let again = repeat_after_restore(&restored.db, &previous.db, EXECUTE)
         .await
@@ -2183,8 +2186,10 @@ async fn a_waiting_reaction_of_a_deleted_member_is_erased_after_restore() {
 async fn a_claimed_or_modified_reaction_still_blocks_repeat_privacy() {
     let (previous, restored) = (Database::new().await, Database::new().await);
     let member = DELETED.member;
+    let bystander = "123456789012345699";
     let event_id = "reaction:gateway:sess:1";
     previous.joins(GUILD, member).await;
+    previous.joins(GUILD, bystander).await;
     let store = SelfRoleStore::new(previous.pool().clone());
     let waiting = waiting_reaction(event_id, member, "panel-a");
     store
@@ -2284,7 +2289,9 @@ async fn a_claimed_or_modified_reaction_still_blocks_repeat_privacy() {
         .await
         .unwrap();
     assert_eq!(done.deletions, 1);
+    assert_eq!(done.servers, 0);
     assert!(restored.joined(GUILD, member).await.is_empty());
+    assert_eq!(restored.joined(GUILD, bystander).await.len(), 1);
 
     previous.close().await;
     restored.close().await;
