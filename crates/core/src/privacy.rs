@@ -95,6 +95,28 @@ pub async fn analytics_refused_in(
     .await
 }
 
+/// True when a user-deletion request for this `(guild_id, member_id)` completed
+/// at or after `began_at_ms`. Call after taking the writer's table lock under
+/// `READ COMMITTED` so a deletion that committed before the lock is visible.
+pub async fn deleted_since_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+    began_at_ms: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM retention_deletion_requests
+                        WHERE guild_id = $1 AND user_id = $2
+                          AND status = 'completed'
+                          AND completed_at >= to_timestamp($3::double precision / 1000))",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(began_at_ms)
+    .fetch_one(connection)
+    .await
+}
+
 /// True when the event's family is disabled for the guild. Events outside
 /// every family are never disabled. A missing settings row means enabled.
 pub async fn category_disabled_in(

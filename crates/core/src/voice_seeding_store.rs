@@ -6,7 +6,7 @@ use time::{Date, OffsetDateTime};
 use crate::funnel::format_iso_millis;
 use crate::leveling::{season_id_for_ms, XpAward};
 use crate::leveling_store::{credit_voice_seeding, lock_member_row, LevelingStoreError};
-use crate::privacy::{analytics_refused_in, lock_member_change, suppressed_in};
+use crate::privacy::{analytics_refused_in, deleted_since_in, lock_member_change, suppressed_in};
 use crate::voice_seeding::{
     qualified_starter_day, solo_days, SoloFlush, SparkCandidate, SOLO_VOICE_DAILY_CAP_MINUTES,
     SPARK_MIN_OVERLAP_SECONDS, SPARK_MIN_SOLO_LEAD_SECONDS,
@@ -70,6 +70,14 @@ async fn begin_credit<'a>(
     )
     .execute(&mut *tx)
     .await?;
+    // Checked after the table locks so a deletion request committed before
+    // this transaction acquired them is visible under READ COMMITTED (#3880).
+    for &(member, began_at_ms) in members {
+        let began_at_ms = i64::try_from(began_at_ms).unwrap_or(i64::MAX);
+        if deleted_since_in(&mut tx, guild, &member.to_string(), began_at_ms).await? {
+            return Ok(None);
+        }
+    }
     Ok(Some(tx))
 }
 

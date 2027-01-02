@@ -569,6 +569,9 @@ async fn insert(
                       AND NOT EXISTS (SELECT 1 FROM privacy_opt_out_audit a WHERE a.guild_id = $1
                         AND a.member_id = person.id
                         AND a.opted_out_at >= to_timestamp(e.observed_ms::double precision / 1000))
+                      AND NOT EXISTS (SELECT 1 FROM retention_deletion_requests d WHERE d.guild_id = $1
+                        AND d.user_id = person.id AND d.status = 'completed'
+                        AND d.completed_at >= to_timestamp(e.observed_ms::double precision / 1000))
                 )::integer END
             FROM jsonb_to_recordset($2::jsonb) AS e(
                 event_type text, user_id text, dedup_key text, observed_ms bigint,
@@ -586,6 +589,11 @@ async fn insert(
                   SELECT 1 FROM privacy_opt_out_audit a WHERE a.guild_id = $1
                     AND a.member_id IN (e.user_id, e.target_id)
                     AND a.opted_out_at >= to_timestamp(e.observed_ms::double precision / 1000)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM retention_deletion_requests d WHERE d.guild_id = $1
+                    AND d.user_id IN (e.user_id, e.target_id) AND d.status = 'completed'
+                    AND d.completed_at >= to_timestamp(e.observed_ms::double precision / 1000)
               )
             ON CONFLICT (dedup_key) DO NOTHING
             RETURNING received_at, event_time

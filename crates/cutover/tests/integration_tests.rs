@@ -27,6 +27,7 @@ mod retention_community_facts;
 mod retention_deadline;
 mod retention_deferral_dry_run_acceptance;
 mod retention_dry_run_projection;
+mod retention_erasure_fence;
 mod retention_fk_fences;
 mod retention_guild_purge_guard;
 mod retention_rank_lock_order;

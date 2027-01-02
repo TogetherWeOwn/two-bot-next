@@ -51,7 +51,7 @@ use super::leveling::{
     RewardConfigError, VoiceSeedingRank, XpAward, XpSource, AWARD_COOLDOWN_SECONDS, MAX_STORED_XP,
     MESSAGE_DAILY_CAP_XP, MESSAGE_SHORT_MIN_LEN, MESSAGE_XP, VOICE_DAILY_CAP_XP,
 };
-use super::privacy::analytics_refused_in;
+use super::privacy::{analytics_refused_in, deleted_since_in};
 
 /// Leveling runtime failure: invalid input vs database error.
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +91,12 @@ async fn begin_award(
     )
     .execute(&mut *tx)
     .await?;
+    // Checked after the table locks so a deletion request committed before
+    // this transaction acquired them is visible under READ COMMITTED (#3880).
+    if deleted_since_in(&mut tx, guild_id, member_id, began_at_ms).await? {
+        tx.rollback().await?;
+        return Ok(None);
+    }
     Ok(Some(tx))
 }
 
