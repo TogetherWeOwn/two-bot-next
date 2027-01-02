@@ -4,7 +4,7 @@
 //! Never format a request builder, provider body, or transport error here: any
 //! of them may contain the member's OAuth token.
 
-use super::{is_definitive_rejection, ActionExecutor, CallbackAdmission, LaneVerdict, RawResponse};
+use super::{is_definitive_rejection, ActionExecutor, AttemptPolicy, LaneVerdict, RawResponse};
 use crate::ratelimit_guard::GuardError;
 use serde::Deserialize;
 use std::time::Duration;
@@ -204,7 +204,7 @@ impl ActionExecutor {
         })?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let (response, _) = self
-            .send_get_attempt(&request, None, deadline, CallbackAdmission::RecoverReady)
+            .send_get_attempt(&request, None, deadline, AttemptPolicy::RecoverReady)
             .await
             .map_err(|error| Self::map_member_transport_error(error, timeout_ms))?;
         if let Some(error) = member_status_error(&response) {
@@ -235,7 +235,7 @@ impl ActionExecutor {
                 &request,
                 None,
                 deadline,
-                CallbackAdmission::RecoverReady,
+                AttemptPolicy::RecoverReady,
                 |response| {
                     if let Some(error) = member_status_error(response) {
                         tracing::warn!(code = error.code.as_str(), reason = %error.log_reason,
