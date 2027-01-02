@@ -4263,7 +4263,8 @@ async fn the_bot_reads_the_last_rows_before_it_identifies() {
             was_asked.expect("the bot asks for a session").unwrap();
             lock.rollback().await.unwrap();
             if stored == Stored::AfterIdentify {
-                old.ends_refused(member, (None, now_ms)).await;
+                old.commit = Commit::Backlog;
+                old.receive(member, (None, now_ms)).await;
             }
             answer.send(()).unwrap();
             let last_frame = async {
