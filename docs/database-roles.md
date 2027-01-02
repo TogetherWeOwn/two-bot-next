@@ -15,7 +15,7 @@ holds no membership path into the migrator group.
 | --- | --- | --- | --- | --- | --- |
 | `two_bot_migrator` | CONNECT, CREATE; no TEMP | Owner (DDL) | Owner | Owner | Owner |
 | `two_bot_runtime` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | Ordinary tables: SELECT, INSERT, UPDATE, DELETE; admission lanes: SELECT, INSERT, UPDATE only | USAGE, SELECT; no UPDATE | No access |
-| `two_web_reader` | CONNECT; no CREATE/TEMP | No access | No access | No access | USAGE; SELECT on eleven reviewed views |
+| `two_web_reader` | CONNECT; no CREATE/TEMP | No access | No access | No access | USAGE; SELECT on the reviewed views |
 | `two_bot_migrator_ro` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | SELECT on ordinary tables, admission lanes and SQLx ledger; no DML, no access to `runtime_only` tables | No access | USAGE; no view or function access |
 
 The owner-grant journal (`voice_owner_grants`) is an ordinary `table`-kind
@@ -55,6 +55,12 @@ expiry. It grants no runtime UPDATE, TRUNCATE or grant option. Restore can
 clear the table; the website reader, read-only migrator and PUBLIC cannot
 access it. These grants do not register a collector, install a heat view or
 change the web contract version.
+
+`member_leaderboard_opt_outs` is a `legacy_view` over the Discord rows of
+`leaderboard_hides` for bot releases before migration 0511. Runtime may select, insert
+and delete through it, and the view itself refuses every read but the older
+`/privacy` statements. It is in `public`, so the website reader has no access. A later
+migration may drop it once no such release can come back.
 
 `retention_alerts` and `retention_purge_checks` are `runtime_only`. The runtime has the
 same rights as on an ordinary table. Migration 0513 grants them itself, so the bot can use both

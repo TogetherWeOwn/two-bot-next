@@ -608,6 +608,12 @@ async fn cmd_restore(args: &[String]) -> i32 {
             for (table, count) in &report.initialized_tables {
                 eprintln!("restore: WARNING: {table}: initialized {count} schema-required baseline row(s), not archived data");
             }
+            if report.queued_guild_purges > 0 {
+                eprintln!(
+                    "restore: {} server purge(s) queued: the target had purged or queued these servers, and the archive may be older. The bot deletes them only once Discord confirms it is out. Keep the website stopped until the queue is empty (runbook: Restore a backup)",
+                    report.queued_guild_purges
+                );
+            }
             if report.missing_member_ban_ownership {
                 eprintln!(
                     "restore: old v3 dump has no member-ban ownership; acceptance not inferred"
