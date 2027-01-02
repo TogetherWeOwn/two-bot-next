@@ -915,6 +915,62 @@ class MusicDeployTest(unittest.TestCase):
                 with self.subTest(settings=unsafe), mock.patch.object(music, "_open", settings(explicit_null, unsafe)), self.assertRaises(music.Refused):
                     music.verify_followups("staging", SHA, "music staging run 42")
 
+    def test_observability_requires_logs_traces_and_query_redaction(self):
+        valid = {
+            "enabled": True,
+            "redact_query_string": True,
+            "head_sampling_rate": 1,
+            "logs": {"enabled": True, "invocation_logs": True, "head_sampling_rate": 1},
+            "traces": {"enabled": True, "head_sampling_rate": 0.1},
+        }
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
+
+        def answer(payload, raw=None):
+            def open_settings(request):
+                return io.BytesIO(raw if raw is not None else json.dumps(payload).encode())
+            return open_settings
+
+        with mock.patch.dict("os.environ", env):
+            for worker in ("two-bot-next-production", "two-music-production"):
+                for obs in (
+                    valid,
+                    valid | {"head_sampling_rate": 1.0, "issues": {"enabled": True}},
+                ):
+                    with mock.patch.object(music, "_open", answer({"success": True, "result": {"observability": obs}})):
+                        music.verify_worker_observability(worker)
+
+            for unsafe in (
+                {},
+                {"observability": None},
+                {"observability": valid | {"enabled": False}},
+                {"observability": valid | {"redact_query_string": False}},
+                {"observability": valid | {"head_sampling_rate": 0.5}},
+                {"observability": valid | {"head_sampling_rate": True}},
+                {"observability": valid | {"logs": {"enabled": False, "invocation_logs": True, "head_sampling_rate": 1}}},
+                {"observability": valid | {"logs": {"enabled": True, "invocation_logs": False, "head_sampling_rate": 1}}},
+                {"observability": valid | {"logs": {"enabled": True, "invocation_logs": True, "head_sampling_rate": 0.1}}},
+                {"observability": valid | {"traces": {"enabled": False, "head_sampling_rate": 0.1}}},
+                {"observability": valid | {"traces": {"enabled": True, "head_sampling_rate": 0}}},
+                {"observability": valid | {"traces": {"enabled": True, "head_sampling_rate": 0.5}}},
+            ):
+                with self.subTest(result=unsafe), mock.patch.object(music, "_open", answer({"success": True, "result": unsafe})):
+                    with self.assertRaises(music.Refused):
+                        music.verify_worker_observability("two-music-production")
+
+            with mock.patch.object(music, "_open", answer({"success": False, "result": {"observability": valid}})):
+                self.assertRaises(music.Refused, music.verify_worker_observability, "two-bot-next-production")
+            with mock.patch.object(music, "_open", answer({"success": True, "errors": [{"code": 1}], "result": {"observability": valid}})):
+                self.assertRaises(music.Refused, music.verify_worker_observability, "two-bot-next-production")
+            with mock.patch.object(music, "_open", answer(None, raw=b" " * 65537)):
+                self.assertRaises(music.Refused, music.verify_worker_observability, "two-bot-next-production")
+            self.assertRaises(music.Refused, music.verify_worker_observability, "two-bot-next-staging")
+
+            with mock.patch.object(music, "verify_worker_observability") as verify:
+                self.assertEqual(music.main(["observability", "--worker", "two-bot-next-production"]), 0)
+                verify.assert_called_once_with("two-bot-next-production")
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                music.main(["observability", "--worker", "other"])
+
     def test_production_config_limits_playback_to_one_player(self):
         config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())
         production, staging = config["env"]["production"], config["env"]["staging"]
