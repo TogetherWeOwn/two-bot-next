@@ -358,6 +358,43 @@ pub async fn begin_event_reminder_delivery_if(
     Ok(admitted)
 }
 
+/// Give back the claim of this start, so that a later run can try again. Only for
+/// a POST that the send lane refused: it never reached Discord. The retained fact
+/// goes too if this claim wrote it, and stays if an earlier start did.
+pub async fn give_back_event_reminder(
+    pool: &PgPool,
+    guild: &str,
+    event: &EventReminder,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_guild(&mut tx, guild).await?;
+    sqlx::query(
+        "WITH given_back AS (
+             DELETE FROM automation_audit_log
+              WHERE id = 'event:reminder:' || $1 || ':' || $2 || ':' || $3
+                AND action = 'rsvp.reminder_start'
+             RETURNING id, guild_id, target_key, created_at
+         )
+         DELETE FROM automation_audit_log d USING given_back g
+          WHERE d.id = 'event:reminder:' || $1 || ':' || $2
+            AND d.action = 'rsvp.reminder_attempt'
+            AND d.created_at = g.created_at
+            AND NOT EXISTS (
+                SELECT 1 FROM automation_audit_log s
+                 WHERE s.guild_id = g.guild_id AND s.target_key = g.target_key
+                   AND s.action = 'rsvp.reminder_start'
+                   AND s.created_at = g.created_at
+                   AND s.id <> g.id
+            )",
+    )
+    .bind(guild)
+    .bind(&event.event_id)
+    .bind(&event.starts_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
 /// Delete the start rows that no longer block anything. The ten minutes over the
 /// longest lead keep a start on record while another host's clock runs behind.
 pub async fn delete_passed_reminder_starts(

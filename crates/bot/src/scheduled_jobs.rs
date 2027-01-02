@@ -81,6 +81,10 @@ mod confirmed_cleanup_tests;
 #[path = "event_reminder_refresh_tests.rs"]
 mod event_reminder_refresh_tests;
 
+#[cfg(test)]
+#[path = "event_reminder_lane_race_tests.rs"]
+mod event_reminder_lane_race_tests;
+
 /// The supervised ticker for the configured guild, or `None` while
 /// `TWO_AUTOMATIONS` is off (legacy only started the scheduler when automations
 /// were enabled, and a disabled scheduler fired zero jobs) or the boot
@@ -414,6 +418,7 @@ async fn remind_event_attendees(
 ) -> Result<(), ErrorClass> {
     use two_bot_core::event_reminder_store::{
         begin_event_reminder_delivery_if, delete_passed_reminder_starts, due_event_reminders_among,
+        give_back_event_reminder,
     };
 
     let due = due_event_reminders_among(pool, guild, clock(), Some(ready))
@@ -474,8 +479,17 @@ async fn remind_event_attendees(
                 Err(error) if error.is_admission_blocked() && has_started() => {
                     ("failed", Some("reminder_window_closed"))
                 }
+                Err(error) if error.is_admission_blocked() => {
+                    tracing::warn!(
+                        "event reminder refused by the send lane; the attempt is given back"
+                    );
+                    give_back_event_reminder(pool, guild, &event)
+                        .await
+                        .map_err(reminder_database)?;
+                    continue;
+                }
                 Err(error) => (
-                    if error.proves_no_effect() || error.is_admission_blocked() {
+                    if error.proves_no_effect() {
                         "failed"
                     } else {
                         "delivery_uncertain"
