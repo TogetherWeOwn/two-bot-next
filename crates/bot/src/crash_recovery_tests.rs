@@ -118,7 +118,10 @@ async fn schedule_hourly() {
 
 static REMINDER: Lane = Lane {
     name: "event_reminder",
-    aged: &[("scheduled_events", &["starts_at"])],
+    aged: &[
+        ("scheduled_events", &["starts_at"]),
+        ("automation_audit_log", &["created_at"]),
+    ],
     seed: |pool, _| {
         Box::pin(async move {
             let now = now_ms();

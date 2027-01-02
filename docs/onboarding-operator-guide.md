@@ -559,12 +559,19 @@ Before the gateway starts on the restored database:
    [Before the bot starts on a restored database](rollback-delta.md#before-the-bot-starts-on-a-restored-database)
    says.
 
-Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
-the choices in the previous database for the latest. It refuses and changes nothing once
-the gateway has run on the restored database, also after an erasure or a cleared session.
-Do not import an empty file to get past that. If the gateway started before you repeated
-everything, stop it, restore the backup into another database and begin again at step 1.
-That loses what was stored since the start, also later choices.
+Then copy the current leaderboard choices from the previous database, as step 2 of
+[Reconcile and reopen](runbook.md#reconcile-and-reopen) says, and start the gateway only
+at its step 3. The copy comes after every step above and the rollback import below,
+because an erasure deletes the member's hides. An erasure run after the copy would
+remove a hide that a member saved after their deletion request. After the copy, do not run
+`repeat-privacy` again or repeat an erasure from before the restore. `repeat-privacy`
+also takes the choices in the previous database for the latest, and refuses and changes
+nothing once the gateway has run on the restored database, also after an erasure or a
+cleared session. Do not import an empty file to get past that. If the gateway started
+before you repeated everything, stop it, restore the backup into another database and
+begin again at step 1. That loses what was stored since the start, also later choices.
+If `repeat-privacy` ran again after the copy anyway, keep the boards closed and do
+that step 2 again.
 
 `repeat-privacy` does this:
 
@@ -636,6 +643,11 @@ only queues these purges. If step 3 refuses with `the restored database knows of
 changes than the previous one`, somebody stored an opt-out on the restored database, or the
 URLs are swapped. Steps 6 and 7 stay. If the previous database was in use since the backup,
 expect that such a database does not pass step 7.
+
+Exit 0 or 3 from `rollback-delta import --apply` means the import committed. Exit 3
+means some rows were omitted. Review the [divergent rows](rollback-delta.md#what-an-import-changes)
+without editing them by hand. Start the bot on the restored database only if
+`rollback-delta compare` in step 7 exits with code 0.
 
 At startup, the bot can resume only if the saved session’s last refresh
 (`gateway_sessions.updated_at`) is at most 15 minutes old and Discord accepts the

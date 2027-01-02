@@ -54,10 +54,63 @@ by guild and entry ID. Later slices
 add columns with `ADD COLUMN IF NOT EXISTS` and reuse that index rather than
 adding a second unique constraint.
 
+Discord can also send an event again under a new sequence, or to a second
+connection. Those have a different delivery key, so the key also ends in two short
+hashes: what the event is about, and what it says. No text from a message is in them,
+and neither are inviters. The hash of a message edit covers only the edit time in
+microseconds, whether the message is pinned, its flags and its number of embeds. The
+hash of a new poll covers only the IDs of the message and its author, and that of an
+AutoMod action only its IDs and action type. For other compared events, the writer hashes
+the original dispatch payload before the Discord library can discard unfamiliar fields.
+For a thread membership batch, it hashes each added member's full entry or each removed
+member's ID separately. Changes to a neighbor in the batch do not affect that hash.
+The order of the JSON
+fields makes no difference. The hashes are deleted with the row. An invite whose inviter
+is unknown or opted out gets no hashes, because one would be made from its code.
+
+Before an insert, the writer looks at the events about the same thing. An event equal to
+the one right before it, within 300 seconds, is the same event and is not stored again.
+A real second time has something different in between: a member who is banned twice
+was unbanned first.
+
+That is only true if nothing in between is missing. So an event that can happen twice,
+such as a ban, a reaction or a leave, repeats only an event that the running bot got in
+the same session and saved, with no break since. A break is a restart, a new session,
+a hole in the sequence, an outage of the server, a full queue, a failed save, or an event
+that the bot passes over because it catches up after an erasure or a restore. After a
+break the event counts again, because the bot may have missed the unban. A copy then
+counts again too, and so does the copy that a second connection gets. An event with an
+ID or time of its own, such as a new channel, a deletion or an edit, is known after a
+break and from another connection as well. Nothing is compared with rows from before
+the last change of the server's analytics settings.
+
+A role or guild change or a bot member update can hide an unban, a reaction removal
+or a withdrawn vote. These events restart the comparison for bans, reactions and
+poll votes. Channel updates also restart reaction and vote comparisons across the
+guild because a category can affect other channels. This can let a late copy through
+even if access stayed the same. A thread update restarts the comparison for that
+thread’s membership updates because reopening it can repeat the original join time.
+
+Reaction clears are stored with the gateway commit, which can be later than the
+reactions around them. So the reaction writer notes a clear when it arrives, and a
+reaction on that message counts again after it.
+
+For some kinds a repeat and a real second event look the same with nothing recorded in
+between. They count for each delivery, so a real one is never lost:
+webhook and integration list changes, pin changes, voice effects, thread list
+syncs, server snapshots, removals of the bot from the server, automod actions without a
+message ID, message updates without an edit time or an author, invites without hashes,
+and reaction clears. A server snapshot lies between two removals, but a restart records
+one too, so it cannot tell them apart.
+
+Discord sends the old edit time again when something else about a message changes. So
+two updates in a row count as one if they have the same edit time, pinned state, flags
+and number of embeds, as when only the text of a link preview changed.
+
 Live voice and presence capture requires `TWO_VOICE_PRESENCE_CAPTURE=1` and
 `TWO_RETENTION_MODE=execute`.
 Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped writer
-deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
+deduplicates as described above, queuing 2,048 rows and writing 256 per five seconds.
 
 Capture also covers `room_created`, `room_renamed`, `room_deleted` and `room_peak`.
 Peaks count up to 256 occupants. A larger room stores no peak row, and `/readyz` stops reporting

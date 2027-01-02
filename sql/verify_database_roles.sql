@@ -39,7 +39,7 @@ table_grants(role_name, oid, privilege) AS (
     CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) p(name)
     WHERE o.kind IN ('table', 'runtime_only')
        OR (o.kind = 'admission' AND p.name <> 'DELETE')
-       OR (o.kind = 'retained_aggregate' AND p.name <> 'UPDATE')
+       OR (o.kind IN ('retained_aggregate', 'legacy_view') AND p.name <> 'UPDATE')
     UNION ALL
     SELECT 'two_web_reader', oid, 'SELECT' FROM objects WHERE kind = 'view'
     UNION ALL
@@ -48,7 +48,7 @@ table_grants(role_name, oid, privilege) AS (
     UNION ALL
     SELECT 'two_bot_migrator', o.oid, p.name FROM objects o
     CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) p(name)
-    WHERE o.kind IN ('table', 'runtime_only', 'admission', 'ledger', 'view', 'migrator', 'retained_aggregate')
+    WHERE o.kind IN ('table', 'runtime_only', 'admission', 'ledger', 'view', 'legacy_view', 'migrator', 'retained_aggregate')
 ),
 -- System objects have ordinary PUBLIC catalog access. Compare additional grants
 -- with initdb's immutable PUBLIC baseline, not the possibly drifted current ACL.
@@ -179,7 +179,7 @@ findings AS (
     FROM objects o JOIN relations c ON c.oid = o.oid WHERE o.kind <> 'function'
       AND (c.relowner IS DISTINCT FROM (SELECT oid FROM roles WHERE rolname = 'two_bot_migrator')
         OR NOT ((o.kind IN ('table', 'runtime_only', 'admission', 'ledger', 'migrator', 'retained_aggregate') AND c.relkind IN ('r', 'p'))
-          OR (o.kind = 'view' AND c.relkind = 'v') OR (o.kind = 'sequence' AND c.relkind = 'S')))
+          OR (o.kind IN ('view', 'legacy_view') AND c.relkind = 'v') OR (o.kind = 'sequence' AND c.relkind = 'S')))
     UNION ALL
     SELECT 'sequence owner differs: ' || c.oid::regclass::text FROM relations c JOIN sequences s ON s.oid = c.oid
     WHERE c.relowner IS DISTINCT FROM (SELECT oid FROM roles WHERE rolname = 'two_bot_migrator')

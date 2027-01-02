@@ -99,7 +99,15 @@ impl Discord {
             },
         );
         let runtime = bench.runtime(executor);
-        lost_session::run_with(bench, runtime, Some(leveling), &self.url, &self.url).await
+        lost_session::run_with(
+            bench,
+            runtime,
+            Some(leveling),
+            &self.url,
+            &self.url,
+            |_, _| {},
+        )
+        .await
     }
 
     /// The old process, in `SESSION` at sequence 3. The member is in a room.

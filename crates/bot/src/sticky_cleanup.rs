@@ -5,18 +5,24 @@
 //! goes on without any further chat, and after a restart. The scheduled jobs post stickies
 //! too, so the task also looks for rows that nobody told it about.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use sqlx::PgPool;
 use tokio::sync::Notify;
 use tracing::warn;
 use two_bot_core::{
     funnel::now_millis_for_test,
-    sticky::{store, CleanupFailure, StickyAudit, StickyAuditAction, StickyAuditOutcome},
+    sticky::{
+        store, CleanupFailure, StickyAudit, StickyAuditAction, StickyAuditOutcome, UnconfirmedPost,
+    },
 };
 use two_bot_discord::repost::{finish_sticky_cleanup, GoneSticky};
 use two_bot_discord::{ActionExecutor, DiscordError};
 
+use crate::command_runtime::CommandRuntime;
 use crate::db_log::{db_class, discord_class};
 
 const CLEANUP_REASON: &str = "sticky clean-up";
@@ -103,8 +109,9 @@ impl StickyCleanup {
             let settled =
                 store::settle_sticky_post(pool, guild_id, channel_id, message_id, claim_token);
             match settled.await {
-                Ok(true) => return Ok(true),
-                Ok(false) => return refusal.map_or(Ok(false), Err),
+                Ok(UnconfirmedPost::IsSticky) => return Ok(true),
+                Ok(UnconfirmedPost::LostItsClaim) => return Ok(false),
+                Ok(UnconfirmedPost::NotSaved) => return refusal.map_or(Ok(false), Err),
                 Err(err) => warn!(
                     reason = db_class(&err),
                     "sticky post not settled; asking again before any delete"
@@ -132,20 +139,22 @@ impl StickyCleanup {
         tried
     }
 
-    /// Note what a try to delete a kept message brought. `Ok(None)` means that it is gone.
+    /// Note what a try to delete a kept message brought. `Ok(Ok(lost_claim))` means it is gone,
+    /// and `lost_claim` indicates whether deleting this orphan should trigger a repost.
     async fn settle(
         &self,
         channel_id: &str,
         message_id: &str,
         tried: &Result<GoneSticky, DiscordError>,
-    ) -> Result<Option<CleanupFailure>, sqlx::Error> {
+    ) -> Result<Result<bool, CleanupFailure>, sqlx::Error> {
         let error = match tried {
             Ok(gone) => {
-                if finish_sticky_cleanup(&self.pool, &self.guild_id, gone).await? {
+                let finished = finish_sticky_cleanup(&self.pool, &self.guild_id, gone).await?;
+                if finished.was_left_behind {
                     self.audit(channel_id, StickyAuditOutcome::Ok, message_id)
                         .await;
                 }
-                return Ok(None);
+                return Ok(Ok(finished.should_repost));
             }
             Err(error) => error,
         };
@@ -165,7 +174,7 @@ impl StickyCleanup {
             self.audit(channel_id, outcome, &format!("{message_id} {cause}"))
                 .await;
         }
-        Ok(Some(failure))
+        Ok(Err(failure))
     }
 
     async fn audit(&self, channel_id: &str, outcome: StickyAuditOutcome, reason: &str) {
@@ -183,7 +192,7 @@ impl StickyCleanup {
         }
     }
 
-    pub(crate) async fn run(self: Arc<Self>, bot_started: bool) {
+    pub(crate) async fn run(self: Arc<Self>, runtime: Weak<CommandRuntime>, bot_started: bool) {
         if bot_started {
             let mut pause = SAVE_PAUSE.0;
             while let Err(err) = store::retry_refused_cleanups(&self.pool, &self.guild_id).await {
@@ -196,7 +205,7 @@ impl StickyCleanup {
             }
         }
         loop {
-            let Err(err) = self.work().await;
+            let Err(err) = self.work(&runtime).await;
             warn!(
                 reason = db_class(&err),
                 "sticky cleanup cannot use the database; trying again"
@@ -205,7 +214,10 @@ impl StickyCleanup {
         }
     }
 
-    async fn work(&self) -> Result<std::convert::Infallible, sqlx::Error> {
+    async fn work(
+        &self,
+        runtime: &Weak<CommandRuntime>,
+    ) -> Result<std::convert::Infallible, sqlx::Error> {
         let mut lane_pause = LANE_PAUSE.0;
         loop {
             let next = store::next_cleanup(&self.pool, &self.guild_id).await?;
@@ -221,7 +233,12 @@ impl StickyCleanup {
             let settled = self
                 .settle(&old.channel_id, &old.message_id, &tried)
                 .await?;
-            if settled == Some(CleanupFailure::NotTaken) {
+            if settled == Ok(true) {
+                if let Some(runtime) = runtime.upgrade() {
+                    runtime.sticky_cleaned_up(&old.channel_id, &old.message_id);
+                }
+            }
+            if settled == Err(CleanupFailure::NotTaken) {
                 // The lane is closed for every other message too.
                 tokio::time::sleep(lane_pause).await;
                 lane_pause = LANE_PAUSE.1.min(lane_pause * 2);

@@ -55,6 +55,8 @@ mod sticky_lock_tests;
 mod sticky_rate_limit_tests;
 #[path = "sticky_save_tests.rs"]
 mod sticky_save_tests;
+#[path = "sticky_text_change_tests.rs"]
+mod sticky_text_change_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
 #[path = "sticky_under_answer_tests.rs"]
@@ -3286,6 +3288,11 @@ async fn shared_runtime_routes_leveling_once_with_legacy_visibility_and_guild_fe
         two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
             .await
             .expect("migrated test database; no credential fallback");
+    sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .bind(GUILD_S)
+        .execute(db.pool())
+        .await
+        .expect("known website hides");
     let (mock, origin) = MockRest::start(vec![204, 200, 204, 200, 204, 200, 204, 200]).await;
     let executor = ActionExecutor::with_proxy("mock-only-token".into(), Some(origin)).unwrap();
     let runtime = CommandRuntime::new(

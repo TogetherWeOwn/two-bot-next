@@ -1,0 +1,56 @@
+The tests in crates/cutover/tests/guild_dispatch_capture.rs as they are in 9ed85c667, run on two versions of the code.
+cargo test -p two-bot-cutover --test it guild_dispatch_capture -- --test-threads 1
+Run on a Boat cloud machine, in a network of its own with a throwaway PostgreSQL 18.7.
+
+## ac3083439, before this correction
+
+ok     a_late_typing_copy_and_its_retry_add_nothing
+ok     a_repeat_does_not_bring_erased_typing_back
+ok     a_repeated_typing_second_adds_nothing
+ok     a_restarted_bot_adds_an_older_typing_second
+ok     analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor
+ok     automod_actions_without_a_message_id_are_all_kept
+FAILED automod_text_is_not_part_of_the_stored_identity
+         assertion `left == right` failed
+         left: [1, 1, 2, 3, 4]
+         right: [1, 1, 1, 1, 1]
+ok     different_automod_actions_are_all_kept
+ok     events_that_cannot_be_told_apart_are_all_kept
+ok     every_typing_second_counts_in_any_order
+ok     guild_dispatches_follow_checkpoint_and_privacy
+ok     malformed_frames_project_nothing_for_every_supported_dispatch
+ok     overlapping_connections_never_lose_a_typing_second
+ok     the_rollback_report_sees_a_new_typing_row
+ok     the_same_event_long_after_counts_again
+ok     two_connections_store_each_event_once
+ok     typing_adds_to_a_row_that_is_already_there
+ok     typing_counts_apart_for_each_day_member_and_channel
+ok     typing_from_a_failed_commit_counts_on_the_retry
+ok     typing_is_forgotten_when_something_is_stored_after_five_minutes
+
+test result: FAILED. 19 passed; 1 failed; 0 ignored; 0 measured; 173 filtered out
+
+## c3871331e, this correction
+
+ok     a_late_typing_copy_and_its_retry_add_nothing
+ok     a_repeat_does_not_bring_erased_typing_back
+ok     a_repeated_typing_second_adds_nothing
+ok     a_restarted_bot_adds_an_older_typing_second
+ok     analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor
+ok     automod_actions_without_a_message_id_are_all_kept
+ok     automod_text_is_not_part_of_the_stored_identity
+ok     different_automod_actions_are_all_kept
+ok     events_that_cannot_be_told_apart_are_all_kept
+ok     every_typing_second_counts_in_any_order
+ok     guild_dispatches_follow_checkpoint_and_privacy
+ok     malformed_frames_project_nothing_for_every_supported_dispatch
+ok     overlapping_connections_never_lose_a_typing_second
+ok     the_rollback_report_sees_a_new_typing_row
+ok     the_same_event_long_after_counts_again
+ok     two_connections_store_each_event_once
+ok     typing_adds_to_a_row_that_is_already_there
+ok     typing_counts_apart_for_each_day_member_and_channel
+ok     typing_from_a_failed_commit_counts_on_the_retry
+ok     typing_is_forgotten_when_something_is_stored_after_five_minutes
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 173 filtered out

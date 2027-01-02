@@ -816,6 +816,23 @@ impl World {
                 .execute(self.db.pool())
                 .await
                 .unwrap_or_else(|error| panic!("age {table}.{column}: {error}"));
+                if (*table, *column) == ("scheduled_events", "starts_at") {
+                    sqlx::query(AssertSqlSafe(format!(
+                        "UPDATE public.automation_audit_log
+                            SET id = substring(id FROM '^(event:reminder:[^:]+:[^:]+:)') ||
+                                     to_char(
+                                         (substring(id FROM '^event:reminder:[^:]+:[^:]+:(.*)$')::timestamptz
+                                             - {ms} * interval '1 millisecond')
+                                         AT TIME ZONE 'UTC',
+                                         'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'
+                                     )
+                          WHERE action = 'rsvp.reminder_start'
+                            AND id ~ '^event:reminder:[^:]+:[^:]+:.+$'"
+                    )))
+                    .execute(self.db.pool())
+                    .await
+                    .unwrap_or_else(|error| panic!("age rsvp.reminder_start id: {error}"));
+                }
             }
         }
     }

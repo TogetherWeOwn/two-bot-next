@@ -401,9 +401,13 @@ fn assert_restore_triggers(triggers: &[(String, String, String, String)]) {
                 "guild_settings_audit",
                 "trg_guild_settings_audit_append_only"
             ),
+            ("leaderboard_hides", "trg_leaderboard_hides_rev"),
+            ("member_exclusions", "trg_member_exclusions_hide_rev"),
             ("members", "trg_members_unset_stay_proof"),
+            ("privacy_opt_outs", "trg_privacy_opt_outs_hide_rev"),
             ("scheduled_messages", "trg_scheduled_reset_slot"),
             ("ticket_transcripts", "trg_ticket_transcript_keep_promise"),
+            ("web_contract_meta", "trg_web_contract_meta_hide_rev"),
         ],
         "every migrated application trigger exists"
     );
@@ -1941,9 +1945,12 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         return;
     };
     sqlx::raw_sql(
-        "UPDATE web_contract_meta SET guild_id = '100000000000000001';
+        "UPDATE web_contract_meta
+         SET guild_id = '100000000000000001', web_hides_synced_at = now(),
+             support_hides_confirmed_at = now(), purged_guild_ids = '{100000000000000008}';
          INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
-         VALUES ('100000000000000001', 42, '2025-01-01T00:00:00Z');",
+         VALUES ('100000000000000001', 42, '2025-01-01T00:00:00Z');
+         INSERT INTO leaderboard_hides (guild_id, member_id) VALUES ('100000000000000001', '7');",
     )
     .execute(source.pool())
     .await
@@ -1964,6 +1971,19 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         manifest.sequence_marks.retain(|mark| mark.table != name);
         historical.buffers.remove(name);
     }
+    // Before 0511 the hides had another table name and no source.
+    let retired = "member_leaderboard_opt_outs";
+    let hides = manifest
+        .tables
+        .iter_mut()
+        .find(|table| table.name == "leaderboard_hides")
+        .unwrap();
+    hides.name = retired.to_owned();
+    assert_eq!(hides.columns.pop().as_deref(), Some("source"));
+    hides.column_types.pop();
+    let mut rows = historical.buffers.remove("leaderboard_hides").unwrap();
+    rows[0].remove("source");
+    historical.buffers.insert(retired.to_owned(), rows);
     historical.rows = historical.manifest.tables.iter().map(|t| t.count).sum();
     let old = directory.path("contract-v15.ndjson.gz");
     write_archive(&old, &historical);
@@ -2022,11 +2042,25 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         .await
         .unwrap();
         assert_eq!(populated, 1);
-        sqlx::query("UPDATE web_contract_meta SET contract_version = $1, guild_id = 'destination'")
-            .bind(installed)
-            .execute(pool)
-            .await
-            .unwrap();
+        // The target purged 08 again after the archive was made, though the archive
+        // lists it from an earlier purge, purged 09, and is waiting to purge 10.
+        sqlx::query(
+            "UPDATE web_contract_meta SET contract_version = $1, guild_id = 'destination',
+                 web_hides_synced_at = now(), support_hides_confirmed_at = now(),
+                 purged_guild_ids = '{100000000000000008,100000000000000009}'",
+        )
+        .bind(installed)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+             VALUES ('100000000000000010', '2026-01-01T00:00:00Z')
+             ON CONFLICT (guild_id) DO UPDATE SET enqueued_at = EXCLUDED.enqueued_at",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE guild_counters SET human_member_count = 99")
             .execute(pool)
             .await
@@ -2050,6 +2084,53 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         );
         let stored_guild: String = sqlx::query_scalar(raw_guild).fetch_one(pool).await.unwrap();
         assert_eq!(stored_guild, "100000000000000001");
+        let known: bool = sqlx::query_scalar(
+            "SELECT web_hides_synced_at IS NOT NULL OR support_hides_confirmed_at IS NOT NULL
+             FROM web_contract_meta",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(
+            !known,
+            "boards withhold until the website sends its list and staff confirm again"
+        );
+        let purged: Vec<String> =
+            sqlx::query_scalar("SELECT purged_guild_ids FROM web_contract_meta")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            purged,
+            ["100000000000000008", "100000000000000009"],
+            "rows from before a guild purge do not undo it"
+        );
+        let queued: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT guild_id, enqueued_at = '2026-01-01T00:00:00Z'
+             FROM retention_guild_purge_queue ORDER BY guild_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (queued, report.queued_guild_purges),
+            (
+                vec![
+                    ("100000000000000008".to_owned(), false),
+                    ("100000000000000009".to_owned(), false),
+                    ("100000000000000010".to_owned(), true),
+                ],
+                3
+            ),
+            "every purge the target knows is queued again, listed in the archive or not, \
+             and a waiting purge keeps its time"
+        );
+        let hides: Vec<(String, String)> =
+            sqlx::query_as("SELECT member_id, source FROM leaderboard_hides")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(hides, [("7".to_owned(), "discord".to_owned())]);
         assert_eq!(
             sqlx::query_scalar::<_, i32>(guild_count)
                 .fetch_one(pool)
@@ -2605,6 +2686,11 @@ async fn v3_prefix_restores_into_migrated_schema_without_retaining_newer_target_
                 after[table].rows,
                 vec![vec![Some("true".into()), Some("0".into())]],
                 "only required singleton is initialized"
+            );
+        } else if table == "retention_guild_purge_queue" {
+            assert_eq!(
+                &after[table], archived,
+                "a purge the target had waiting stays queued with its time"
             );
         } else {
             assert!(

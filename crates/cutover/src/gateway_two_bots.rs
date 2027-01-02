@@ -65,6 +65,9 @@ impl Turn {
 pub(super) enum Share {
     /// Everything, with its job.
     Whole,
+    /// Save this leave and its job. The stay comparison already ruled out
+    /// a repeat, even if a later leave has set the member's left_at.
+    DistinctLeave,
     /// What is left in the batch. Another bot saves or has saved the rest.
     Rest,
 }
@@ -164,7 +167,11 @@ impl GatewaySessionStore {
             without_lists(batch);
         }
         if !is_stored {
-            return Ok(Share::Whole);
+            return Ok(if is_leave {
+                Share::DistinctLeave
+            } else {
+                Share::Whole
+            });
         }
         batch.events.retain(|event| !is_membership(event));
         batch.discord_join = None;
