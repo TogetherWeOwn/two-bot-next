@@ -138,8 +138,13 @@ impl Fixture {
         state.capture_guild = Some(Id::new(guild));
         state.lifecycle_guild = Some(Id::new(guild));
         state.guild_dispatch_capture = DispatchCapture::all(guild);
-        let (capture, writer) =
-            two_bot::channel_activity::Capture::start(store.clone(), guild, Some("1")).unzip();
+        let (capture, writer) = two_bot::channel_activity::Capture::start(
+            store.clone(),
+            guild,
+            Some("1"),
+            state.fact_capture.gaps(),
+        )
+        .unzip();
         state.channel_activity = capture;
         let pipeline = Arc::new(pipeline(db.pool()));
         let runner = tokio::spawn(run_shard(

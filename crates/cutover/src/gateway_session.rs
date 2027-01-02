@@ -23,6 +23,7 @@ use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent, Snowflake};
 
 use crate::db::{project_event, FunnelWrite};
+use crate::guild_dispatch_capture::event_identity::{self, EventIdentity, Incoming};
 use crate::music_member::DeparturePurge;
 use crate::retention::CAPTURE_AUDIT;
 
@@ -67,6 +68,17 @@ const NEWEST_SILENT_MS: i64 = 2 * 60 * 1000;
 
 /// The same for a start, which has to decide sooner.
 const NEWEST_SILENT_AT_START_MS: i64 = 15 * 1000;
+
+/// The commits of this process since it last missed an event. Not told by time, because
+/// two events can come in the same millisecond, and a clock can go back.
+struct Stretch {
+    /// Sequence of the first one.
+    since: u64,
+    /// A checkpoint can cover an uninterrupted run of votes ending at that sequence.
+    votes_since: u64,
+    /// The last row in `events` before it.
+    after_event: i64,
+}
 
 /// Opens the payload of a job whose message is on its way to Discord. Every
 /// version treats a payload with this key as interrupted and never runs it.
@@ -241,6 +253,7 @@ pub struct GatewayCapture {
     pub actor_id: Option<String>,
     pub target_id: Option<String>,
     pub event_time_ms: Option<i64>,
+    pub identity: Option<EventIdentity>,
 }
 
 impl GatewayCapture {
@@ -249,10 +262,11 @@ impl GatewayCapture {
         tx: &mut PgConnection,
         guild: &str,
         session: &GatewaySession,
+        since: u64,
         suppressed: &HashSet<String>,
     ) -> Result<(), sqlx::Error> {
         if let Some(extra) = self.extra.take() {
-            return extra.insert(tx, guild, session).await;
+            return extra.insert(tx, guild, session, since).await;
         }
         if self
             .inviter_id
@@ -262,13 +276,27 @@ impl GatewayCapture {
             self.inviter_id = None;
             self.invite_code_hash = None;
         }
+        if self.event_type.starts_with("INVITE_") && self.inviter_id.is_none() {
+            // It has a hash of the code, which is stored only next to the inviter.
+            self.identity = None;
+        }
+        let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
         let key = match &self.audit_log_entry_id {
             Some(id) => format!("gateway:audit:{guild}:{id}"),
-            None => {
-                let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
-                format!("gateway:{guild}:{session_hash}:{}", session.sequence)
-            }
+            None => format!("gateway:{guild}:{session_hash}:{}", session.sequence),
         };
+        let at_ms = self.event_time_ms.unwrap_or(session.updated_at_ms);
+        let incoming = Incoming {
+            event_type: self.event_type,
+            identity: self.identity.as_ref(),
+            at_us: at_ms * 1_000,
+            session: &session_hash,
+            sequence: session.sequence,
+            since,
+        };
+        if event_identity::repeats(tx, guild, &[incoming]).await? == [true] {
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO event_store (
                 event_type, guild_id, user_id, event_time, received_at, dedup_key, roles, premium_since,
@@ -283,9 +311,9 @@ impl GatewayCapture {
         .bind(self.event_type)
         .bind(guild)
         .bind(self.user_id)
-        .bind(self.event_time_ms.unwrap_or(session.updated_at_ms))
+        .bind(at_ms)
         .bind(session.updated_at_ms)
-        .bind(key)
+        .bind(event_identity::dedup_key(key, self.identity.as_ref()))
         .bind(self.roles.map(sqlx::types::Json))
         .bind(self.premium_since)
         .bind(self.channel_id)
@@ -317,6 +345,31 @@ pub struct LifecycleCapture {
     pub target_id: Option<String>,
     pub message_edited: Option<bool>,
     pub edited_at_ms: Option<i64>,
+    #[serde(skip)]
+    pub identity: Option<Box<EventIdentity>>,
+}
+
+impl LifecycleCapture {
+    /// One delivery can carry several thread members, so those keys name the member too.
+    fn dedup_key(&self, delivery: &str) -> String {
+        let key = match self.event_type {
+            "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "THREAD_MEMBER_UPDATE" => {
+                format!("activity:dispatch:{delivery}")
+            }
+            kind => match (self.thread_id, self.user_id) {
+                (Some(_), Some(member)) => format!("lifecycle:{delivery}:{kind}:{member}"),
+                _ => format!("lifecycle:{delivery}"),
+            },
+        };
+        event_identity::dedup_key(key, self.identity.as_deref())
+    }
+}
+
+#[derive(serde::Serialize)]
+struct LifecycleRow<'a> {
+    #[serde(flatten)]
+    capture: &'a LifecycleCapture,
+    dedup_key: String,
 }
 
 async fn insert_lifecycle(
@@ -324,14 +377,36 @@ async fn insert_lifecycle(
     guild: &str,
     session: &GatewaySession,
     rows: &[LifecycleCapture],
+    since: u64,
 ) -> Result<(), sqlx::Error> {
     let hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
     let delivery = format!("{guild}:{hash}:{}", session.sequence);
+    let incoming: Vec<_> = rows
+        .iter()
+        .map(|row| Incoming {
+            event_type: row.event_type,
+            identity: row.identity.as_deref(),
+            at_us: session.updated_at_ms * 1_000,
+            session: &hash,
+            sequence: session.sequence,
+            since,
+        })
+        .collect();
+    let repeated = event_identity::repeats(tx, guild, &incoming).await?;
+    let rows: Vec<_> = rows
+        .iter()
+        .zip(repeated)
+        .filter(|(_, repeated)| !repeated)
+        .map(|(capture, _)| LifecycleRow {
+            capture,
+            dedup_key: capture.dedup_key(&delivery),
+        })
+        .collect();
     sqlx::query(
         "WITH attributed AS (
            SELECT b.*, COALESCE(b.user_id, known.user_id) AS member
-           FROM jsonb_to_recordset($1) AS b(event_type text, channel_id text, message_id text,
-                thread_id text, user_id text, target_id text, message_edited boolean, edited_at_ms bigint)
+           FROM jsonb_to_recordset($1) AS b(event_type text, channel_id text, message_id text, thread_id text,
+                user_id text, target_id text, message_edited boolean, edited_at_ms bigint, dedup_key text)
            LEFT JOIN LATERAL (
                SELECT user_id FROM event_store
                WHERE b.user_id IS NULL AND b.message_id IS NOT NULL
@@ -346,20 +421,14 @@ async fn insert_lifecycle(
                                   user_id, target_id, message_edited, message_edited_at, event_time, dedup_key)
          SELECT event_type, $2, channel_id, message_id, thread_id, member, target_id,
                 message_edited, to_timestamp(edited_at_ms::double precision / 1000),
-                to_timestamp($4::double precision / 1000),
-                CASE WHEN event_type IN ('MESSAGE_UPDATE', 'MESSAGE_DELETE', 'THREAD_MEMBER_UPDATE')
-                     THEN 'activity:dispatch:' || $3
-                     WHEN thread_id IS NOT NULL
-                     THEN 'lifecycle:' || $3 || ':' || event_type || ':' || member
-                     ELSE 'lifecycle:' || $3 END
+                to_timestamp($3::double precision / 1000), dedup_key
          FROM attributed
          WHERE (message_id IS NULL OR member IS NOT NULL)
-           AND to_timestamp($4::double precision / 1000) >= statement_timestamp() - $5 * interval '24 hours'
+           AND to_timestamp($3::double precision / 1000) >= statement_timestamp() - $4 * interval '24 hours'
          ON CONFLICT (dedup_key) DO NOTHING",
     )
     .bind(sqlx::types::Json(rows))
     .bind(guild)
-    .bind(delivery)
     .bind(session.updated_at_ms)
     .bind(f64::from(crate::retention::ANALYTICS_RAW_RETENTION_DAYS))
     .execute(tx)
@@ -467,6 +536,8 @@ pub struct GatewaySessionStore {
     /// Allows one write at a time. If the row is not as this process left it, see
     /// [`record_changed`].
     writer: Arc<tokio::sync::Mutex<Row>>,
+    /// None before the first full commit, and after one that failed.
+    stretch: Arc<tokio::sync::Mutex<Option<Stretch>>>,
     /// Pool for [`Self::touch`]; never the writer's single connection.
     refresh_pool: Option<PgPool>,
 }
@@ -479,6 +550,7 @@ impl GatewaySessionStore {
             shard_id,
             resume_policy: Default::default(),
             writer: Arc::default(),
+            stretch: Arc::default(),
             refresh_pool: None,
         }
     }
@@ -1363,6 +1435,7 @@ impl GatewaySessionStore {
         #[derive(sqlx::FromRow)]
         struct DispatchState {
             duplicate: bool,
+            left_in: Option<i64>,
             session_id: Option<String>,
             seq: Option<i64>,
             suppressed_members: Vec<String>,
@@ -1370,6 +1443,10 @@ impl GatewaySessionStore {
             activity_enabled: Option<bool>,
             voice_enabled: Option<bool>,
         }
+        let leave = batch
+            .events
+            .iter()
+            .find(|event| event.event_type == EventType::MemberLeave);
         let state: DispatchState = sqlx::query_as(
             "WITH checkpoint AS (
                 SELECT prior.session_id, prior.seq,
@@ -1378,6 +1455,11 @@ impl GatewaySessionStore {
                 LEFT JOIN gateway_sessions prior ON prior.guild_id = $1 AND prior.shard_id = $2
              )
              SELECT duplicate, checkpoint.session_id, checkpoint.seq,
+                    (SELECT max(e.id) FROM events e JOIN members m USING (guild_id, member_id)
+                     WHERE guild_id = $1 AND member_id = $5 AND e.event_type = 'member_leave'
+                       AND m.left_at IS NOT NULL AND NOT m.is_bot
+                       AND e.occurred_at >= to_timestamp($6::double precision / 1000)
+                                            - $7 * interval '1 second') AS left_in,
                     CASE WHEN duplicate THEN '{}'::text[] ELSE ARRAY(
                         SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
                     ) END AS suppressed_members,
@@ -1389,6 +1471,13 @@ impl GatewaySessionStore {
         .bind(place)
         .bind(&session.session_id)
         .bind(sequence)
+        .bind(
+            leave
+                .and_then(|leave| leave.member_id)
+                .map(|id| id.to_string()),
+        )
+        .bind(session.updated_at_ms)
+        .bind(event_identity::REDELIVERY_WINDOW_SECONDS)
         .fetch_one(&mut *tx)
         .await?;
         if state.duplicate {
@@ -1401,6 +1490,17 @@ impl GatewaySessionStore {
         } else {
             None
         };
+        let mut kept = self.stretch.lock().await;
+        let mut stretch = match kept.take().filter(|_| trust == Trust::Whole) {
+            Some(stretch) => stretch,
+            None => Stretch {
+                since: session.sequence,
+                votes_since: session.sequence,
+                after_event: sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM events")
+                    .fetch_one(&mut *tx)
+                    .await?,
+            },
+        };
         if batch.is_server_list {
             self.note_list(&mut tx, session).await?;
         }
@@ -1412,16 +1512,20 @@ impl GatewaySessionStore {
             }
             _ => None,
         };
-        let leave = batch
-            .events
-            .iter()
-            .find(|event| event.event_type == EventType::MemberLeave);
         // A member who is back since is in another stay.
         let is_back = known.as_ref().is_some_and(|known| known.joined_later);
         let ended = match leave.filter(|_| !is_back) {
             Some(leave) => Some(end_stay(&mut tx, &self.guild_id, leave).await?),
             None => None,
         };
+        if share == Share::Whole && state.left_in.is_some_and(|id| id > stretch.after_event) {
+            // Joining again clears `left_at`, so this is the same leave. The first one ended
+            // the proven stay, so only its goodbye is sent, and that needs `left_at` unchanged.
+            // No join of a bot is stored, so all its leaves count.
+            batch
+                .events
+                .retain(|event| event.event_type != EventType::MemberLeave);
+        }
         if let Some((purge, member)) = music_purge {
             purge
                 .apply(&mut tx, &self.guild_id, &member.to_string())
@@ -1456,6 +1560,7 @@ impl GatewaySessionStore {
                 &self.guild_id,
                 std::mem::take(&mut row.activity),
                 state.session_id.as_deref().zip(saved_sequence),
+                &mut stretch.votes_since,
             )
             .await?;
         }
@@ -1474,11 +1579,11 @@ impl GatewaySessionStore {
                         .is_none_or(|id| !suppressed.contains(id)))
         }) {
             capture
-                .insert(&mut tx, &self.guild_id, session, &suppressed)
+                .insert(&mut tx, &self.guild_id, session, stretch.since, &suppressed)
                 .await?;
         }
         if activity_on && !lifecycle.is_empty() {
-            insert_lifecycle(&mut tx, &self.guild_id, session, lifecycle).await?;
+            insert_lifecycle(&mut tx, &self.guild_id, session, lifecycle, stretch.since).await?;
         }
         self.settle_message_milestones(&mut tx, [&mut batch])
             .await?;
@@ -1707,6 +1812,7 @@ impl GatewaySessionStore {
         mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *row = Row::Held(next);
+        *kept = Some(stretch);
         Ok((DispatchAction::Apply, job_id))
     }
 
