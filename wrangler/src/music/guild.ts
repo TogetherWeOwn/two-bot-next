@@ -1172,12 +1172,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return stopped;
   }
 
-  #nextDue(_now: number): number {
+  #nextDue(now: number): number {
     const { due } = this.sql.exec<{ due: number | null }>(
       `SELECT min(due) AS due FROM (SELECT min(CASE WHEN stopping > 0 THEN stopping + ? ELSE expires END) AS due FROM slots WHERE expires IS NOT NULL
         UNION ALL SELECT min(due) FROM cards WHERE ended IS NOT NULL
         UNION ALL SELECT min(coalesce(due, saved + ?)) FROM resume)`, STOP_CLAIM_MS, RESUME_STALE_MS).one();
-    return due ?? Infinity;
+    return Math.min(due ?? Infinity, this.#scrobbler.nextDue(now));
   }
 
   async #arm() {
@@ -1190,10 +1190,22 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (next !== Infinity && (pending === null || next < pending)) await this.ctx.storage.setAlarm(next);
   }
 
+  async #reconcileAlarm() {
+    const pending = await this.ctx.storage.getAlarm();
+    const now = Date.now();
+    const next = this.#nextDue(now);
+    if (next === Infinity) {
+      if (pending !== null) await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const target = Math.max(next, now);
+    if (pending !== target) await this.ctx.storage.setAlarm(target);
+  }
+
   override async alarm() {
     const now = Date.now();
     await Promise.all([this.#reapExpired(now), this.#cleanCards(now), this.#restoreDue(now), this.#scrobbler.alarm()]);
-    await this.#arm();
+    await this.#reconcileAlarm();
   }
 
   async #reapExpired(now: number) {
