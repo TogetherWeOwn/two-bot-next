@@ -522,8 +522,8 @@ async fn onboarding_queue_session_change_keeps_in_flight_first_and_cancels_waiti
             ("interrupted".into(), 1)
         );
         assert!(
-            changed.elapsed() < Duration::from_millis(1500),
-            "waiting second choice cancelled in {:?}",
+            changed.elapsed() < Duration::from_secs(6),
+            "waiting second choice cancelled and answered in {:?}",
             changed.elapsed()
         );
         assert_eq!(
@@ -533,9 +533,15 @@ async fn onboarding_queue_session_change_keeps_in_flight_first_and_cancels_waiti
         assert_eq!(bench.recorded(EVENT_GAME_ROLES_SELECTED).await, [MEMBER]);
         {
             let table = picker.table();
-            assert_eq!(table.answers.len(), 1, "{:?}", table.answers);
+            assert_eq!(table.answers.len(), 2, "{:?}", table.answers);
             assert!(
                 table.answers["7811"].starts_with("Done."),
+                "{:?}",
+                table.answers
+            );
+            assert!(
+                table.answers["7812"].contains("couldn't save")
+                    && table.answers["7812"].contains("choose again"),
                 "{:?}",
                 table.answers
             );
@@ -545,6 +551,96 @@ async fn onboarding_queue_session_change_keeps_in_flight_first_and_cancels_waiti
             .admit()
             .await
             .expect("send lane must be free after in-flight reply completes");
+        free.finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .unwrap();
+        runner.stop().await;
+    })
+    .await;
+    picker.bench.finish(result).await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_session_change_answers_both_running_and_waiting_members() {
+    let picker = Picker::new(2, false).await;
+    picker.table().channel_delay = Some(Duration::from_millis(400));
+    let bench = &picker.bench;
+    let result = bounded_by(DEADLINE, async {
+        let lane = Arc::new(PgSendAdmission::new(bench.db.pool().clone(), TOKEN).unwrap());
+        let (ws, mut runner) = bench.start_with(picker.runtime(lane.clone())).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+
+        let mut wait_second = bench.db.pool().begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("{}:{}:game_picker", server(), MEMBER + 1))
+            .execute(&mut *wait_second)
+            .await
+            .unwrap();
+
+        ws.send(choice(3, "7821", MEMBER, &["shooters"])).await;
+        ws.send(choice(4, "7822", MEMBER + 1, &["survival"])).await;
+        loop {
+            let acked = {
+                let table = picker.table();
+                table.acknowledged.len() == 2
+            };
+            let channel_reads = bench
+                .mock
+                .requests()
+                .iter()
+                .filter(|request| request.method == "GET" && request.path.contains("/channels/"))
+                .count();
+            if acked && channel_reads >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lane.extend(SendCooldown::FiniteMs(1000)).await.unwrap();
+        while bench.recorded(EVENT_GAME_ROLES_SELECTED).await != [MEMBER] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        picker.running(4).await;
+
+        let changed = tokio::time::Instant::now();
+        ws.send(json!({"op": 9, "d": true})).await;
+        assert_eq!(
+            picker.settled(&mut runner, 3).await,
+            ("interrupted".into(), 1)
+        );
+        assert_eq!(
+            picker.settled(&mut runner, 4).await,
+            ("interrupted".into(), 1)
+        );
+        wait_second.rollback().await.unwrap();
+        assert!(
+            changed.elapsed() < Duration::from_secs(4),
+            "settled in {:?}",
+            changed.elapsed()
+        );
+        assert!(
+            bench.recorded(EVENT_GAME_ROLES_SELECTED).await.is_empty(),
+            "committed picker rows must be retracted"
+        );
+        {
+            let table = picker.table();
+            assert_eq!(table.answers.len(), 2, "{:?}", table.answers);
+            for id in ["7821", "7822"] {
+                let answer = &table.answers[id];
+                assert!(
+                    !answer.starts_with("Done.")
+                        && answer.contains("connection changed")
+                        && answer.contains("choose again"),
+                    "unexpected answer for {id}: {answer:?}"
+                );
+            }
+            assert_eq!(table.roles[&MEMBER], games(&["shooters"]));
+            assert!(table.roles[&(MEMBER + 1)].is_empty(), "{:?}", table.roles);
+        }
+        let free = lane
+            .admit()
+            .await
+            .expect("send lane must be free after cut-off answers complete");
         free.finish(two_bot_core::send_admission::LaneOutcome::Sent)
             .await
             .unwrap();

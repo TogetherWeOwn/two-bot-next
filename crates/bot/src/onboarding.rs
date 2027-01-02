@@ -726,6 +726,45 @@ impl OnboardingRuntime {
         .await
     }
 
+    /// Tell a member whose choice was cut off by a lost connection that it was
+    /// not saved and they can choose again. Uses the unconfirmed edit path with
+    /// [`two_bot_discord::LanePolicy::Receipt`] so a callback that never landed
+    /// returns `Ok(false)` without retrying it, and a held send lane stops
+    /// waiting after the receipt budget.
+    pub async fn cut_off_interaction(
+        &self,
+        interaction: &Interaction,
+        may_have_changed: bool,
+    ) -> Result<bool, RuntimeError> {
+        if owns_welcome_preview(interaction) {
+            let banner = self.preview_banner();
+            return self
+                .reply_unconfirmed(
+                    interaction,
+                    &format!("{banner}\nI couldn't finish this preview because the connection changed. Please try again. No delivery was attempted."),
+                )
+                .await;
+        }
+        if matches!(
+            interaction.data.as_ref(),
+            Some(InteractionData::MessageComponent(data))
+                if data.custom_id == GAME_PREVIEW_SELECT_ID
+        ) {
+            return self
+                .reply_unconfirmed(
+                    interaction,
+                    "Preview — roles not changed. I couldn't finish this preview because the connection changed. No roles were changed. Please open the menu and try again.",
+                )
+                .await;
+        }
+        let content = if may_have_changed {
+            "I couldn't finish saving your choice because the connection changed. Some roles may already have changed, so please check them and choose again."
+        } else {
+            "I couldn't save your choice because the connection changed. Please choose again."
+        };
+        self.reply_unconfirmed(interaction, content).await
+    }
+
     pub async fn handle_acknowledged(
         &self,
         interaction: &Interaction,

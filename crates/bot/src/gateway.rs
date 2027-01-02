@@ -3907,9 +3907,10 @@ async fn onboarding_queue(
                     let drain_wake = Arc::clone(&signals.drain_wake);
                     feature_jobs.spawn(async move {
                         let (_running, earlier) = turn.unzip();
+                        let mut live = live;
                         // Not part of the 90 s below: the earlier choice can take most of
                         // them, and running out of them stops the gateway.
-                        if let (Some(live), Some(earlier)) = (&live, earlier.flatten()) {
+                        if let (Some(live), Some(earlier)) = (live.as_mut(), earlier.flatten()) {
                             tokio::select! {
                                 biased;
                                 () = choice_cut_short(
@@ -3917,7 +3918,24 @@ async fn onboarding_queue(
                                     live.generation,
                                     &drain_began,
                                     &drain_wake,
-                                ) => return Ok((saved.id, true)),
+                                ) => {
+                                    if drain_began.get().is_none()
+                                        && loss.generation.load(Ordering::Acquire) > live.generation
+                                        && !matches!(live.ticket.try_recv(), Ok(false))
+                                    {
+                                        if let Err(error) = runtime
+                                            .cut_off_interaction(&live.interaction, false)
+                                            .await
+                                        {
+                                            warn!(
+                                                job_id = saved.id,
+                                                ?error,
+                                                "could not tell member their waiting choice was cut off"
+                                            );
+                                        }
+                                    }
+                                    return Ok((saved.id, true));
+                                }
                                 _ = earlier => {}
                             }
                         }
@@ -3939,11 +3957,15 @@ async fn onboarding_queue(
                                             std::future::pending::<()>().await;
                                         }
                                     };
+                                    let mut ticket = live.ticket;
+                                    let mut confirmed = None;
                                     let outcome = tokio::select! {
                                         biased;
                                         () = cancelled => None,
                                         result = async {
-                                            if live.ticket.await.unwrap_or(false) {
+                                            let acked = (&mut ticket).await.unwrap_or(false);
+                                            confirmed = Some(acked);
+                                            if acked {
                                                 runtime
                                                     .handle_acknowledged_tracked(
                                                         &live.interaction,
@@ -3963,6 +3985,28 @@ async fn onboarding_queue(
                                             if !reply_dispatched.load(Ordering::Acquire) {
                                                 if let Some(rows) = committed.take() {
                                                     runtime.retract_committed_picker(rows).await;
+                                                }
+                                                let ack =
+                                                    confirmed.or_else(|| ticket.try_recv().ok());
+                                                if drain_began.get().is_none()
+                                                    && loss.generation.load(Ordering::Acquire)
+                                                        > live.generation
+                                                    && ack != Some(false)
+                                                {
+                                                    let may_have_changed = confirmed == Some(true);
+                                                    if let Err(error) = runtime
+                                                        .cut_off_interaction(
+                                                            &live.interaction,
+                                                            may_have_changed,
+                                                        )
+                                                        .await
+                                                    {
+                                                        warn!(
+                                                            job_id = saved.id,
+                                                            ?error,
+                                                            "could not tell member their choice was cut off"
+                                                        );
+                                                    }
                                                 }
                                             }
                                             return Ok(true);
