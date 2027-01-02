@@ -67,6 +67,10 @@ same rights as on an ordinary table. Migration 0513 grants them itself, so the b
 tables before the plan is applied again. The read-only migrator group has none, because no
 plan, pending deletion count or staging check reads them, and `removal_id` links a check
 to the server in the purge queue. It still reads that queue and the deletion requests.
+`two-bot repeat-privacy --execute` can read `retention_purge_checks` in the previous database
+when replacing an earlier queued purge, so that command needs its own reviewed read-only login
+rather than `two_bot_migrator_ro` (see
+[Restored databases](onboarding-operator-guide.md#restored-databases)).
 After a change of kind, apply the plan again: it takes the old grant away. `verify` finds
 a grant that reaches the group directly, through PUBLIC, for one column or through a
 membership. It cannot see a grant to a login. `sql/verify_read_only_login.sql` can.
@@ -76,7 +80,10 @@ accountability) and `invite_campaigns` (go.two.gg redirect store), have
 readers outside the service roles: `two-bot backup` reads
 both through `DUMP_TABLES` (`crates/core/src/backup/dump_file.rs`, via
 `dump.rs`; a runtime-group login cannot read them, so the nightly dump would
-abort), and the go.two.gg `REDIRECT_DB` connector reads `invite_campaigns`
+abort), `two-bot repeat-privacy` reads `member_erasure_audit` in both databases
+(so `two_bot_migrator_ro` alone cannot run it), `rollback-delta compare` reads
+all tables and sequences in `public`, and the go.two.gg `REDIRECT_DB` connector
+reads `invite_campaigns`
 (`wrangler/src/redirect-store.ts`, unbound today with a snapshot fallback).
 Each of those readers needs its own reviewed identity. The reviewed backup
 identity needs `SELECT` on `music_favorites_id_seq` and `music_playlists_id_seq`
