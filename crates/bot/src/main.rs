@@ -686,9 +686,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let _ = latch_rx.wait_for(|latched| *latched).await;
         *lock_latch_mark(&latch_mark_task) = Some(Instant::now());
     });
-    let worker_supervisors: Arc<
-        std::sync::Mutex<Vec<(&'static str, tokio::task::JoinHandle<()>)>>,
-    > = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worker_supervisors: WorkerSupervisors = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let automod_slot: automod_gateway::Slot = Arc::default();
     let gateway_task = if let Ok((token, _, guild_id)) = gateway_prerequisites(&config) {
@@ -1479,9 +1477,12 @@ fn lock_latch_mark(
     latch_mark.lock().expect("latch mark")
 }
 
-fn lock_worker_supervisors<'a>(
-    supervisors: &'a std::sync::Mutex<Vec<(&'static str, tokio::task::JoinHandle<()>)>>,
-) -> std::sync::MutexGuard<'a, Vec<(&'static str, tokio::task::JoinHandle<()>)>> {
+type NamedSupervisor = (&'static str, tokio::task::JoinHandle<()>);
+type WorkerSupervisors = Arc<std::sync::Mutex<Vec<NamedSupervisor>>>;
+
+fn lock_worker_supervisors(
+    supervisors: &std::sync::Mutex<Vec<NamedSupervisor>>,
+) -> std::sync::MutexGuard<'_, Vec<NamedSupervisor>> {
     #[expect(
         clippy::expect_used,
         reason = "worker supervisor list critical sections perform only Vec push, extend and drain"
@@ -1496,7 +1497,7 @@ fn lock_worker_supervisors<'a>(
 /// budget still reaps an already-finished supervisor and only aborts one
 /// that outlived the deadline it already had concurrently.
 async fn join_worker_supervisors(
-    supervisors: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    supervisors: Vec<NamedSupervisor>,
     latch_mark: &std::sync::Mutex<Option<Instant>>,
 ) {
     for (task_name, mut supervisor) in supervisors {
