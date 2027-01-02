@@ -198,17 +198,20 @@ fn raw_message(
     classify_raw_message(&packet, observed_at)
 }
 
-/// Store translated rows through the shared handle. A failed write logs the
-/// entry id only and the dispatch continues; no handle (audit unconfigured)
-/// is a silent no-op.
-pub(crate) async fn record_all(events: &[AuditEvent]) {
+/// Store translated rows through the shared handle inside one transaction
+/// guarded by `guard`. Returns `Err` only when the gateway record changed from
+/// outside; ordinary write failures still log entry IDs and continue.
+pub(crate) async fn record_all_guarded(
+    events: &[AuditEvent],
+    guard: &two_bot_core::privacy::GatewayRecordGuard,
+) -> Result<(), sqlx::Error> {
     if events.is_empty() {
-        return;
+        return Ok(());
     }
     let Some(runtime) = handle() else {
-        return;
+        return Ok(());
     };
-    record_into(&runtime, events).await;
+    runtime.record_guarded(events, guard).await
 }
 
 /// [`record_all`] against an explicit runtime (the tests inject a double).

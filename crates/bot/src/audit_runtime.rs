@@ -490,6 +490,37 @@ impl<M: AuditMirror + Clone> AuditRuntime<M> {
             .map_err(|_| ErrorClass::Database)
     }
 
+    /// Record a batch of events in one transaction guarded by `guard`.
+    /// Propagates `record_changed_error` so the gateway stops; other failures
+    /// return `Ok(false)` after logging entry IDs so the caller keeps the
+    /// existing warn-and-continue precedent.
+    pub(crate) async fn record_guarded(
+        &self,
+        events: &[AuditEvent],
+        guard: &two_bot_core::privacy::GatewayRecordGuard,
+    ) -> Result<(), sqlx::Error> {
+        let wired = match self.wired().await {
+            Ok(wired) => wired,
+            Err(_) => {
+                for event in events {
+                    tracing::warn!(entry_id = %event.entry_id, "audit_gateway_store_failed");
+                }
+                return Ok(());
+            }
+        };
+        if let Err(error) = wired.service.record_guarded(events, guard).await {
+            if let two_bot_core::audit_store::AuditStoreError::Db(db_error) = error {
+                if two_bot_core::privacy::is_record_changed(&db_error) {
+                    return Err(db_error);
+                }
+            }
+            for event in events {
+                tracing::warn!(entry_id = %event.entry_id, "audit_gateway_store_failed");
+            }
+        }
+        Ok(())
+    }
+
     /// One retry sweep: read the halt, then drain at most one bounded batch.
     /// Every readable halt also sets `two_bot_audit_delivery_halt` (1 while
     /// engaged, 0 once cleared) so the kill-switch state is visible to
