@@ -562,7 +562,7 @@ async fn install_choice_responder(bench: &mut Bench, members: impl Iterator<Item
     .await;
 }
 
-async fn wait_job_state(bench: &Bench, seq: u64, expected: &str) {
+async fn wait_job_started(bench: &Bench, seq: u64, must_stay_running: bool) {
     loop {
         let state: Option<String> =
             sqlx::query_scalar("SELECT state FROM gateway_onboarding_jobs WHERE seq = $1")
@@ -570,10 +570,14 @@ async fn wait_job_state(bench: &Bench, seq: u64, expected: &str) {
                 .fetch_optional(bench.db.pool())
                 .await
                 .unwrap();
-        if state.as_deref() == Some(expected) {
-            return;
+        match state.as_deref() {
+            Some("running") => return,
+            Some("completed") if !must_stay_running => return,
+            Some("completed") => {
+                panic!("job {seq} completed before erasure while advisory lock should hold it")
+            }
+            _ => tokio::time::sleep(Duration::from_millis(5)).await,
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -622,7 +626,7 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
             ))
             .await;
             lane.reached.notified().await;
-            wait_job_state(&bench, first_seq, "running").await;
+            wait_job_started(&bench, first_seq, true).await;
 
             ws.send(game_choice(
                 waiting_seq,
@@ -631,7 +635,9 @@ async fn onboarding_queue_erasing_member_during_game_choice_leaves_no_rows() {
                 &["survival"],
             ))
             .await;
-            wait_job_state(&bench, waiting_seq, "running").await;
+            // At point 0 (ack) and point 10 (reply), the first choice does not hold
+            // the game_picker lock, so the waiting choice can complete before polling.
+            wait_job_started(&bench, waiting_seq, matches!(point, 1..=9)).await;
 
             bench.erase(member).await;
             lane.pause_at.store(usize::MAX, Ordering::SeqCst);
@@ -687,10 +693,10 @@ async fn onboarding_queue_deletion_request_during_game_choice_leaves_no_rows() {
         lane.arm(8);
         ws.send(game_choice(3, "8203", MEMBER, &["shooters"])).await;
         lane.reached.notified().await;
-        wait_job_state(&bench, 3, "running").await;
+        wait_job_started(&bench, 3, true).await;
 
         ws.send(game_choice(4, "8204", MEMBER, &["survival"])).await;
-        wait_job_state(&bench, 4, "running").await;
+        wait_job_started(&bench, 4, true).await;
 
         fulfill_user_deletion(bench.db.pool(), &request_id)
             .await
