@@ -589,7 +589,7 @@ mod tests {
             let forgotten = Arc::clone(&forgotten);
             let invocation = interaction(tap, "opt-out");
             taps.push(tokio::spawn(async move {
-                let forget = |guild, member| {
+                let forget = move |guild, member| {
                     forgotten.lock().expect("forgotten").push((guild, member));
                 };
                 barrier.wait().await;
@@ -631,8 +631,9 @@ mod tests {
             .await
             .expect("suppressed"));
 
-        let forget = |guild, member| {
-            forgotten.lock().expect("forgotten").push((guild, member));
+        let forget_log = Arc::clone(&forgotten);
+        let forget = move |guild, member| {
+            forget_log.lock().expect("forgotten").push((guild, member));
         };
         privacy_command(
             db.pool(),
