@@ -568,7 +568,9 @@ finished after the replay read the source, leaving an erased member in a draw):
    every round.
 2. If receipts were already imported, keep the evidence and start again from a
    clean copy made before the import.
-3. If evidence is missing, stay offline. A draw can change long after its original announcement.
+3. If evidence is missing, stay offline.
+
+A draw can change long after its original announcement.
 The export omits **all** draws, including new rounds. Import rejects older
 files that contain draws. Regenerate the export with the current tool.
 
