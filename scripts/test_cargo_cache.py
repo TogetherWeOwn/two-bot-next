@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from collections.abc import Callable
 import contextlib
 import errno
 import fcntl
@@ -15,12 +16,23 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import cast
 import unittest
 from unittest.mock import patch
 
 import cargo_cache as cache
 
 SCRIPT = Path(cache.__file__).resolve()
+
+def _run_cargo(pool: Path, args: list[str], *, cargo: str, interval: float) -> int:
+    fn = cast(Callable[..., int], vars(cache)['run_cargo'])
+    return fn(pool, args, cargo=cargo, interval=interval)
+
+
+def _group_alive(pid: int) -> bool:
+    fn = cast(Callable[[int], bool], vars(cache)['group_alive'])
+    return fn(pid)
+
 
 class CacheTests(unittest.TestCase):
     def setUp(self):
@@ -436,7 +448,7 @@ class CacheTests(unittest.TestCase):
         self.fake.chmod(0o700)
         for _ in range(2):
             self.assertEqual(
-                cache.run_cargo(self.pool, ['check'], cargo=str(self.fake), interval=.02),
+                _run_cargo(self.pool, ['check'], cargo=str(self.fake), interval=.02),
                 0,
             )
             self.assert_slots_reusable()
@@ -483,27 +495,29 @@ class CacheTests(unittest.TestCase):
         slot = self.pool / 'slot-0'
         lease_path = slot / 'lease.json'
         deadline = time.monotonic() + 5
-        lease = None
+        cargo_pgid: int | None = None
         while time.monotonic() < deadline:
             if lease_path.exists() and list(slot.glob('target/*/debug/ready')):
-                data = json.loads(lease_path.read_text())
-                if 'cargo_pgid' in data:
-                    lease = data
-                    break
+                data = cast(object, json.loads(lease_path.read_text()))
+                if isinstance(data, dict):
+                    pgid = cast(dict[str, object], data).get('cargo_pgid')
+                    if isinstance(pgid, int):
+                        cargo_pgid = pgid
+                        break
             if child.poll() is not None:
                 self.fail(f'wrapper exited early: {child.communicate()}')
             time.sleep(.01)
-        self.assertIsNotNone(lease, 'fixture child did not record cargo_pgid and become ready')
+        assert isinstance(cargo_pgid, int), 'fixture child did not record cargo_pgid and become ready'
         child.send_signal(signal.SIGTERM)
         _out, err = child.communicate(timeout=5)
         self.assertEqual(child.returncode, 75, err)
         self.assertIn('interrupted by signal', err)
         self.assertTrue(lease_path.exists())
-        self.assertFalse(cache.group_alive(lease['cargo_pgid']))
+        self.assertFalse(_group_alive(cargo_pgid))
         recovery_err = io.StringIO()
         with contextlib.redirect_stderr(recovery_err):
             self.assertEqual(
-                cache.run_cargo(self.pool, ['check'], cargo=str(clean_fake), interval=.02),
+                _run_cargo(self.pool, ['check'], cargo=str(clean_fake), interval=.02),
                 0,
             )
         self.assertIn('stale_lease_recovered', recovery_err.getvalue())
@@ -527,7 +541,7 @@ class CacheTests(unittest.TestCase):
         clean_fake.write_text('#!/bin/sh\nexit 0\n')
         clean_fake.chmod(0o700)
         with self.assertRaisesRegex(cache.Refusal, 'symlink in cache'):
-            cache.run_cargo(self.pool, ['check'], cargo=str(self.fake), interval=.02)
+            _run_cargo(self.pool, ['check'], cargo=str(self.fake), interval=.02)
         lease_path = self.pool / 'slot-0' / 'lease.json'
         self.assertTrue(lease_path.exists())
         links = [
@@ -536,7 +550,7 @@ class CacheTests(unittest.TestCase):
         ]
         self.assertEqual(len(links), 1)
         with self.assertRaisesRegex(cache.Refusal, 'symlink in cache'):
-            cache.run_cargo(self.pool, ['check'], cargo=str(clean_fake), interval=.02)
+            _run_cargo(self.pool, ['check'], cargo=str(clean_fake), interval=.02)
         self.assertTrue(lease_path.exists())
 
     def test_budget_escape_arguments_refused(self):
