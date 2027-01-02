@@ -15,7 +15,7 @@ holds no membership path into the migrator group.
 | --- | --- | --- | --- | --- | --- |
 | `two_bot_migrator` | CONNECT, CREATE; no TEMP | Owner (DDL) | Owner | Owner | Owner |
 | `two_bot_runtime` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | Ordinary tables: SELECT, INSERT, UPDATE, DELETE; admission lanes: SELECT, INSERT, UPDATE only | USAGE, SELECT; no UPDATE | No access |
-| `two_web_reader` | CONNECT; no CREATE/TEMP | No access | No access | No access | USAGE; SELECT on eleven reviewed views |
+| `two_web_reader` | CONNECT; no CREATE/TEMP | No access | No access | No access | USAGE; SELECT on the reviewed views |
 | `two_bot_migrator_ro` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | SELECT on ordinary tables, admission lanes and SQLx ledger; no DML, no access to `runtime_only` tables | No access | USAGE; no view or function access |
 
 The owner-grant journal (`voice_owner_grants`) is an ordinary `table`-kind
@@ -56,6 +56,12 @@ clear the table; the website reader, read-only migrator and PUBLIC cannot
 access it. These grants do not register a collector, install a heat view or
 change the web contract version.
 
+`member_leaderboard_opt_outs` is a `legacy_view` over the Discord rows of
+`leaderboard_hides` for bot releases before migration 0511. Runtime may select, insert
+and delete through it, and the view itself refuses every read but the older
+`/privacy` statements. It is in `public`, so the website reader has no access. A later
+migration may drop it once no such release can come back.
+
 `retention_alerts` and `retention_purge_checks` are `runtime_only`. The runtime has the
 same rights as on an ordinary table. Migration 0513 grants them itself, so the bot can use both
 tables before the plan is applied again. The read-only migrator group has none, because no
@@ -73,10 +79,14 @@ both through `DUMP_TABLES` (`crates/core/src/backup/dump_file.rs`, via
 abort), and the go.two.gg `REDIRECT_DB` connector reads `invite_campaigns`
 (`wrangler/src/redirect-store.ts`, unbound today with a snapshot fallback).
 Each of those readers needs its own reviewed identity. The reviewed backup
-identity also needs `SELECT` on the SQLx ledger (`_sqlx_migrations`) when it
+identity needs `SELECT` on `music_favorites_id_seq` and `music_playlists_id_seq`
+from v22 and on `rollback_journal_id_seq` from v23. It needs no read access to
+the three tables. It also needs `SELECT` on the SQLx ledger (`_sqlx_migrations`) when it
 exists, because the dump records the applied cutover migrations in the
 manifest (see `docs/backup.md`); no group here gains that grant for backup —
-runtime stays unable to read the ledger. The plan transfers both
+runtime stays unable to read the ledger. A login that also runs the live query of
+`scripts/rollback_readiness_probe.py` needs `SELECT` on `gateway_onboarding_jobs_id_seq` too.
+The backup itself does not need that grant. The plan transfers both
 tables to the migrator and grants the migrator ALL with no runtime or reader
 grant; the verifier requires migrator ownership/privileges and rejects any
 runtime/reader access, including TOAST-storage ownership drift.

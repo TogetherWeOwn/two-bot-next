@@ -1,0 +1,61 @@
+diff --git a/crates/bot/src/command_runtime.rs b/crates/bot/src/command_runtime.rs
+index c0232dcb6..2b6158ab4 100644
+--- a/crates/bot/src/command_runtime.rs
++++ b/crates/bot/src/command_runtime.rs
+@@ -2212,6 +2212,15 @@ impl CommandRuntime {
+                 return ActivityOutcome::None;
+             }
+         };
++        // A message older than the sticky's last post is already above it.
++        let sent_at_ms = message.timestamp.as_micros() / 1_000;
++        if state
++            .as_ref()
++            .and_then(|sticky| sticky.last_posted_at_ms)
++            .is_some_and(|posted_at_ms| sent_at_ms < posted_at_ms)
++        {
++            return ActivityOutcome::Held;
++        }
+         match decide_activity(state.as_ref(), message.author.bot, guild_matches, true, now) {
+             ActivityDecision::Repost { .. } => {}
+             ActivityDecision::Hold => return ActivityOutcome::Held,
+diff --git a/crates/bot/src/command_runtime_tests.rs b/crates/bot/src/command_runtime_tests.rs
+index e7141c231..dc7ed96cc 100644
+--- a/crates/bot/src/command_runtime_tests.rs
++++ b/crates/bot/src/command_runtime_tests.rs
+@@ -398,7 +398,7 @@ pub(crate) fn message(id: u64, channel: u64, bot: bool, guild: Option<u64>) -> M
+         referenced_message: None,
+         role_subscription_data: None,
+         sticker_items: vec![],
+-        timestamp: Timestamp::from_str("2026-09-30T12:00:00.000+00:00").expect("stamp"),
++        timestamp: Timestamp::from_micros(now_millis_for_test() * 1_000).expect("stamp"),
+         thread: None,
+         tts: false,
+         webhook_id: None,
+diff --git a/crates/bot/src/sticky_uncertain_acceptance_tests.rs b/crates/bot/src/sticky_uncertain_acceptance_tests.rs
+index 4a0dd5de1..b617f8e69 100644
+--- a/crates/bot/src/sticky_uncertain_acceptance_tests.rs
++++ b/crates/bot/src/sticky_uncertain_acceptance_tests.rs
+@@ -739,3 +739,23 @@ async fn disabled_automation_and_ineligible_activity_touch_no_delivery_state() {
+     })
+     .await;
+ }
++
++#[tokio::test]
++async fn a_late_copy_of_an_old_message_does_not_repost_the_sticky() {
++    fixture(|db| {
++        Box::pin(async move {
++            let discord = Discord::start(FirstPost::Confirm, Cleanup::Deleted).await;
++            let runtime = discord.runtime(db.pool().clone(), true);
++            let mut old = message(70, CHANNEL, false, Some(GUILD));
++            let three_minutes_ago = (now_millis_for_test() - 180_000) * 1_000;
++            old.timestamp =
++                twilight_model::util::Timestamp::from_micros(three_minutes_ago).unwrap();
++            assert_eq!(runtime.on_message(&old).await, ActivityOutcome::Held);
++            assert_eq!(discord.posts().len(), 0, "the sticky is already below it");
++
++            assert_eq!(activity(&runtime, 71).await, ActivityOutcome::Reposted);
++            assert_eq!(discord.posts().len(), 1);
++        })
++    })
++    .await;
++}

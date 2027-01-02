@@ -804,13 +804,28 @@ pub mod store {
         if saved.as_deref() == Some(message_id) {
             return Ok(UnconfirmedPost::IsSticky);
         }
+        let already_not_saved = claim.as_deref().is_some_and(|c| {
+            c.starts_with("orphans ") && c.split(' ').any(|tok| tok == message_id)
+        });
+        let lost_its_claim = !already_not_saved && claim.as_deref() != Some(claim_token);
+        let orphan_token = if lost_its_claim {
+            format!("repost:{message_id}")
+        } else {
+            message_id.to_owned()
+        };
         let above_the_sticky =
             saved.and_then(|id| id.parse::<u64>().ok()) > message_id.parse().ok();
         sqlx::query(
             "UPDATE sticky_messages SET delivery_uncertain = TRUE, claimed_at = NULL,
                claim_token = CASE
-                 WHEN claim_token LIKE 'orphans %' THEN claim_token || ' ' || $4
-                 WHEN claim_token IS NULL OR claimed_at IS NOT NULL THEN 'orphans ' || $4
+                 WHEN claim_token LIKE 'orphans %' THEN
+                   CASE
+                     WHEN $4 = ANY(string_to_array(claim_token, ' '))
+                       OR ('repost:' || $4) = ANY(string_to_array(claim_token, ' '))
+                     THEN claim_token
+                     ELSE claim_token || ' ' || $6
+                   END
+                 WHEN claim_token IS NULL OR claimed_at IS NOT NULL THEN 'orphans ' || $6
                END
               WHERE guild_id = $1 AND channel_id = $2
                 AND (claim_token = $3
@@ -822,6 +837,7 @@ pub mod store {
         .bind(claim_token)
         .bind(message_id)
         .bind(above_the_sticky)
+        .bind(&orphan_token)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -834,10 +850,10 @@ pub mod store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(if claim.as_deref() == Some(claim_token) {
-            UnconfirmedPost::NotSaved
-        } else {
+        Ok(if lost_its_claim {
             UnconfirmedPost::LostItsClaim
+        } else {
+            UnconfirmedPost::NotSaved
         })
     }
 
@@ -864,7 +880,8 @@ pub mod store {
         guild_id: &str,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "UPDATE sticky_old_messages SET state = 'pending', next_attempt_at = clock_timestamp()
+            "UPDATE sticky_old_messages SET state = 'pending', updated_at = clock_timestamp(),
+               next_attempt_at = clock_timestamp()
               WHERE guild_id = $1 AND state = 'refused'",
         )
         .bind(guild_id)
@@ -917,7 +934,7 @@ pub mod store {
                 WHERE channel_id = $1 AND message_id = $2 FOR UPDATE
              )
              UPDATE sticky_old_messages AS old SET
-               state = $3,
+               state = $3, updated_at = clock_timestamp(),
                failures = old.failures + $4::int,
                next_attempt_at = clock_timestamp() + CASE $4::int
                  WHEN 0 THEN interval '3 seconds'

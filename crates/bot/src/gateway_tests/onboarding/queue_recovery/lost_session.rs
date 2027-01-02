@@ -2,6 +2,9 @@
 //! one, so the member may have left and come back unseen.
 
 use two_bot_core::funnel::now_millis_for_test;
+use two_bot_discord::LevelingRuntime;
+
+use crate::gateway::ShardState;
 
 use super::erasure::{opens_the_picker, rules};
 use super::restart::{delete_member, joins, leaves, next_start_sends_nothing_more, saved};
@@ -27,16 +30,27 @@ enum Session {
 /// on the other.
 pub(super) async fn run(bench: &Bench, resume: &str, identify: &str) -> Runner {
     let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(bench.mock.origin())).unwrap();
-    run_with(bench, bench.runtime(executor), resume, identify).await
+    run_with(
+        bench,
+        bench.runtime(executor),
+        None,
+        resume,
+        identify,
+        |_, _| {},
+    )
+    .await
 }
 
-async fn run_with(
+/// `record` can turn on what the bot records beside the queue.
+pub(super) async fn run_with(
     bench: &Bench,
     runtime: OnboardingRuntime,
+    leveling: Option<LevelingRuntime>,
     resume: &str,
     identify: &str,
+    record: impl FnOnce(&GatewaySessionStore, &mut ShardState),
 ) -> Runner {
-    sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
+    sqlx::query("UPDATE gateway_sessions SET resume_url = $1 WHERE shard_id = 0")
         .bind(resume)
         .execute(bench.db.pool())
         .await
@@ -44,12 +58,14 @@ async fn run_with(
     let store = bench.store();
     let saved = load_boot_session(&store).await.unwrap();
     let shard = transport::test_shard(saved.as_ref(), identify, None).unwrap();
-    let pipeline = Arc::new(build_pipeline(store.milestones().await.unwrap(), None));
+    let pipeline = Arc::new(build_pipeline(store.milestones().await.unwrap(), leveling));
     let state = Arc::new(RwLock::new(GatewayState::Armed));
+    let mut recording = ShardState::from(state.clone());
+    record(&store, &mut recording);
     let task = tokio::spawn(run_shard(
         shard,
         pipeline.clone(),
-        state.clone(),
+        recording,
         store,
         None,
         Some(Arc::new(runtime)),
@@ -579,7 +595,15 @@ async fn sent_before_the_end_is_saved(
         };
         let (runtime, lane) = lane_with(&bench, busy, pause_at);
         let (mut old, mut next) = (gateway(true).await, gateway(true).await);
-        let runner = run_with(&bench, runtime, &old.mock.url, &next.mock.url).await;
+        let runner = run_with(
+            &bench,
+            runtime,
+            None,
+            &old.mock.url,
+            &next.mock.url,
+            |_, _| {},
+        )
+        .await;
         assert_eq!(old.mock.authentication().await["op"], 6);
         if matches!(attempt, Try::AfterARestart) {
             old.send(resumed(3)).await;

@@ -416,22 +416,52 @@ async fn an_answer_acts_only_on_whoever_gives_it_in_this_server() {
 }
 
 #[tokio::test]
-async fn an_opted_out_member_is_not_asked_and_an_old_question_changes_nothing() {
+async fn an_opted_out_member_is_not_asked_and_each_confirmation_advances_the_board_revision() {
     let fixture = Fixture::new(Some(START), Some(STAFF_CHANNEL), Vec::new()).await;
     fixture.command("opt-out", START_MS - 1).await;
     assert!(fixture.blocked(MEMBER).await);
-    let before = fixture.everything_stored().await;
+    let stored = || async {
+        let (since, revision, version): (time::OffsetDateTime, i64, String) = sqlx::query_as(
+            "SELECT opted_out_at, revision, r.xmin::text
+             FROM privacy_opt_outs CROSS JOIN leaderboard_hide_revision r
+             WHERE r.singleton",
+        )
+        .fetch_one(fixture.test_db.pool())
+        .await
+        .unwrap();
+        let mut others = fixture.everything_stored().await;
+        others.retain(|row| !row.starts_with("privacy_opt_outs "));
+        let count = others.len();
+        others.retain(|row| !row.starts_with("leaderboard_hide_revision "));
+        assert_eq!(count - others.len(), 1);
+        (since, revision, version, others)
+    };
+    let (mut since, mut revision, mut version, others) = stored().await;
 
-    let requests = fixture.command("opt-out", START_MS).await;
-    assert!(json(&requests[1]).get("components").is_none());
-    assert!(reply(&requests).contains("already opted out"));
+    let command = fixture.command("opt-out", START_MS).await;
+    assert!(json(&command[1]).get("components").is_none());
+    let mut answers = vec![("opt-out", command)];
+    let mut times = vec![stored().await];
     for button in ANSWERS {
-        let requests = fixture.press(MEMBER, button).await;
-        assert!(reply(&requests).contains("already opted out"), "{button}");
-        assert!(staff_posts(&requests).is_empty(), "{button}");
+        answers.push((button, fixture.press(MEMBER, button).await));
+        times.push(stored().await);
+    }
+    for ((asked, requests), (now, current, row_version, rows)) in answers.iter().zip(times) {
+        assert!(reply(requests).contains("already opted out"), "{asked}");
+        assert!(staff_posts(requests).is_empty(), "{asked}");
+        if *asked == PRIVACY_OPT_OUT_KEEP_ID {
+            assert_eq!(now, since, "{asked}");
+            assert_eq!(row_version, version, "{asked}");
+        } else {
+            assert!(now > since, "{asked}");
+            revision += 1;
+        }
+        assert_eq!(current, revision, "{asked}");
+        assert_eq!(rows, others, "{asked}");
+        since = now;
+        version = row_version;
     }
     assert!(fixture.blocked(MEMBER).await);
-    assert_eq!(fixture.everything_stored().await, before);
     fixture.close().await;
 }
 

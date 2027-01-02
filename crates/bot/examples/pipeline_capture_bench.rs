@@ -266,12 +266,21 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         .await?;
     queries.take(None);
 
-    let (channel, channel_worker) =
-        channel_activity::Capture::start(pool.clone(), GUILD, channel_flag.as_deref()).unzip();
+    let (channel, channel_worker) = channel_activity::Capture::start(
+        store.clone(),
+        GUILD,
+        channel_flag.as_deref(),
+        Default::default(),
+    )
+    .unzip();
     let (drained, drain) = watch::channel(false);
     let (voice, voice_worker) = voice_on
-        .then(|| event_capture::Capture::start(GUILD, pool.clone(), drain))
+        .then(|| event_capture::Capture::start(GUILD, pool.clone(), drain, Default::default()))
         .unzip();
+
+    if let Some(capture) = &voice {
+        capture.follow(store.clone());
+    }
 
     let (mut messages, mut voice_presence, mut members) =
         (Family::default(), Family::default(), Family::default());
@@ -305,9 +314,10 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
             gateway_lifecycle_capture::attribute_message(&mut row, pipeline.cache(), guild);
             lifecycle.push(row);
         }
+        let mut ids = gateway_lifecycle_capture::Identities::read(kind, &text);
         let event = parse(text)?;
         if let Some(capture) = &voice {
-            capture.gateway(&event, &cursor);
+            capture.gateway(&event, &cursor, ids.single.as_ref());
         }
         let family = match event {
             Event::MessageCreate(_) | Event::MessageUpdate(_) | Event::MessageDelete(_) => {
@@ -322,10 +332,16 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
             continue;
         }
         let raw = member_scope.and_then(|guild| {
-            gateway_capture::translate(guild, &event, pipeline.cache(), pipeline.handlers().store())
+            gateway_capture::translate(
+                guild,
+                &event,
+                pipeline.cache(),
+                pipeline.handlers().store(),
+                &mut ids,
+            )
         });
         if let Some(guild) = lifecycle_guild {
-            lifecycle.extend(gateway_lifecycle_capture::dispatch(guild, &event));
+            lifecycle.extend(gateway_lifecycle_capture::dispatch(guild, &event, ids));
         }
         commit(&pipeline, &store, &event, &cursor, raw, &lifecycle).await?;
         let (statements, commits) = queries.take(None);

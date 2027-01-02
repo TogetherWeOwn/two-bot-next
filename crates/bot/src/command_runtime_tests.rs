@@ -17,6 +17,8 @@
 
 #![cfg(test)]
 
+#[path = "event_tools_reschedule_tests.rs"]
+mod event_tools_reschedule_tests;
 #[path = "feed_read_strict_decode_acceptance_tests.rs"]
 mod feed_read_strict_decode_acceptance_tests;
 #[path = "feed_sticky_strict_decode_acceptance_tests.rs"]
@@ -33,6 +35,8 @@ mod live_feed_command_consumer_acceptance_tests;
 #[path = "live_self_role_consumer_acceptance_tests.rs"]
 mod live_self_role_consumer_acceptance_tests;
 
+#[path = "lfg_deleted_message_tests.rs"]
+mod lfg_deleted_message_tests;
 #[path = "member_authority_cause_acceptance.rs"]
 mod member_authority_cause_acceptance;
 #[path = "member_dispatch_authority_acceptance.rs"]
@@ -96,6 +100,8 @@ mod giveaway_admission_edge_acceptance_tests;
 mod giveaway_create_entry_acceptance_tests;
 #[path = "giveaway_list_facts_acceptance_tests.rs"]
 mod giveaway_list_facts_acceptance_tests;
+#[path = "giveaway_slow_read_tests.rs"]
+mod giveaway_slow_read_tests;
 #[path = "home_stats_acceptance_tests.rs"]
 mod home_stats_acceptance_tests;
 #[path = "mod_preflight_acceptance.rs"]
@@ -112,6 +118,8 @@ mod schedule_absolute_correction_tests;
 mod schedule_delivery_truth_acceptance_tests;
 #[path = "schedule_preview_dispatch_acceptance.rs"]
 mod schedule_preview_dispatch_acceptance;
+#[path = "schedule_refused_run_tests.rs"]
+mod schedule_refused_run_tests;
 #[path = "schedule_strict_decode_acceptance_tests.rs"]
 mod schedule_strict_decode_acceptance_tests;
 
@@ -136,7 +144,7 @@ use twilight_model::application::interaction::{Interaction, InteractionData, Int
 use twilight_model::channel::message::component::ComponentType;
 use twilight_model::channel::message::{Message, MessageFlags, MessageType};
 use twilight_model::gateway::event::Event;
-use twilight_model::gateway::payload::incoming::{InteractionCreate, Ready};
+use twilight_model::gateway::payload::incoming::{BanRemove, InteractionCreate, Ready};
 use twilight_model::guild::{MemberFlags, Permissions, UnavailableGuild};
 use twilight_model::id::{AnonymizableId, Id};
 use twilight_model::oauth::{ApplicationFlags, ApplicationIntegrationMap, PartialApplication};
@@ -1741,6 +1749,97 @@ async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_e
     db.close().await.expect("dispose fixture");
 }
 
+/// A saved warning whose completion could not be recorded must not ask for a
+/// retry: the next `/warn` is a new request and would add a second warning.
+#[tokio::test]
+async fn a_saved_warning_with_a_failed_completion_does_not_ask_for_a_retry() {
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    sqlx::query(
+        "ALTER TABLE moderation_idempotency ADD CONSTRAINT refuse_done CHECK (state <> 'done')",
+    )
+    .execute(db.pool())
+    .await
+    .expect("refuse completion");
+    let mut script = vec![RestResponse::status(200)];
+    script.extend(authority_reads(true));
+    script.push(scripted_json(serde_json::json!(
+        {"user": {"id": "3333", "bot": false}, "roles": []}
+    )));
+    script.push(scripted_json(
+        serde_json::json!({"user": {"id": "4444", "bot": true}, "roles": ["103"]}),
+    ));
+    script.push(RestResponse::status(200));
+    let (mock, origin) = MockRest::start_script(script).await;
+    let runtime = runtime_with_member(member_gates(), origin, db.pool().clone());
+    runtime.on_interaction(&member_slash("warn")).await;
+    let warnings: i64 = sqlx::query_scalar("SELECT count(*) FROM moderation_warnings")
+        .fetch_one(db.pool())
+        .await
+        .expect("warning rows");
+    let reply = mock.deferred_reply()["content"].to_string();
+    mock.shutdown().await;
+    db.close().await.expect("dispose fixture");
+    assert_eq!(warnings, 1, "the warning is saved");
+    assert!(
+        reply.contains("may already") && !reply.contains("failed; try again"),
+        "{reply}"
+    );
+}
+
+/// Discord answers the first ban with 500, so its outcome is unknown and the
+/// store refuses every later ban. Those replies must name that cause: a retry
+/// can never work, and a second moderator did not see the first reply.
+#[tokio::test]
+async fn a_ban_after_an_unconfirmed_ban_names_the_earlier_one() {
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    let mut replies = Vec::new();
+    let mut bans_sent = Vec::new();
+    for (id, name) in [(9001, "ban"), (9002, "ban"), (9003, "tempban")] {
+        let mut script = vec![RestResponse::status(200)];
+        script.extend(authority_reads(true));
+        script.push(scripted_json(serde_json::json!(
+            {"user": {"id": "3333", "bot": false}, "roles": []}
+        )));
+        script.push(scripted_json(
+            serde_json::json!({"user": {"id": "4444", "bot": true}, "roles": ["103"]}),
+        ));
+        if id == 9001 {
+            script.push(RestResponse::status(500));
+        }
+        script.push(RestResponse::status(200));
+        let (mock, origin) = MockRest::start_script(script).await;
+        // A new runtime per command keeps the actor cooldown out of the test.
+        let runtime = runtime_with_member(member_gates(), origin, db.pool().clone());
+        let mut interaction = timed_member_slash(name);
+        interaction.id = Id::new(id);
+        runtime.on_interaction(&interaction).await;
+        bans_sent.push(
+            mock.requests()
+                .iter()
+                .filter(|r| r.method == "PUT" && r.path.contains("/bans/"))
+                .count(),
+        );
+        replies.push(mock.deferred_reply()["content"].to_string());
+        mock.shutdown().await;
+    }
+    db.close().await.expect("dispose fixture");
+    assert_eq!(bans_sent, [1, 0, 0], "only the first ban reaches Discord");
+    assert!(
+        replies[0].contains("Discord did not confirm the action."),
+        "{replies:?}"
+    );
+    for reply in &replies[1..] {
+        assert!(
+            reply.contains("An earlier ban or unban of this member is still unconfirmed")
+                && reply.contains("Ask an operator")
+                && !reply.contains("failed; try again"),
+            "{replies:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_completed_kick_replays_after_its_target_left_without_a_denial() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
@@ -1915,6 +2014,281 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
         "an empty sweep succeeds, got {idle_result:?}"
     );
     idle_mock.shutdown().await;
+    db.close().await.expect("dispose fixture");
+}
+
+async fn temporary_ban(pool: &PgPool, server: u64, user: u64, state: &str, ends: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO moderation_member_bans (request_id, guild_id, user_id, state, created_at)
+         VALUES ('r{user}', '{server}', '{user}', 'accepted', now());
+         INSERT INTO moderation_scheduled_unbans
+           (request_id, guild_id, user_id, execute_at, reason, state, created_at)
+         VALUES ('r{user}', '{server}', '{user}', '{ends}', 'Temporary ban expired: staff text',
+                 '{state}', now());"
+    )))
+    .execute(pool)
+    .await
+    .expect("seed a temporary ban");
+}
+
+fn discord_error(status: u16, code: u64) -> RestResponse {
+    RestResponse {
+        status,
+        body: Some(serde_json::json!({ "message": "synthetic", "code": code }).to_string()),
+        delay: Duration::ZERO,
+    }
+}
+
+fn lift_runtime(
+    pool: &PgPool,
+    server: u64,
+    origin: String,
+    member: &Arc<MemberRuntime>,
+) -> Arc<CommandRuntime> {
+    CommandRuntime::new_with_member(
+        pool.clone(),
+        ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap(),
+        router_with_commands(member_gates()),
+        server,
+        member_gates().automations,
+        Arc::clone(member),
+    )
+}
+
+fn ban_remove(server: u64, id: u64) -> Event {
+    Event::BanRemove(BanRemove {
+        guild_id: Id::new(server),
+        user: user(id, false),
+    })
+}
+
+/// Discord says that a ban was lifted. The handle ends when the bot dealt with it.
+fn ban_lifted(runtime: &Arc<CommandRuntime>, server: u64, id: u64) -> JoinHandle<()> {
+    let event = ban_remove(server, id);
+    preview_callback_acceptance::dispatch_worker(|| assert!(runtime.dispatch(&event)))
+}
+
+/// A deletion keeps the unban of a temporary ban. Staff can lift the ban in Discord
+/// first, or the sweep does it when it is due. Either way the next retention run
+/// deletes the rest. An event alone proves nothing: it can be old, and the member can
+/// be banned again since. `STAYS` asked for no deletion, and nobody lifts their ban.
+#[tokio::test(flavor = "current_thread")]
+async fn a_kept_temporary_ban_is_released_by_a_manual_unban_or_the_sweep() {
+    use two_bot_core::member_moderation::MemberModerationStore as _;
+    use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
+    const SERVER: u64 = 1_550_102_030_405_060_801;
+    const LIFTED: u64 = 1_550_102_030_405_060_901;
+    /// The bot stopped between Discord's answer to the ban and the next step.
+    const STAGED: u64 = 1_550_102_030_405_060_902;
+    /// A restore brought it back.
+    const RESTORED: u64 = 1_550_102_030_405_060_903;
+    const DUE: u64 = 1_550_102_030_405_060_904;
+    const STAYS: u64 = 1_550_102_030_405_060_905;
+    const NOT_BANNED_BY_US: u64 = 1_550_102_030_405_060_906;
+
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    let server = SERVER.to_string();
+    for (user, state, ends) in [
+        (LIFTED, "pending", "2099-01-01"),
+        (STAGED, "staged", "2020-01-01"),
+        (RESTORED, "quarantined", "2099-01-01"),
+        (DUE, "pending", "2020-01-01"),
+        (STAYS, "pending", "2099-01-01"),
+    ] {
+        temporary_ban(db.pool(), SERVER, user, state, ends).await;
+        if user != STAYS {
+            request_user_deletion(db.pool(), &server, &user.to_string())
+                .await
+                .unwrap();
+        }
+    }
+    let report = run_retention(db.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(report.deletions_completed, 4);
+    let states = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM moderation_scheduled_unbans ORDER BY user_id",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+    };
+    let kept = ["pending", "staged", "quarantined", "pending", "pending"];
+    assert_eq!(states().await, kept);
+
+    let member = MemberRuntime::for_test(db.pool().clone(), &server);
+    let unknown_ban = || RestResponse {
+        delay: Duration::from_millis(300),
+        ..discord_error(404, 10026)
+    };
+    let (mock, origin) = MockRest::start_script(vec![
+        scripted_json(serde_json::json!({ "user": user(LIFTED, false), "reason": null })),
+        discord_error(404, 10004),
+        discord_error(500, 0),
+        unknown_ban(),
+        unknown_ban(),
+        unknown_ban(),
+    ])
+    .await;
+    let runtime = lift_runtime(db.pool(), SERVER, origin, &member);
+    let handled = |id: u64| ban_lifted(&runtime, SERVER, id);
+    assert!(
+        !runtime.dispatch(&ban_remove(GUILD, LIFTED)),
+        "another server"
+    );
+    handled(NOT_BANNED_BY_US).await.unwrap();
+    // A ban without its answer can still land, and then it needs its unban.
+    let ban = |state: &'static str| {
+        sqlx::query("UPDATE moderation_member_bans SET state = $1 WHERE user_id = $2")
+            .bind(state)
+            .bind(LIFTED.to_string())
+            .execute(db.pool())
+    };
+    ban("prepared").await.unwrap();
+    handled(LIFTED).await.unwrap();
+    ban("accepted").await.unwrap();
+    assert!(mock.requests().is_empty(), "nothing to ask Discord about");
+    for why in ["banned again", "the bot left", "no answer"] {
+        handled(LIFTED).await.unwrap();
+        assert_eq!(states().await, kept, "{why}");
+    }
+    assert_eq!(mock.requests().len(), 3);
+
+    // The next ban of this member starts only when the answer is used.
+    let lifted = handled(LIFTED);
+    wait_for(|| mock.requests().len() == 4, "the question").await;
+    let user_id = LIFTED.to_string();
+    let next_ban = member
+        .store()
+        .serialize_member(&server, &user_id, states)
+        .await;
+    assert_eq!(next_ban[0], "cancelled");
+    lifted.await.unwrap();
+    for id in [STAGED, RESTORED] {
+        handled(id).await.unwrap();
+    }
+    let path = format!("/guilds/{SERVER}/bans/{RESTORED}");
+    let last = mock.requests().pop().unwrap();
+    assert_eq!(last.method, "GET");
+    assert!(last.path.ends_with(&path), "{}", last.path);
+    mock.shutdown().await;
+    assert_eq!(
+        states().await,
+        ["cancelled", "cancelled", "cancelled", "pending", "pending"]
+    );
+
+    let (mock, origin) = MockRest::start_script(vec![
+        scripted_json(serde_json::to_value(user(4444, true)).unwrap()),
+        RestResponse::status(204),
+    ])
+    .await;
+    let rest = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
+    assert!((sweep_job(member, rest).action)().await.is_ok());
+    let deletes = mock.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].path.ends_with(&DUE.to_string()));
+    mock.shutdown().await;
+
+    run_retention(db.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(states().await, ["pending"], "an ordinary temporary ban");
+    let named: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM moderation_member_bans WHERE user_id <> $1)
+              + (SELECT count(*) FROM moderation_audit WHERE target_id <> $1)",
+    )
+    .bind(STAYS.to_string())
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(named, 0);
+    db.close().await.expect("dispose fixture");
+}
+
+/// Staff can also lift the ban before the member's data is deleted. No second event comes
+/// after the deletion, so the first one has to settle the saved unban. An event of
+/// somebody who is banned again settles nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_temporary_ban_lifted_before_the_deletion_leaves_nothing() {
+    use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
+    const SERVER: u64 = 1_550_102_030_405_060_801;
+    /// Discord still lists this ban.
+    const BANNED: u64 = 1_550_102_030_405_060_920;
+    /// Nobody asks for a deletion here.
+    const PARDONED: u64 = 1_550_102_030_405_060_921;
+    const LATER: &str = "2099-01-01";
+
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    let pool = db.pool();
+    let member = MemberRuntime::for_test(pool.clone(), &SERVER.to_string());
+    let mut script = vec![scripted_json(
+        serde_json::json!({ "user": user(BANNED, false), "reason": null }),
+    )];
+    script.extend((0..7).map(|_| discord_error(404, 10026)));
+    let (mock, origin) = MockRest::start_script(script).await;
+    let runtime = lift_runtime(pool, SERVER, origin, &member);
+    let ask = |id: u64| async move {
+        request_user_deletion(pool, &SERVER.to_string(), &id.to_string())
+            .await
+            .unwrap();
+    };
+    for id in [BANNED, PARDONED] {
+        temporary_ban(pool, SERVER, id, "pending", LATER).await;
+        ban_lifted(&runtime, SERVER, id).await.unwrap();
+    }
+    ask(BANNED).await;
+    for (n, state) in (0..).zip(["pending", "staged", "quarantined"]) {
+        let (lifted_first, asked_first) = (BANNED + 10 + n, BANNED + 20 + n);
+        for id in [lifted_first, asked_first] {
+            temporary_ban(pool, SERVER, id, state, LATER).await;
+        }
+        ban_lifted(&runtime, SERVER, lifted_first).await.unwrap();
+        ask(lifted_first).await;
+        ask(asked_first).await;
+        ban_lifted(&runtime, SERVER, asked_first).await.unwrap();
+    }
+    assert_eq!(mock.requests().len(), 8, "one question for each event");
+    mock.shutdown().await;
+
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(report.deletions_completed, 7);
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws(' ', user_id, 'unban', state, reason) FROM moderation_scheduled_unbans
+         UNION ALL SELECT concat_ws(' ', user_id, 'ban', state) FROM moderation_member_bans
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        [
+            format!("{BANNED} ban accepted"),
+            format!("{BANNED} unban pending The temporary ban has ended"),
+            format!("{PARDONED} ban accepted"),
+            format!("{PARDONED} unban cancelled Temporary ban expired: staff text"),
+        ]
+    );
+
+    // Staff can ban the pardoned member again by hand. The old unban must not lift that.
+    sqlx::query("UPDATE moderation_scheduled_unbans SET execute_at = '2020-01-01'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (mock, origin) = MockRest::start_script(vec![
+        scripted_json(serde_json::to_value(user(4444, true)).unwrap()),
+        RestResponse::status(204),
+    ])
+    .await;
+    let rest = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
+    assert!((sweep_job(member, rest).action)().await.is_ok());
+    let deletes = mock.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].path.ends_with(&BANNED.to_string()));
+    mock.shutdown().await;
     db.close().await.expect("dispose fixture");
 }
 
@@ -2920,6 +3294,11 @@ async fn shared_runtime_routes_leveling_once_with_legacy_visibility_and_guild_fe
         two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
             .await
             .expect("migrated test database; no credential fallback");
+    sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .bind(GUILD_S)
+        .execute(db.pool())
+        .await
+        .expect("known website hides");
     let (mock, origin) = MockRest::start(vec![204, 200, 204, 200, 204, 200, 204, 200]).await;
     let executor = ActionExecutor::with_proxy("mock-only-token".into(), Some(origin)).unwrap();
     let runtime = CommandRuntime::new(
@@ -5427,6 +5806,7 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
     use two_bot_core::AutomodConfig;
     use two_bot_discord::automod::event_to_automod;
     use two_bot_discord::automod_activation::{AutomodActivation, AutomodFacts, FetchedMessage};
+    use two_bot_discord::automod_lane::LaneWait;
 
     use crate::automod_gateway::{process, WorkerVerdict};
     use crate::command_runtime::LANE_MESSAGES;
@@ -5434,10 +5814,17 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
 
     struct NoFetch;
     impl AutomodFacts for NoFetch {
-        async fn fetch_message(&self, _: &str, _: &str, _: &str) -> Option<FetchedMessage> {
+        async fn fetch_message(
+            &self,
+            _: &LaneWait<'_>,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&[String]>,
+        ) -> Option<FetchedMessage> {
             panic!("complete create needs no REST enrichment");
         }
-        async fn target_facts(&self, _: &MessageSubject) -> Option<TargetFacts> {
+        async fn target_facts(&self, _: &LaneWait<'_>, _: &MessageSubject) -> Option<TargetFacts> {
             panic!("clean create needs no enforcement facts");
         }
     }
@@ -6992,8 +7379,16 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
             ..RestResponse::status(201)
         },
         RestResponse {
+            body: Some(response.to_string()),
+            ..RestResponse::status(200)
+        },
+        RestResponse {
             body: Some(unmirrored.to_string()),
             ..RestResponse::status(201)
+        },
+        RestResponse {
+            body: Some(unmirrored.to_string()),
+            ..RestResponse::status(200)
         },
         RestResponse::status(201),
     ])
@@ -7051,7 +7446,8 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     retry.id = Id::new(7000);
     assert_eq!(submit(&retry).await.unwrap(), receipt);
     let requests = mock.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].method, "GET");
     let path = format!("/api/v10/guilds/{GUILD}/scheduled-events");
     assert_eq!(requests[2].path, path);
     let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
@@ -7084,7 +7480,7 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
             .expect_err("unconfirmed event")
             .contains("Check Discord Events"));
     }
-    assert_eq!(mock.requests().len(), 5);
+    assert_eq!(mock.requests().len(), 7);
 
     mock.shutdown().await;
     db.close().await;

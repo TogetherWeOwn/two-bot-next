@@ -29,11 +29,21 @@ static LATEST: RwLock<Option<Report>> = RwLock::new(None);
 
 /// The last result. `None` while the count is off.
 pub fn latest() -> Option<Report> {
+    #[expect(
+        clippy::expect_used,
+        reason = "LATEST RwLock critical sections only clone or replace Option<Report>"
+    )]
     LATEST.read().expect("member count").clone()
 }
 
 fn publish(report: Report) {
-    *LATEST.write().expect("member count") = Some(report);
+    #[expect(
+        clippy::expect_used,
+        reason = "LATEST RwLock critical sections only clone or replace Option<Report>"
+    )]
+    {
+        *LATEST.write().expect("member count") = Some(report);
+    }
 }
 
 fn allowed(guild: &str, switch: Option<&str>) -> bool {

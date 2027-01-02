@@ -41,7 +41,11 @@ impl StickyChange {
     /// The transaction for the write. It has the lock that stops the posts of the sticky, and
     /// without it nothing may be written.
     pub fn transaction(&self) -> ChangeTransaction {
-        let begun = self.0.lock().expect("sticky change").take();
+        let begun = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         begun.unwrap_or(Err(sqlx::Error::PoolTimedOut))
     }
 }
@@ -133,14 +137,13 @@ pub struct FailedPost {
 }
 
 impl FailedPost {
-    /// Other calls of the bot had the send lane, or a rate limit was on. Discord did not take
-    /// the post, and it can be made later: the lane stays closed until Discord allows it.
+    /// Other calls of the bot had the send lane, or their rate limit was still on. The
+    /// post never left, and it can be made once they are done.
     #[must_use]
     pub fn had_no_turn(&self) -> bool {
         let paused = matches!(
             self.error,
-            DiscordError::RateLimited
-                | DiscordError::Guard(GuardError::AdmissionTimeout | GuardError::GlobalPaused)
+            DiscordError::Guard(GuardError::AdmissionTimeout | GuardError::GlobalPaused)
         );
         paused || self.error.is_admission_blocked()
     }
@@ -172,7 +175,10 @@ impl ActionExecutor {
             async move {
                 let begun = begin_change(&pool, &guild, &channel);
                 let begun = tokio::time::timeout(STICKY_LANE_STEP, begun).await;
-                *change.0.lock().expect("sticky change") = begun.ok();
+                *change
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = begun.ok();
             }
         })
     }
@@ -189,7 +195,7 @@ impl ActionExecutor {
     ) -> Self {
         let pool = pool.clone();
         let key = [guild_id, channel_id, claim_token].map(str::to_owned);
-        self.sending_if(move || {
+        self.sending_if_async(move || {
             let (pool, [guild, channel, claim]) = (pool.clone(), key.clone());
             async move {
                 let wanted = is_wanted(&pool, &guild, &channel, &claim);
@@ -356,32 +362,57 @@ pub async fn release_sticky_post(
 ///
 /// The bot can delete in this channel, so what Discord refused there is tried again. Returns
 /// whether the audit log says that this message was left behind.
+/// Outcome of removing a tracked old sticky message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupFinished {
+    /// True if the row had already failed an earlier delete attempt.
+    pub was_left_behind: bool,
+    /// True unless this orphan was recorded specifically from a refused save
+    /// (unprefixed message ID in `orphans ...`), so lost-claim orphans and
+    /// edits during deferred cleanup still trigger a repost while refused saves
+    /// do not loop.
+    pub should_repost: bool,
+}
+
 pub async fn finish_sticky_cleanup(
     pool: &Pool<Postgres>,
     guild_id: &str,
     gone: &GoneSticky,
-) -> Result<bool, sqlx::Error> {
+) -> Result<CleanupFinished, sqlx::Error> {
     let mut tx = pool.begin().await?;
     // The sticky comes first, as in every other statement that needs both tables.
-    sqlx::query(
-        "UPDATE sticky_messages SET
-           claim_token = NULLIF(array_to_string(
-             array_remove(string_to_array(claim_token, ' '), $3), ' '), 'orphans'),
-           delivery_uncertain =
-             array_remove(string_to_array(claim_token, ' '), $3) <> ARRAY['orphans']
-          WHERE guild_id = $1 AND channel_id = $2 AND claim_token LIKE 'orphans %'",
+    let refused_save: bool = sqlx::query_scalar(
+        "WITH before AS (
+           SELECT claim_token FROM sticky_messages
+            WHERE guild_id = $1 AND channel_id = $2 AND claim_token LIKE 'orphans %'
+            FOR UPDATE
+         ), updated AS (
+           UPDATE sticky_messages SET
+             claim_token = NULLIF(array_to_string(
+               array_remove(array_remove(string_to_array(claim_token, ' '), $3), 'repost:' || $3),
+               ' '), 'orphans'),
+             delivery_uncertain =
+               array_remove(array_remove(string_to_array(claim_token, ' '), $3), 'repost:' || $3)
+                 <> ARRAY['orphans']
+            WHERE guild_id = $1 AND channel_id = $2 AND claim_token LIKE 'orphans %'
+         )
+         SELECT EXISTS (
+           SELECT FROM before
+            WHERE $3 = ANY(string_to_array(claim_token, ' '))
+         )",
     )
     .bind(guild_id)
     .bind(&gone.channel_id)
     .bind(&gone.message_id)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-    let was_left_behind = sqlx::query_scalar(
+    let was_left_behind: bool = sqlx::query_scalar(
         "WITH gone AS (
            DELETE FROM sticky_old_messages WHERE channel_id = $1 AND message_id = $2
            RETURNING state
          ), again AS (
-           UPDATE sticky_old_messages SET state = 'pending', next_attempt_at = clock_timestamp()
+           UPDATE sticky_old_messages SET state = 'pending', updated_at = clock_timestamp(),
+               next_attempt_at = clock_timestamp()
             WHERE channel_id = $1 AND message_id <> $2 AND state = 'refused'
          )
          SELECT EXISTS (SELECT FROM gone WHERE state <> 'new')",
@@ -391,7 +422,10 @@ pub async fn finish_sticky_cleanup(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(was_left_behind)
+    Ok(CleanupFinished {
+        was_left_behind,
+        should_repost: !refused_save,
+    })
 }
 
 /// Queue a scheduled message to be posted again at `next_run_at_iso`. Returns `false`

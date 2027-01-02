@@ -33,12 +33,14 @@ pub(super) enum Break {
     Lost,
     /// The database gets it after [`Relay::late`].
     Late,
+    /// Let this matching statement pass through normally so a later match can break.
+    Pass,
     /// As [`AnswerLost`](Self::AnswerLost), for the `COMMIT` that follows the statement.
     CommitAnswerLost,
     /// The database runs it, and does not notice that the bot is gone.
     Unnoticed,
 }
-use Break::{AnswerLost, CommitAnswerLost, Late, Lost, Unnoticed};
+use Break::{AnswerLost, CommitAnswerLost, Late, Lost, Pass, Unnoticed};
 
 /// Passes everything on between the bot and its database, except what `breaks` says.
 pub(super) struct Relay {
@@ -62,6 +64,37 @@ pub(super) async fn soon<T>(wait: impl Future<Output = T>) -> T {
 
 async fn on(signal: &watch::Sender<bool>) {
     let _ = signal.subscribe().wait_for(|on| *on).await;
+}
+
+// Startup has no tag. All lengths include the four length bytes but exclude the tag.
+async fn frame(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    tagged: bool,
+) -> std::io::Result<Vec<u8>> {
+    let prefix = usize::from(tagged);
+    let mut packet = vec![0; prefix + 4];
+    reader.read_exact(&mut packet).await?;
+    let size = u32::from_be_bytes(packet[prefix..].try_into().unwrap()) as usize;
+    assert!((4..=1_048_576).contains(&size));
+    packet.resize(prefix + size, 0);
+    reader.read_exact(&mut packet[prefix + 4..]).await?;
+    Ok(packet)
+}
+
+#[tokio::test]
+async fn relay_separates_coalesced_frames_and_reassembles_fragmented_frames() {
+    let packets = b"P\0\0\0\x08abc\0B\0\0\0\x06\0\0S\0\0\0\x04";
+    for capacity in [1, packets.len()] {
+        let (mut writer, mut reader) = tokio::io::duplex(capacity);
+        let write = writer.write_all(packets);
+        let read = async {
+            for expected in [&packets[..9], &packets[9..16], &packets[16..]] {
+                assert_eq!(frame(&mut reader, true).await.unwrap(), expected);
+            }
+        };
+        let (result, ()) = tokio::join!(write, read);
+        result.unwrap();
+    }
 }
 
 impl Relay {
@@ -93,49 +126,90 @@ impl Relay {
                 }
             }
         });
-        let pool = PgPoolOptions::new().connect_lazy_with(options.host("127.0.0.1").port(port));
+        let pool = PgPoolOptions::new().connect_lazy_with(
+            options
+                .host("127.0.0.1")
+                .port(port)
+                .ssl_mode(sqlx::postgres::PgSslMode::Disable),
+        );
         world.bot = bot(&pool, &world.rest);
         relay
     }
 
     async fn pass_on(self: Arc<Self>, mut client: TcpStream, mut server: TcpStream) {
-        let (mut up, mut down) = (vec![0; 65_536], vec![0; 65_536]);
-        // The bot sends the text of a statement first, and its values in the next packet.
-        let mut prepared = false;
-        loop {
-            tokio::select! {
-                () = self.wait_for_the_outage() => return,
-                Ok(read @ 1..) = client.read(&mut up) => {
-                    let packet = &up[..read];
-                    if has(packet, self.statement.as_bytes()) {
-                        prepared = true;
-                    } else if prepared && self.is_due(packet) {
-                        prepared = false;
+        let (mut input, mut output) = client.split();
+        let (mut replies, mut requests) = server.split();
+        let forward = async {
+            let startup = frame(&mut input, false).await?;
+            requests.write_all(&startup).await?;
+            let mut target = None;
+            let mut awaiting_commit = false;
+            loop {
+                let packet = frame(&mut input, true).await?;
+                if packet[0] == b'P' {
+                    let mut fields = packet[5..].split(|byte| *byte == 0);
+                    let name = fields.next().unwrap();
+                    let sql = fields.next().unwrap();
+                    if awaiting_commit && has(sql, b"COMMIT") {
+                        awaiting_commit = false;
                         let next = self.breaks.lock().unwrap().pop_front();
                         if let Some(next) = next {
-                            self.away.send_replace(self.outage);
-                            drop(client);
-                            return self.break_off(next, packet, server).await;
+                            return Ok::<_, std::io::Error>((next, packet));
+                        }
+                    } else if has(sql, self.statement.as_bytes()) {
+                        target = Some(name.to_vec());
+                    } else if target.as_deref() == Some(name) {
+                        target = None;
+                    }
+                }
+                if awaiting_commit && packet[0] == b'Q' && has(&packet, b"COMMIT") {
+                    awaiting_commit = false;
+                    let next = self.breaks.lock().unwrap().pop_front();
+                    if let Some(next) = next {
+                        return Ok::<_, std::io::Error>((next, packet));
+                    }
+                }
+                if packet[0] == b'B'
+                    && target.is_some()
+                    && packet[5..].split(|byte| *byte == 0).nth(1) == target.as_deref()
+                {
+                    let front = self.breaks.lock().unwrap().front().copied();
+                    if matches!(front, Some(CommitAnswerLost)) {
+                        awaiting_commit = true;
+                        requests.write_all(&packet).await?;
+                        continue;
+                    }
+                    let next = self.breaks.lock().unwrap().pop_front();
+                    if let Some(next) = next.filter(|next| !matches!(next, Pass)) {
+                        let mut batch = packet;
+                        loop {
+                            let part = frame(&mut input, true).await?;
+                            batch.extend_from_slice(&part);
+                            if part[0] == b'S' {
+                                return Ok::<_, std::io::Error>((next, batch));
+                            }
                         }
                     }
-                    server.write_all(packet).await.unwrap();
                 }
-                Ok(read @ 1..) = server.read(&mut down) => {
-                    if client.write_all(&down[..read]).await.is_err() { return }
-                }
-                else => return,
+                requests.write_all(&packet).await?;
             }
-        }
-    }
-
-    fn is_due(&self, packet: &[u8]) -> bool {
-        let next = self.breaks.lock().unwrap().front().copied();
-        !matches!(next, Some(CommitAnswerLost)) || has(packet, b"COMMIT")
+        };
+        let (next, batch) = tokio::select! {
+            () = self.wait_for_the_outage() => return,
+            _ = tokio::io::copy(&mut replies, &mut output) => return,
+            result = forward => match result {
+                Ok(pair) => pair,
+                Err(_) => return,
+            },
+        };
+        self.away.send_replace(self.outage);
+        drop(client);
+        self.break_off(next, &batch, server).await;
     }
 
     async fn break_off(&self, next: Break, packet: &[u8], mut server: TcpStream) {
         match next {
-            Lost => return,
+            Lost | Pass => return,
             AnswerLost | CommitAnswerLost => {}
             Unnoticed => {
                 server.write_all(packet).await.unwrap();
@@ -147,13 +221,7 @@ impl Relay {
             }
         }
         server.write_all(packet).await.unwrap();
-        let (mut answer, mut bytes) = (Vec::new(), vec![0; 4_096]);
-        // "Ready for the next statement" comes after the commit.
-        while !has(&answer, b"Z\0\0\0\x05I") {
-            let read = server.read(&mut bytes).await.unwrap();
-            assert_ne!(read, 0, "the database closed the connection");
-            answer.extend_from_slice(&bytes[..read]);
-        }
+        while frame(&mut server, true).await.unwrap() != b"Z\0\0\0\x05I" {}
         self.late_ran.send_replace(true);
     }
 
@@ -163,6 +231,10 @@ impl Relay {
 
     pub(super) fn end_the_outage(&self) {
         self.away.send_replace(false);
+    }
+
+    pub(super) fn remaining_breaks(&self) -> usize {
+        self.breaks.lock().unwrap().len()
     }
 }
 
@@ -466,6 +538,30 @@ async fn a_removal_whose_answer_is_lost_still_deletes_the_sticky() {
     wait_for_timeout(gone, "the removed sticky to go", Duration::from_secs(15)).await;
     world.wait_for(&[]).await;
     world.end().await;
+}
+
+#[tokio::test]
+async fn cancelling_the_handler_does_not_drop_the_receipt() {
+    let mut world = World::new([]).await;
+    let relay = Relay::between(&mut world, SAVE, &[Lost], true).await;
+    let handler = chat(&world);
+    let current = nothing_is_deleted_in_the_outage(&world, &relay).await;
+    handler.abort();
+    assert!(handler.await.unwrap_err().is_cancelled());
+    relay.end_the_outage();
+    only(world, current).await;
+}
+
+#[tokio::test]
+async fn a_long_outage_releases_the_handler_but_keeps_the_receipt() {
+    let mut world = World::new([]).await;
+    let relay = Relay::between(&mut world, SAVE, &[Lost], true).await;
+    let handler = chat(&world);
+    let current = nothing_is_deleted_in_the_outage(&world, &relay).await;
+    assert_eq!(soon(handler).await.unwrap(), ActivityOutcome::Held);
+    assert_eq!(world.live(), [FIRST, current]);
+    relay.end_the_outage();
+    only(world, current).await;
 }
 
 #[tokio::test]

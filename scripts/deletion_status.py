@@ -4,7 +4,8 @@
 With `--report community-facts` it reads instead how many community_facts rows
 the first expiry of that table would delete.
 
-Dispatches deletion-status.yml on main with a one-use key, opens the sealed
+Dispatches deletion-status.yml with a one-use key, on main for staging and on
+the newest production- tag for production, opens the sealed
 result here and prints it. Exit 0 prints a fresh reading. Any other exit prints
 `unavailable` or `stale` with no counts, which never means zero.
 See docs/runbook.md, "Pending deletion counts".
@@ -24,11 +25,13 @@ import tomllib
 import zipfile
 
 from rollback_proof import REPO, ProofError, gh, moment, read, require, run_identity
-from script_intake import decode_json
+from script_intake import decode_json, expect_object, require_int, require_list, require_object, require_str
 
 WORKFLOW = ".github/workflows/deletion-status.yml"
 NAME = "deletion-status"
 CENSUS = "community-facts"
+NEWEST_TAG = """{repository(owner: "%s", name: "%s") {refs(refPrefix: "refs/tags/", query: "production-", first: 1,
+  orderBy: {field: TAG_COMMIT_DATE, direction: DESC}) {nodes {name}}}}""" % tuple(REPO.split("/"))
 CONFIG = Path(__file__).resolve().parents[1] / "wrangler/wrangler.toml"
 CLASSES = {"message_created", "voice_session_started", "voice_session_ended", "member_joined",
            "rules_accepted", "event_attended"}
@@ -52,12 +55,30 @@ def openssl(*args, data=None):
     return done.stdout
 
 
-def wait(run_id, sleep, clock):
+def dispatch_ref(target: str) -> str:
+    """Production's login opens only for a production- tag."""
+    if target != "production":
+        return "main"
+    answer = gh("graphql", body={"query": NEWEST_TAG})
+    try:
+        data = require_object(expect_object(answer), "data")
+        refs = require_object(require_object(data, "repository"), "refs")
+        nodes = require_list(refs, "nodes")
+        if not nodes:
+            raise ProofError("no_production_tag")
+        name = require_str(expect_object(nodes[0]), "name")
+    except (ValueError, RecursionError):
+        raise ProofError("no_production_tag") from None
+    require(name.startswith("production-"), "no_production_tag")
+    return name
+
+
+def wait(run_id, branch, sleep, clock):
     deadline = clock() + MAX_WAIT
     while True:
         sleep(POLL)
         run = read(f"repos/{REPO}/actions/runs/{run_id}", sleep=sleep)
-        run_identity(run, WORKFLOW, "workflow_dispatch")
+        run_identity(run, WORKFLOW, "workflow_dispatch", branch)
         require(run.get("id") == run_id and run.get("run_attempt") == 1, "run_provenance_mismatch")
         if run.get("status") == "completed":
             require(run.get("conclusion") == "success", "run_failed_see_its_log")
@@ -149,14 +170,17 @@ def take(target, name=NAME, *, sleep=time.sleep, clock=time.monotonic):
         inputs = {"target": target, "recipient": base64.b64encode(recipient.read_bytes()).decode()}
         if name != NAME:
             inputs["report"] = name
+        branch = dispatch_ref(target)
         response = gh(f"repos/{REPO}/actions/workflows/{Path(WORKFLOW).name}/dispatches", body={
-            "ref": "main",
+            "ref": branch,
             "inputs": inputs,
         })
-        run_id = response.get("workflow_run_id")
-        require(type(run_id) is int and run_id > 0, "dispatch_missing_run_id")
+        try:
+            run_id = require_int(expect_object(response), "workflow_run_id", low=1)
+        except (ValueError, RecursionError):
+            raise ProofError("dispatch_missing_run_id") from None
         print(f"waiting for https://github.com/{REPO}/actions/runs/{run_id}", file=sys.stderr, flush=True)
-        source_sha = wait(run_id, sleep, clock)
+        source_sha = wait(run_id, branch, sleep, clock)
         sealed.write_bytes(sealed_bytes(run_id, sleep))
         raw = openssl("cms", "-decrypt", "-binary", "-inform", "DER", "-in", str(sealed),
                       "-recip", str(recipient), "-inkey", str(key))

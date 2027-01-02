@@ -11,7 +11,6 @@ use std::sync::{
 
 use serde_json::{json, Value};
 use tokio::time::Instant;
-use twilight_model::gateway::event::Event;
 use two_bot_core::{
     put_scheduled,
     router::RouterGates,
@@ -733,6 +732,7 @@ async fn the_old_sticky_goes_although_the_lane_is_busy_at_first() {
 #[tokio::test]
 async fn an_old_sticky_that_could_not_be_deleted_goes_later() {
     let world = world!(5);
+    let guard = world.bot.dispatch_guard();
     world.bot.dispatch_remaining(&Event::Resumed);
     world.wait_for_the_first_read().await;
     let now = world.start + 10 * SECOND;
@@ -740,19 +740,16 @@ async fn an_old_sticky_that_could_not_be_deleted_goes_later() {
     world.discord.0.lock().unwrap().limited_deletes = 1;
     world.tick(now).await;
     assert_eq!(world.discord.texts(), [STICKY, EVENT, STICKY]);
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(15)).await;
-    tokio::time::resume();
     let gone = async {
         while world.discord.deleted().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    let gone = tokio::time::timeout(Duration::from_secs(10), gone).await;
+    let gone = tokio::time::timeout(Duration::from_secs(7), gone).await;
     gone.expect("the old sticky goes");
     assert_eq!(world.discord.deleted(), [OLD]);
     world.assert_sticky_is_last().await;
-    drop(world.bot.dispatch_guard());
+    drop(guard);
     world.close().await;
 }
 
@@ -876,5 +873,61 @@ async fn message_ids_compare_as_numbers() {
         let found = store::buried_stickies(world.db.pool(), GUILD_S).await;
         assert_eq!(found.unwrap().len(), usize::from(buried), "{scheduled}");
     }
+    world.close().await;
+}
+
+#[tokio::test]
+async fn outage_recovery_after_the_scheduled_deadline_keeps_the_receipt() {
+    let world = world!(5);
+    let now = world.start + 10 * SECOND;
+    world.schedule(now, None).await;
+    let pool = world.db.pool();
+    sqlx::raw_sql(
+        "CREATE SEQUENCE unavailable;
+         CREATE FUNCTION unavailable() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM nextval('unavailable'); RAISE EXCEPTION 'offline'; END $$;
+         CREATE TRIGGER offline_save BEFORE UPDATE OF last_message_id ON sticky_messages
+           FOR EACH ROW EXECUTE FUNCTION unavailable();
+         CREATE TRIGGER offline_cleanup BEFORE INSERT ON sticky_old_messages
+           FOR EACH ROW EXECUTE FUNCTION unavailable();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Drop the tick just as the supervisor does, after both save attempts and settlement fail.
+    let outage = async {
+        while sqlx::query_scalar::<_, i64>("SELECT last_value FROM unavailable")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            < 3
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        result = tick(pool, &world.rest, GUILD_S, || now) => panic!("early exit: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(10), outage) => result.unwrap(),
+    }
+    assert_eq!(world.discord.sent(STICKY), 1);
+    assert_eq!(world.discord.live().len(), 3);
+    sqlx::raw_sql(
+        "DROP TRIGGER offline_save ON sticky_messages;
+         DROP TRIGGER offline_cleanup ON sticky_old_messages;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while world.sticky_audits().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("receipt settled after the deadline");
+    world.assert_sticky_is_last().await;
+    world.tick(now + 15 * SECOND).await;
+    assert_eq!(world.discord.sent(STICKY), 1);
     world.close().await;
 }
