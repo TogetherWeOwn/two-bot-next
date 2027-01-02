@@ -283,27 +283,6 @@ impl Process {
         self.handle(&voice(member, channel), at_ms).await;
     }
 
-    /// Whether this process stored the frame in `events` (still the newest bot).
-    /// After a newer bot takes over (#3802), an older bot either advances its moved
-    /// checkpoint while dropping voice events or is refused once the newest bot stops.
-    async fn saves(&mut self, member: u64, (channel, at_ms): Frame) -> bool {
-        let saved = match self.try_handle(&voice(member, channel), at_ms).await {
-            Ok(()) => self.try_commit_backlog().await,
-            failed => failed,
-        };
-        match saved {
-            Err(refused) => {
-                let refused = refused.to_string();
-                assert!(refused.contains("record changed from outside"), "{refused}");
-                false
-            }
-            Ok(()) => self.store.saved_as_newest().await,
-        }
-    }
-
-    async fn ends_refused(mut self, member: u64, frame: Frame) {
-        assert!(!self.saves(member, frame).await, "the save is refused");
-    }
     async fn handle(&mut self, event: &Event, at_ms: i64) {
         self.try_handle(event, at_ms).await.unwrap();
     }
@@ -4402,8 +4381,8 @@ async fn the_bot_reads_the_last_rows_before_it_identifies() {
             was_asked.expect("the bot asks for a session").unwrap();
             lock.rollback().await.unwrap();
             if stored == Stored::AfterIdentify {
-                old.commit = Commit::Backlog;
                 old.receive(member, (None, now_ms)).await;
+                old.commit_backlog().await;
             }
             answer.send(()).unwrap();
             let last_frame = async {
