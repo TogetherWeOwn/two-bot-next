@@ -19,13 +19,16 @@ use std::sync::OnceLock;
 use twilight_cache_inmemory::InMemoryCache;
 use twilight_gateway::Event;
 use two_bot_core::audit::AuditEvent;
+#[cfg(test)]
 use two_bot_core::audit_mirror::AuditMirror;
 use two_bot_core::classify::{
     classify_member_update, classify_moderation_audit, classify_raw_message,
     classify_voice_boundary, MemberDelta, RawAuditLogEntry, RawDispatch, VoiceBoundary,
 };
 
-use crate::audit_runtime::{handle, AuditRuntime};
+use crate::audit_runtime::handle;
+#[cfg(test)]
+use crate::audit_runtime::AuditRuntime;
 
 /// `TWO_MODERATION_AUDIT_SECRET` is a container secret (see
 /// `wrangler/src/container-env.ts` `NOT_FORWARDED`): env-only here, read once
@@ -198,20 +201,24 @@ fn raw_message(
     classify_raw_message(&packet, observed_at)
 }
 
-/// Store translated rows through the shared handle. A failed write logs the
-/// entry id only and the dispatch continues; no handle (audit unconfigured)
-/// is a silent no-op.
-pub(crate) async fn record_all(events: &[AuditEvent]) {
+/// Store translated rows through the shared handle inside one transaction
+/// guarded by `guard`. Returns `Err` only when the gateway record changed from
+/// outside; ordinary write failures still log entry IDs and continue.
+pub(crate) async fn record_all_guarded(
+    events: &[AuditEvent],
+    guard: &two_bot_core::privacy::GatewayRecordGuard,
+) -> Result<(), sqlx::Error> {
     if events.is_empty() {
-        return;
+        return Ok(());
     }
     let Some(runtime) = handle() else {
-        return;
+        return Ok(());
     };
-    record_into(&runtime, events).await;
+    runtime.record_guarded(events, guard).await
 }
 
 /// [`record_all`] against an explicit runtime (the tests inject a double).
+#[cfg(test)]
 pub(crate) async fn record_into<M: AuditMirror + Clone>(
     runtime: &AuditRuntime<M>,
     events: &[AuditEvent],

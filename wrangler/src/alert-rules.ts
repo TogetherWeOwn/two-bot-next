@@ -223,6 +223,9 @@ export interface MetricsAlertState {
   dbErrors: number;
   sendBlocked: number;
   sendBlockedStreak: number;
+  sendAdmitted?: number | undefined;
+  sendReadRecovered?: number | undefined;
+  sendReadRecoveredSeen?: boolean | undefined;
   breakerOpenStreak?: number;
   restRefusalInvalid?: number;
   restRefusalRejected?: number;
@@ -803,12 +806,42 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
   if (!dbReset && dbErrors - prevDbErrors >= DB_ERROR_MIN_ERRORS) firing.push("db_errors");
 
   let sendBlocked = 0;
+  let sendAdmitted = 0;
+  let sendAdmittedPresent = false;
   for (const s of gauge("two_bot_send_admissions_total")) {
     if (s.labels["outcome"] === "blocked") sendBlocked += s.value;
+    else if (s.labels["outcome"] === "admitted") {
+      sendAdmitted += s.value;
+      sendAdmittedPresent = true;
+    }
   }
+  const readRecovered = exactSeries(gauge("two_bot_send_admission_read_waits_recovered_total"), {});
   const prevSendBlocked = prev.sendBlocked ?? 0;
-  const sendReset = sendBlocked < prevSendBlocked;
-  const sendBlockedStreak = sendReset || sendBlocked === prevSendBlocked ? 0 : (prev.sendBlockedStreak ?? 0) + 1;
+  const prevSendAdmitted = prev.sendAdmitted ?? 0;
+  const prevSendAdmittedSeen = prev.sendAdmitted !== undefined;
+  const prevSendReadRecovered = prev.sendReadRecovered ?? 0;
+  const prevSendReadRecoveredSeen = prev.sendReadRecoveredSeen ?? false;
+  const sendReset = sendBlocked < prevSendBlocked
+    || (sendAdmittedPresent && prevSendAdmittedSeen && sendAdmitted < prevSendAdmitted)
+    || (readRecovered !== undefined && prevSendReadRecoveredSeen && readRecovered < prevSendReadRecovered);
+  let sendBlockedStreak: number;
+  if (sendReset) {
+    sendBlockedStreak = 0;
+  } else {
+    const blockedDelta = sendBlocked - prevSendBlocked;
+    const admittedDelta = sendAdmittedPresent && prevSendAdmittedSeen
+      ? sendAdmitted - prevSendAdmitted
+      : 0;
+    const recoveredDelta = readRecovered !== undefined && prevSendReadRecoveredSeen
+      ? readRecovered - prevSendReadRecovered
+      : 0;
+    const unrecoveredBlocked = Math.max(0, blockedDelta - recoveredDelta);
+    const laneStalled = blockedDelta > 0 && admittedDelta === 0;
+    sendBlockedStreak = laneStalled || unrecoveredBlocked > 0 ? (prev.sendBlockedStreak ?? 0) + 1 : 0;
+  }
+  const nextSendAdmitted = sendAdmittedPresent ? sendAdmitted : prev.sendAdmitted;
+  const nextSendReadRecovered = readRecovered !== undefined ? readRecovered : 0;
+  const nextSendReadRecoveredSeen = readRecovered !== undefined;
   if (sendBlockedStreak >= SEND_BLOCKED_SAMPLES) firing.push("send_admission_blocked");
 
   const wasPrefixVerdictFiring = prev.firing.includes("prefix_trigger_verdict_refusals");
@@ -1694,7 +1727,7 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     if (backoffCappedSeen && backoffCappedNow > prevBackoffCapped) firing.push(BACKOFF_CAPPED_RULE);
   }
 
-  return { firing, state: { firing, jobErrorClasses, rest429, rest5xx, restTotal, poolStreak, dbErrors, sendBlocked, sendBlockedStreak, prefixVerdictRefused: nextPrefixVerdict, prefixVerdictStreak: nextPrefixVerdictStreak, prefixVerdictSeen: nextPrefixVerdictSeen, breakerOpenStreak, restRefusalInvalid, restRefusalRejected, restRefusalSeen, restPendingStuckStreak, voiceOps, voiceFailures, voiceDeadLetters, voiceOrphans, voiceVoteKickFailures: voiceVoteKickFailures ?? prevVoiceVoteKickFailures, voiceVoteKickFailuresSeen: voiceVoteKickFailures !== undefined ? true : prevVoteKickSeen, voiceVoteKickFiring, gatewayMissed, gatewayMissedSeen: true, voiceLiveSelfHeal, voiceLiveSelfHealSeen, checkpointFailures, checkpointFailuresSeen: true, receiverRefusals, receiverRefusalsSeen: true, receiverRefusalStreaks, ...unpaired.fields, gatewayNotReadySeen, gatewayNotReadyStreak, dispatchDrops, dispatchDropStreaks, communityFactsDrainFailures, communityFactsDrainStreak, auditHaltStreak, eventStoreLagStreak, reconcileHealthy, reconcilePending, reconcileFailed, reconcileSeen, retentionReplayNeeded, retentionReplayNeededSeen, retentionPassedAt, retentionDeletionsMissed, gatewayDrainSkips, gatewayDrainSkipsSeen, voiceDispatchTimeouts, voiceDispatchTimeoutsSeen, voiceWatchdogStucks, voiceWatchdogStucksSeen, voiceHaltRecoveries, voiceHaltRecoveriesSeen, restBreakerOpens, restBreakerOpensSeen, restGlobalPauses, restGlobalPausesSeen, feedFetchErrors, feedFetchErrorsSeen, eventsubReceiveGapStreak, reconcilePriorFailed, reconcilePriorFailedPassHealthy, reconcilePriorFailedPassPending, reconcilePriorFailedPassFailed, reconcilePriorFailedSeen, automodSanctionRefused, automodSanctionRefusedSeen, moderationEnforcementFailures, moderationEnforcementFailuresSeen, voiceRestStuckStreak, voiceBackoffCapped, voiceBackoffCappedSeen, joinBurn: joinBurn.ring, eventsubPosts, eventsubPostsSeen, errorBudgetBurn: errorBudgetBurn.ring, eventsubTampered, eventsubTamperedSeen, eventsubTamperedStreak, gatewayLatencyLast, gatewayLatencyDeadStreak, gatewayLatencySeen, gatewayReconnects, gatewayReconnectsSeen, gatewayReconnectStreak, handlerBuckets, handlerStreak, jobShareBase, jobShareSeen }, joinHeld: joinBurn.held, joinSlowCovered: joinBurn.slowCovered, voiceLiveNotReadyEvidence };
+  return { firing, state: { firing, jobErrorClasses, rest429, rest5xx, restTotal, poolStreak, dbErrors, sendBlocked, sendBlockedStreak, sendAdmitted: nextSendAdmitted, sendReadRecovered: nextSendReadRecovered, sendReadRecoveredSeen: nextSendReadRecoveredSeen, prefixVerdictRefused: nextPrefixVerdict, prefixVerdictStreak: nextPrefixVerdictStreak, prefixVerdictSeen: nextPrefixVerdictSeen, breakerOpenStreak, restRefusalInvalid, restRefusalRejected, restRefusalSeen, restPendingStuckStreak, voiceOps, voiceFailures, voiceDeadLetters, voiceOrphans, voiceVoteKickFailures: voiceVoteKickFailures ?? prevVoiceVoteKickFailures, voiceVoteKickFailuresSeen: voiceVoteKickFailures !== undefined ? true : prevVoteKickSeen, voiceVoteKickFiring, gatewayMissed, gatewayMissedSeen: true, voiceLiveSelfHeal, voiceLiveSelfHealSeen, checkpointFailures, checkpointFailuresSeen: true, receiverRefusals, receiverRefusalsSeen: true, receiverRefusalStreaks, ...unpaired.fields, gatewayNotReadySeen, gatewayNotReadyStreak, dispatchDrops, dispatchDropStreaks, communityFactsDrainFailures, communityFactsDrainStreak, auditHaltStreak, eventStoreLagStreak, reconcileHealthy, reconcilePending, reconcileFailed, reconcileSeen, retentionReplayNeeded, retentionReplayNeededSeen, retentionPassedAt, retentionDeletionsMissed, gatewayDrainSkips, gatewayDrainSkipsSeen, voiceDispatchTimeouts, voiceDispatchTimeoutsSeen, voiceWatchdogStucks, voiceWatchdogStucksSeen, voiceHaltRecoveries, voiceHaltRecoveriesSeen, restBreakerOpens, restBreakerOpensSeen, restGlobalPauses, restGlobalPausesSeen, feedFetchErrors, feedFetchErrorsSeen, eventsubReceiveGapStreak, reconcilePriorFailed, reconcilePriorFailedPassHealthy, reconcilePriorFailedPassPending, reconcilePriorFailedPassFailed, reconcilePriorFailedSeen, automodSanctionRefused, automodSanctionRefusedSeen, moderationEnforcementFailures, moderationEnforcementFailuresSeen, voiceRestStuckStreak, voiceBackoffCapped, voiceBackoffCappedSeen, joinBurn: joinBurn.ring, eventsubPosts, eventsubPostsSeen, errorBudgetBurn: errorBudgetBurn.ring, eventsubTampered, eventsubTamperedSeen, eventsubTamperedStreak, gatewayLatencyLast, gatewayLatencyDeadStreak, gatewayLatencySeen, gatewayReconnects, gatewayReconnectsSeen, gatewayReconnectStreak, handlerBuckets, handlerStreak, jobShareBase, jobShareSeen }, joinHeld: joinBurn.held, joinSlowCovered: joinBurn.slowCovered, voiceLiveNotReadyEvidence };
 }
 
 export function ruleFor(key: string): RuleDef | undefined {

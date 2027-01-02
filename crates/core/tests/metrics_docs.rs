@@ -357,6 +357,7 @@ const KNOWN_COUNTERS: &[&str] = &[
     "two_bot_containment_store_errors_total",
     "two_bot_send_admissions_total",
     "two_bot_send_admission_blocked_total",
+    "two_bot_send_admission_read_waits_recovered_total",
     "two_bot_gateway_prefix_trigger_refused_total",
     "two_bot_dispatch_drops_total",
     "two_bot_interaction_outcomes_total",

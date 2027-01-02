@@ -1844,8 +1844,11 @@ fn apply_dispatch<I: InviteSource>(
     // safely; a failed write never stalls this worker.
     let mut audit_events = Vec::new();
     // Levels, facts and audit rows do not wait for the checkpoint either. None of them
-    // may come after an erasure that the checkpoint would refuse.
-    let mut record = Ok(None);
+    // may come after an erasure that the checkpoint would refuse. Each write checks
+    // this snapshot under the shared `member_erasure` lock in its own transaction so
+    // no separate hold transaction is opened per dispatch.
+    let mut record_guard = None;
+    let mut record_ok = true;
     let mut event_capture = None;
     let mut music_departure = None;
     let mut lifecycle = Vec::new();
@@ -1987,25 +1990,23 @@ fn apply_dispatch<I: InviteSource>(
             &dispatch.event,
             automod_enabled,
         );
-        if !requests.is_empty() || pipeline.has_waiting_facts() || !audit_events.is_empty() {
-            record = handle
-                .block_on(checkpoint_io(
-                    worker_state,
-                    generation,
-                    checkpoints,
-                    deadline,
-                    store.hold_record(),
-                ))
-                .map(Some);
+        let has_audit = !audit_events.is_empty() && crate::audit_runtime::handle().is_some();
+        if !requests.is_empty() || pipeline.has_waiting_facts() || has_audit {
+            record_guard = Some(handle.block_on(store.record_guard()));
         }
-        if !requests.is_empty() && record.is_ok() {
+        if !requests.is_empty() {
+            let guard = record_guard.as_ref();
             let drain_outcome = handle.block_on(checkpoint_io(
                 worker_state,
                 generation,
                 checkpoints,
                 deadline,
                 async {
-                    match pipeline.drain(requests).await {
+                    let result = match guard {
+                        Some(guard) => pipeline.drain_guarded(requests, guard).await,
+                        None => pipeline.drain(requests).await,
+                    };
+                    match result {
                         Ok(awards) => {
                             award_saved = !awards.is_empty();
                             Ok(())
@@ -2041,6 +2042,9 @@ fn apply_dispatch<I: InviteSource>(
                 },
             ));
             if let Err(error) = drain_outcome {
+                if two_bot_core::privacy::is_record_changed(&error) {
+                    record_ok = false;
+                }
                 if dispatch_error.is_none() {
                     dispatch_error = Some(error);
                 }
@@ -2055,8 +2059,14 @@ fn apply_dispatch<I: InviteSource>(
         // precedent): warn and continue; the scorecard fails closed on
         // missing coverage.
         let dropped = pipeline.dropped_facts();
-        let drained = if record.is_ok() {
-            handle.block_on(tokio::time::timeout(deadline, pipeline.drain_facts()))
+        let drained = if record_ok {
+            match record_guard.as_ref() {
+                Some(guard) => handle.block_on(tokio::time::timeout(
+                    deadline,
+                    pipeline.drain_facts_guarded(guard),
+                )),
+                None => handle.block_on(tokio::time::timeout(deadline, pipeline.drain_facts())),
+            }
         } else {
             Ok(Ok(0))
         };
@@ -2065,12 +2075,28 @@ fn apply_dispatch<I: InviteSource>(
         if let Some(liveness) = presence_outcome.filter(|_| pipeline.dropped_facts() != dropped) {
             liveness.fact_capture.lost(checkpoint.updated_at_ms);
         }
-        count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
+        let facts_record_changed = matches!(
+            &drained,
+            Ok(Err(CommunityFactsError::Store(
+                two_bot_core::community_store::CommunityStoreError::Db(error)
+            ))) if two_bot_core::privacy::is_record_changed(error)
+        );
+        if !facts_record_changed {
+            count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
+        }
         match drained {
             Ok(Ok(_)) => {
                 // Without the record, the facts still wait.
-                if let Some(liveness) = presence_outcome.filter(|_| record.is_ok()) {
+                if let Some(liveness) = presence_outcome.filter(|_| record_ok) {
                     liveness.fact_capture.stored(checkpoint.updated_at_ms);
+                }
+            }
+            Ok(Err(CommunityFactsError::Store(
+                two_bot_core::community_store::CommunityStoreError::Db(error),
+            ))) if two_bot_core::privacy::is_record_changed(&error) => {
+                record_ok = false;
+                if dispatch_error.is_none() {
+                    dispatch_error = Some(error);
                 }
             }
             Ok(Err(error)) => {
@@ -2103,18 +2129,15 @@ fn apply_dispatch<I: InviteSource>(
             false
         };
     }
-    match record {
-        Ok(held) => {
-            if !audit_events.is_empty() {
-                let pending = std::mem::take(&mut audit_events);
-                handle.block_on(crate::audit_gateway::record_all(&pending));
-            }
-            // The checkpoint below notices an erasure from here on by itself.
-            if let Some(held) = held {
-                let _ = handle.block_on(tokio::time::timeout(deadline, held.rollback()));
+    if record_ok && !audit_events.is_empty() {
+        let pending = std::mem::take(&mut audit_events);
+        if let Some(guard) = record_guard.as_ref() {
+            if let Err(error) =
+                handle.block_on(crate::audit_gateway::record_all_guarded(&pending, guard))
+            {
+                dispatch_error = dispatch_error.or(Some(error));
             }
         }
-        Err(error) => dispatch_error = dispatch_error.or(Some(error)),
     }
     let durable_job = match onboarding_job
         .as_ref()

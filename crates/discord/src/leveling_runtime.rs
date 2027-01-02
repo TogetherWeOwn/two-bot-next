@@ -648,6 +648,104 @@ impl DeferredCommunityFacts {
         guard.complete = true;
         Ok(inserted)
     }
+
+    /// Persist buffered community facts, verifying `guard` under the shared
+    /// `member_erasure` advisory lock inside each fact's own transaction.
+    pub async fn drain_guarded(
+        &self,
+        guard: &two_bot_core::privacy::GatewayRecordGuard,
+    ) -> Result<usize, CommunityFactsError> {
+        let (pool, config, mut requeue) = {
+            let mut state = self.0.lock().map_err(|_| CommunityFactsError::Poisoned)?;
+            let Some(pool) = state.pool.clone() else {
+                if !state.capture_armed {
+                    state.pending.clear();
+                    state.rules.clear();
+                    state.joins.clear();
+                }
+                return Ok(0);
+            };
+            let requeue = DrainRequeue {
+                state: Arc::clone(&self.0),
+                pending: std::mem::take(&mut state.pending),
+                rules: std::mem::take(&mut state.rules),
+                joins: std::mem::take(&mut state.joins),
+                pending_done: 0,
+                rules_done: 0,
+                joins_done: 0,
+                complete: false,
+            };
+            (pool, state.config.clone(), requeue)
+        };
+        let mut inserted = 0;
+        for write in &requeue.pending {
+            if two_bot_core::community_store::record_fact_guarded(&pool, write, Some(guard)).await?
+            {
+                inserted += 1;
+            }
+            requeue.pending_done += 1;
+        }
+        for write in &requeue.rules {
+            let fact = {
+                let input = ClassifyInput {
+                    guild_id: write.guild_id.to_string(),
+                    actor_id: write.member_id.to_string(),
+                    is_bot: write.is_bot,
+                    webhook_id: None,
+                    is_staff_automation: false,
+                    is_raid: false,
+                    is_staging: false,
+                    is_test: false,
+                };
+                let verdict = classify(&config, &input);
+                rules_accepted_fact(
+                    &input.guild_id,
+                    &input,
+                    &write.occurred_at,
+                    &write.source_event_id,
+                    &write.source,
+                    verdict,
+                    None,
+                )
+            };
+            if two_bot_core::community_store::record_fact_guarded(&pool, &fact, Some(guard)).await?
+            {
+                inserted += 1;
+            }
+            requeue.rules_done += 1;
+        }
+        for write in &requeue.joins {
+            let fact = {
+                let input = ClassifyInput {
+                    guild_id: write.guild_id.to_string(),
+                    actor_id: write.member_id.to_string(),
+                    is_bot: write.is_bot,
+                    webhook_id: None,
+                    is_staff_automation: false,
+                    is_raid: false,
+                    is_staging: false,
+                    is_test: false,
+                };
+                let verdict = classify(&config, &input);
+                member_join_fact(
+                    &input.guild_id,
+                    &input,
+                    &write.occurred_at,
+                    &write.source_event_id,
+                    &write.source,
+                    verdict,
+                    member_join_metadata(write.inviter_id),
+                )
+            };
+            if two_bot_core::community_store::record_fact_guarded(&pool, &fact, Some(guard)).await?
+            {
+                inserted += 1;
+            }
+            requeue.joins_done += 1;
+        }
+        requeue.complete = true;
+        Ok(inserted)
+    }
 }
 
 fn voice_classify(
@@ -846,7 +944,11 @@ impl LevelingRuntime {
         self
     }
 
-    async fn award(&self, request: AwardRequest) -> Result<Option<XpAward>, LevelingRuntimeError> {
+    async fn award_with_guard(
+        &self,
+        request: AwardRequest,
+        guard: Option<&two_bot_core::privacy::GatewayRecordGuard>,
+    ) -> Result<Option<XpAward>, LevelingRuntimeError> {
         if self.configured_guild != request.guild_id {
             return Ok(None);
         }
@@ -854,17 +956,31 @@ impl LevelingRuntime {
         let member = request.member_id.to_string();
         let channel = request.channel_id.to_string();
         let result = match request.duration {
-            Some(duration) => {
-                leveling_store::award_voice(
-                    &self.pool,
-                    &guild,
-                    &member,
-                    duration,
-                    &request.at,
-                    Some(&channel),
-                )
-                .await?
-            }
+            Some(duration) => match guard {
+                Some(guard) => {
+                    leveling_store::award_voice_guarded(
+                        &self.pool,
+                        &guild,
+                        &member,
+                        duration,
+                        &request.at,
+                        Some(&channel),
+                        guard,
+                    )
+                    .await?
+                }
+                None => {
+                    leveling_store::award_voice(
+                        &self.pool,
+                        &guild,
+                        &member,
+                        duration,
+                        &request.at,
+                        Some(&channel),
+                    )
+                    .await?
+                }
+            },
             None => {
                 let at_ms = two_bot_core::parse_iso_millis(&request.at)
                     .ok_or_else(|| LevelingStoreError::InvalidTimestamp(request.at.clone()))?;
@@ -874,16 +990,33 @@ impl LevelingRuntime {
                 if known.is_some_and(|start| (1000..COOLDOWN_MS).contains(&(at_ms - start))) {
                     return Ok(None);
                 }
-                let award = leveling_store::award_message(
-                    &self.pool,
-                    &guild,
-                    &member,
-                    &request.at,
-                    Some(&channel),
-                    request.content_length,
-                    request.has_embed_or_attachment,
-                )
-                .await?;
+                let award = match guard {
+                    Some(guard) => {
+                        leveling_store::award_message_guarded(
+                            &self.pool,
+                            &guild,
+                            &member,
+                            &request.at,
+                            Some(&channel),
+                            request.content_length,
+                            request.has_embed_or_attachment,
+                            guard,
+                        )
+                        .await?
+                    }
+                    None => {
+                        leveling_store::award_message(
+                            &self.pool,
+                            &guild,
+                            &member,
+                            &request.at,
+                            Some(&channel),
+                            request.content_length,
+                            request.has_embed_or_attachment,
+                        )
+                        .await?
+                    }
+                };
                 let short = request
                     .content_length
                     .is_some_and(|length| length < MESSAGE_SHORT_MIN_LEN);
@@ -1413,6 +1546,15 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.facts.drain().await
     }
 
+    /// [`Self::drain_facts`] verifying `guard` under the shared
+    /// `member_erasure` advisory lock inside each fact write's transaction.
+    pub async fn drain_facts_guarded(
+        &self,
+        guard: &two_bot_core::privacy::GatewayRecordGuard,
+    ) -> Result<usize, CommunityFactsError> {
+        self.facts.drain_guarded(guard).await
+    }
+
     /// Whether [`Self::drain_facts`] has something to write.
     #[must_use]
     pub fn has_waiting_facts(&self) -> bool {
@@ -1506,11 +1648,29 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         &self,
         requests: Vec<AwardRequest>,
     ) -> Result<Vec<XpAward>, LevelingRuntimeError> {
+        self.drain_with_guard(requests, None).await
+    }
+
+    /// [`Self::drain`] verifying `guard` under the shared `member_erasure`
+    /// advisory lock inside each award transaction.
+    pub async fn drain_guarded(
+        &self,
+        requests: Vec<AwardRequest>,
+        guard: &two_bot_core::privacy::GatewayRecordGuard,
+    ) -> Result<Vec<XpAward>, LevelingRuntimeError> {
+        self.drain_with_guard(requests, Some(guard)).await
+    }
+
+    async fn drain_with_guard(
+        &self,
+        requests: Vec<AwardRequest>,
+        guard: Option<&two_bot_core::privacy::GatewayRecordGuard>,
+    ) -> Result<Vec<XpAward>, LevelingRuntimeError> {
         self.pending.check_healthy()?;
         let mut results = Vec::with_capacity(requests.len());
         if let Some(runtime) = &self.runtime {
             for request in requests {
-                match runtime.award(request).await {
+                match runtime.award_with_guard(request, guard).await {
                     Ok(Some(award)) => results.push(award),
                     Ok(None) => {}
                     Err(error) => return Err(error.with_prior_awards(results)),

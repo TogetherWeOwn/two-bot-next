@@ -51,7 +51,10 @@ use super::leveling::{
     RewardConfigError, VoiceSeedingRank, XpAward, XpSource, AWARD_COOLDOWN_SECONDS, MAX_STORED_XP,
     MESSAGE_DAILY_CAP_XP, MESSAGE_SHORT_MIN_LEN, MESSAGE_XP, VOICE_DAILY_CAP_XP,
 };
-use super::privacy::{analytics_refused_in, deleted_since_in};
+use super::privacy::{
+    analytics_refused_in, deleted_since_in, hold_erasure_and_member_lock_in, record_changed_error,
+    GatewayRecordGuard,
+};
 
 /// Leveling runtime failure: invalid input vs database error.
 #[derive(Debug, thiserror::Error)]
@@ -74,26 +77,114 @@ fn validate_at(at_iso: &str) -> Result<i64, LevelingStoreError> {
 /// Lock every table an award writes, in the alphabetical order the retention
 /// sweep uses. Otherwise an award and a sweep can each wait for the other.
 /// `None` means the member's opt-out covers activity that began at `began_at_ms`.
+/// When `guard` is provided, the shared `member_erasure` advisory lock is taken
+/// in the same statement as the member privacy lock and `gateway_sessions` is
+/// verified in the same post-lock statement as the opt-out/deletion checks.
 async fn begin_award(
     pool: &PgPool,
     guild_id: &str,
     member_id: &str,
     began_at_ms: i64,
+    guard: Option<&GatewayRecordGuard>,
 ) -> Result<Option<Transaction<'static, Postgres>>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    if analytics_refused_in(&mut tx, guild_id, member_id, began_at_ms).await? {
-        tx.rollback().await?;
-        return Ok(None);
-    }
+    let Some(guard) = guard else {
+        let mut tx = pool.begin().await?;
+        if analytics_refused_in(&mut tx, guild_id, member_id, began_at_ms).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        sqlx::query(
+            "LOCK TABLE member_levels, member_season_xp, xp_awards, xp_cooldowns
+             IN ROW EXCLUSIVE MODE",
+        )
+        .execute(&mut *tx)
+        .await?;
+        // Checked after the table locks so a deletion request committed before
+        // this transaction acquired them is visible under READ COMMITTED (#3880).
+        if deleted_since_in(&mut tx, guild_id, member_id, began_at_ms).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        return Ok(Some(tx));
+    };
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    hold_erasure_and_member_lock_in(&mut tx, &guard.guild_id, member_id).await?;
     sqlx::query(
         "LOCK TABLE member_levels, member_season_xp, xp_awards, xp_cooldowns
          IN ROW EXCLUSIVE MODE",
     )
     .execute(&mut *tx)
     .await?;
-    // Checked after the table locks so a deletion request committed before
-    // this transaction acquired them is visible under READ COMMITTED (#3880).
-    if deleted_since_in(&mut tx, guild_id, member_id, began_at_ms).await? {
+    // Fresh snapshot after both advisory locks and table locks: verify the
+    // gateway session record and opt-out/deletion fences in one round trip.
+    let (vouches, refused): (bool, bool) = match &guard.expected {
+        Some(expected) => {
+            sqlx::query_as(
+                "SELECT
+                     EXISTS (
+                         SELECT 1 FROM gateway_sessions
+                         WHERE guild_id = $4 AND shard_id % $6 = $5 AND session_id = $7
+                           AND (
+                               verified_checkpoint IS NOT DISTINCT FROM $8
+                               OR (NOT $9 AND (
+                                   verified_checkpoint = $7 || ':' || seq::text
+                                   OR verified_checkpoint = $7 || ':' || seq::text || ' gap'
+                               ))
+                           )
+                     ),
+                     EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
+                     OR EXISTS (SELECT FROM privacy_opt_out_audit
+                                WHERE guild_id = $1 AND member_id = $2
+                                  AND opted_out_at >= to_timestamp($3::double precision / 1000))
+                     OR EXISTS (SELECT FROM retention_deletion_requests
+                                WHERE guild_id = $1 AND user_id = $2
+                                  AND status = 'completed'
+                                  AND completed_at >= to_timestamp($3::double precision / 1000))",
+            )
+            .bind(guild_id)
+            .bind(member_id)
+            .bind(began_at_ms)
+            .bind(&guard.guild_id)
+            .bind(guard.shard_id)
+            .bind(guard.stride)
+            .bind(&expected.session_id)
+            .bind(expected.mark.as_deref())
+            .bind(expected.own)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT
+                     NOT EXISTS (
+                         SELECT 1 FROM gateway_sessions
+                         WHERE guild_id = $4 AND shard_id = $5 AND verified_checkpoint IS NULL
+                     ),
+                     EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
+                     OR EXISTS (SELECT FROM privacy_opt_out_audit
+                                WHERE guild_id = $1 AND member_id = $2
+                                  AND opted_out_at >= to_timestamp($3::double precision / 1000))
+                     OR EXISTS (SELECT FROM retention_deletion_requests
+                                WHERE guild_id = $1 AND user_id = $2
+                                  AND status = 'completed'
+                                  AND completed_at >= to_timestamp($3::double precision / 1000))",
+            )
+            .bind(guild_id)
+            .bind(member_id)
+            .bind(began_at_ms)
+            .bind(&guard.guild_id)
+            .bind(guard.shard_id)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    };
+    if !vouches {
+        tx.rollback().await?;
+        return Err(record_changed_error());
+    }
+    if refused {
         tx.rollback().await?;
         return Ok(None);
     }
@@ -118,7 +209,7 @@ pub async fn award(
     if amount == 0 || amount > MAX_STORED_XP {
         return current_award(pool, guild_id, member_id).await;
     }
-    let Some(mut tx) = begin_award(pool, guild_id, member_id, at_ms).await? else {
+    let Some(mut tx) = begin_award(pool, guild_id, member_id, at_ms, None).await? else {
         return current_award(pool, guild_id, member_id).await;
     };
 
@@ -596,9 +687,59 @@ pub async fn award_message(
     content_length: Option<usize>,
     has_embed_or_attachment: bool,
 ) -> Result<XpAward, LevelingStoreError> {
+    award_message_inner(
+        pool,
+        guild_id,
+        member_id,
+        at_iso,
+        channel_id,
+        content_length,
+        has_embed_or_attachment,
+        None,
+    )
+    .await
+}
+
+/// [`award_message`] with the guild's gateway session guard verified inside
+/// the award transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn award_message_guarded(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    at_iso: &str,
+    channel_id: Option<&str>,
+    content_length: Option<usize>,
+    has_embed_or_attachment: bool,
+    guard: &GatewayRecordGuard,
+) -> Result<XpAward, LevelingStoreError> {
+    award_message_inner(
+        pool,
+        guild_id,
+        member_id,
+        at_iso,
+        channel_id,
+        content_length,
+        has_embed_or_attachment,
+        Some(guard),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn award_message_inner(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    at_iso: &str,
+    channel_id: Option<&str>,
+    content_length: Option<usize>,
+    has_embed_or_attachment: bool,
+    guard: Option<&GatewayRecordGuard>,
+) -> Result<XpAward, LevelingStoreError> {
     let at_ms = validate_at(at_iso)?;
     let at_norm = format_iso_millis(at_ms);
-    let Some(mut tx) = begin_award(pool, guild_id, member_id, at_ms).await? else {
+    let Some(mut tx) = begin_award(pool, guild_id, member_id, at_ms, guard).await? else {
         return current_award(pool, guild_id, member_id).await;
     };
     lock_member_row(&mut tx, guild_id, member_id).await?;
@@ -797,6 +938,50 @@ pub async fn award_voice(
     at_iso: &str,
     channel_id: Option<&str>,
 ) -> Result<XpAward, LevelingStoreError> {
+    award_voice_inner(
+        pool,
+        guild_id,
+        member_id,
+        duration_seconds,
+        at_iso,
+        channel_id,
+        None,
+    )
+    .await
+}
+
+/// [`award_voice`] with the guild's gateway session guard verified inside the
+/// award transaction.
+pub async fn award_voice_guarded(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    duration_seconds: u64,
+    at_iso: &str,
+    channel_id: Option<&str>,
+    guard: &GatewayRecordGuard,
+) -> Result<XpAward, LevelingStoreError> {
+    award_voice_inner(
+        pool,
+        guild_id,
+        member_id,
+        duration_seconds,
+        at_iso,
+        channel_id,
+        Some(guard),
+    )
+    .await
+}
+
+async fn award_voice_inner(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    duration_seconds: u64,
+    at_iso: &str,
+    channel_id: Option<&str>,
+    guard: Option<&GatewayRecordGuard>,
+) -> Result<XpAward, LevelingStoreError> {
     let base = voice_xp_for_duration(duration_seconds);
     if base == 0 {
         validate_at(at_iso)?;
@@ -809,7 +994,7 @@ pub async fn award_voice(
     let duration_ms = i64::try_from(duration_seconds.saturating_mul(1000).saturating_add(999))
         .unwrap_or(i64::MAX);
     let began_at_ms = at_ms.saturating_sub(duration_ms);
-    let Some(mut tx) = begin_award(pool, guild_id, member_id, began_at_ms).await? else {
+    let Some(mut tx) = begin_award(pool, guild_id, member_id, began_at_ms, guard).await? else {
         return current_award(pool, guild_id, member_id).await;
     };
     lock_member_row(&mut tx, guild_id, member_id).await?;
