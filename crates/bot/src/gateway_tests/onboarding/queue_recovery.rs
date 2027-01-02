@@ -81,7 +81,8 @@ fn answer(world: &World, request: &RestRequest) -> ScriptedResponse {
         return ScriptedResponse::status(204);
     }
     if request.method == "PATCH" && path.contains("/members/") {
-        return ScriptedResponse::json(200, json!({}));
+        let member = path.rsplit('/').next().unwrap();
+        return ScriptedResponse::json(200, json!({"user": {"id": member}}));
     }
     if request.method == "PATCH" {
         assert!(path.ends_with("/messages/@original"), "{path}");

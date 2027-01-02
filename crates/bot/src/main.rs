@@ -20,10 +20,6 @@ mod backup_cli_pool_open_tests;
 #[cfg(test)]
 mod backup_stable_error_codes_acceptance_tests;
 mod command_analytics;
-#[expect(
-    clippy::expect_used,
-    reason = "deferred while open PRs #3451, #3650, and #3722 edit this module; audited 0 outside-data panics"
-)]
 mod command_runtime;
 #[cfg(test)]
 mod command_runtime_tests;
@@ -53,15 +49,11 @@ mod event_social;
 mod eventsub_delivery;
 mod eventsub_http;
 mod eventsub_reconcile;
-#[expect(
-    clippy::expect_used,
-    reason = "deferred while open PRs #3501 and #3650 edit this module; audited 0 outside-data panics"
-)]
 mod feed_jobs;
 mod game_night;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3500, #3664, and #3667 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PR #4028 edits this module; audited 0 outside-data panics"
 )]
 mod gateway;
 mod gateway_capture;
@@ -87,10 +79,6 @@ mod hotpath_settings_test_support;
 mod interaction_admission;
 #[cfg(test)]
 mod interaction_composition_tests;
-#[expect(
-    clippy::expect_used,
-    reason = "deferred while open PRs #3451 and #3650 edit this module; audited 0 outside-data panics"
-)]
 mod internal_action_http;
 pub use internal_action_http::live_snapshot::LiveSnapshotEndpoint;
 mod event_store_metrics;
@@ -116,10 +104,6 @@ mod member_cli;
 mod member_count;
 mod member_list;
 mod member_runtime;
-#[expect(
-    clippy::expect_used,
-    reason = "deferred while open PR #3664 edits this module; audited 0 outside-data panics"
-)]
 mod membership;
 mod metrics_http;
 mod moderation_cli;
@@ -161,10 +145,6 @@ mod retention_jobs;
 mod retention_runtime_tests;
 mod retention_unqueued;
 mod roster_watch;
-#[expect(
-    clippy::expect_used,
-    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
-)]
 mod schedule_runtime;
 mod scheduled_jobs;
 mod scheduled_sticky;
@@ -186,10 +166,6 @@ mod steam_jobs;
 mod sticky_cleanup;
 #[cfg(test)]
 mod ticket_component_admission_acceptance_tests;
-#[expect(
-    clippy::expect_used,
-    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
-)]
 mod ticket_runtime;
 #[cfg(test)]
 #[path = "../../core/tests/support/tracing_capture.rs"]

@@ -354,6 +354,10 @@ impl CustomCommandRuntime {
         {
             return Ok(false);
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "caller fenced interaction.guild_id before dispatching"
+        )]
         let guild = interaction.guild_id.expect("fenced guild").to_string();
         // Unknown commands must remain silent, so look up before deferring.
         // Bound that lookup well inside Discord's three-second initial deadline.
@@ -578,6 +582,10 @@ impl CustomCommandRuntime {
         ) else {
             return Ok(TextCommandOutcome::Ignored);
         };
+        #[expect(
+            clippy::expect_used,
+            reason = "caller fenced message.guild_id before dispatching"
+        )]
         let guild_id = message.guild_id.expect("fenced guild").get();
         // Both windows start when the message arrives, however long the wait and the
         // lookup below take.

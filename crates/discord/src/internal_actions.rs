@@ -367,13 +367,14 @@ impl AnnouncementExecutor {
             Some(id) => id,
             None => return ExecutionOutcome::NoEffect(Refusal::InvalidChannelConfiguration),
         };
-        let content = two_bot_core::message_safety::content(
-            body["body"].as_str().expect("core validated body"),
-        );
+        let Some(raw_body) = body["body"].as_str() else {
+            return ExecutionOutcome::NoEffect(Refusal::Malformed);
+        };
+        let content = two_bot_core::message_safety::content(raw_body);
         if !two_bot_core::message_safety::has_message_text(&content) {
             return ExecutionOutcome::NoEffect(Refusal::Malformed);
         }
-        let embed = announcement_embed(body["body"].as_str().expect("core validated body"));
+        let embed = announcement_embed(raw_body);
         let mentions = AllowedMentions::default();
         let request = match self
             .twilight

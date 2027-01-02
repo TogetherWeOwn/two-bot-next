@@ -417,7 +417,12 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
     };
 
     let mut writer = DumpWriter::new(out_path)?;
-    writer.write_line(&serde_json::to_value(&manifest).expect("manifest serialises"))?;
+    #[expect(
+        clippy::expect_used,
+        reason = "DumpManifest contains only infallible string, integer, and list JSON fields"
+    )]
+    let manifest_value = serde_json::to_value(&manifest).expect("manifest serialises");
+    writer.write_line(&manifest_value)?;
 
     let mut rows: u64 = 0;
     for table in &manifest.tables {

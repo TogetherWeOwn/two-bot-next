@@ -504,6 +504,10 @@ struct DiscardUnlessReleased(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>)
 
 impl DiscardUnlessReleased {
     fn connection(&mut self) -> &mut PgConnection {
+        #[expect(
+            clippy::expect_used,
+            reason = "DiscardUnlessReleased holds Some(conn) until consuming release or Drop"
+        )]
         self.0.as_mut().expect("held until release")
     }
 

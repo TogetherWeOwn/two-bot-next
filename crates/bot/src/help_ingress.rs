@@ -185,6 +185,10 @@ impl CommandRuntime {
             drop_unanswered();
             return true;
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "command task scope critical section performs only infallible task-state updates"
+        )]
         let mut tasks = self.tasks.lock().expect("command task scope");
         let work = |refuse| {
             let runtime = Arc::clone(self);
